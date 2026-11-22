@@ -128,7 +128,7 @@ class LedgerTests(unittest.TestCase):
             self.assertIsNone(probe.ledger_refusal(ledger, "p2", "other-route", 60_000, NOW + 1))
 
 
-def make_transport_db(tmp: str, model: dict, output: int, completed: int, session_id="ses_probe", message_id="msg_probe", name="opencode.db"):
+def make_transport_db(tmp: str, model: dict, output: int, completed: int, session_id="ses_probe", message_id="msg_probe", name="opencode.db", reasoning: int = 0):
     path = Path(tmp) / name
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE session_v2 (id TEXT, title TEXT, model TEXT, time_created INTEGER)")
@@ -136,7 +136,7 @@ def make_transport_db(tmp: str, model: dict, output: int, completed: int, sessio
     con.execute("INSERT INTO session_v2 VALUES (?,?,?,?)", (session_id, "probe-title", json.dumps(model), completed - 5000))
     con.execute("INSERT INTO session_message VALUES (?,?,?,?,?)", (message_id, session_id, "assistant", 2, json.dumps({
         "time": {"completed": completed}, "finish": "stop",
-        "tokens": {"input": 10, "output": output, "reasoning": 0}})))
+        "tokens": {"input": 10, "output": output, "reasoning": reasoning}})))
     con.commit()
     con.close()
     return str(path)
@@ -149,7 +149,26 @@ class CaptureTests(unittest.TestCase):
             record = probe.capture_record(db, "probe-title", "llmgw/glm-5.3-flash", 64, NOW - 30_000, NOW, 240_000)
             self.assertEqual(record["session_id"], "ses_probe")
             self.assertEqual(record["output_tokens"], 4)
+            self.assertEqual(record["completion_tokens"], 4)
             self.assertEqual(record["completed_ms"], NOW)
+
+    def test_reasoning_modeled_accounting_counts_completion(self):
+        """llmgw/glm-5.3-flash reports the generation under `reasoning` with
+        `output` 0; the transport-recorded completion is still positive and
+        binds the proof ceiling (BR#18700 live-route finding)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_transport_db(tmp, {"id": "glm-5.3-flash", "providerID": "llmgw"}, 0, NOW, reasoning=25)
+            record = probe.capture_record(db, "probe-title", "llmgw/glm-5.3-flash", 64, NOW - 30_000, NOW, 240_000)
+            self.assertEqual(record["output_tokens"], 0)
+            self.assertEqual(record["reasoning_tokens"], 25)
+            self.assertEqual(record["completion_tokens"], 25)
+
+    def test_empty_completion_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_transport_db(tmp, {"id": "glm-5.3-flash", "providerID": "llmgw"}, 0, NOW)
+            with self.assertRaises(probe.Refusal) as caught:
+                probe.capture_record(db, "probe-title", "llmgw/glm-5.3-flash", 64, NOW - 30_000, NOW, 240_000)
+            self.assertIn("capture-empty", caught.exception.reason)
 
     def test_foreign_missing_and_overbound_captures_refuse(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -176,7 +195,8 @@ class CaptureTests(unittest.TestCase):
 class ComposeTests(unittest.TestCase):
     def test_proof_binds_witness_to_the_record(self):
         record = {"session_id": "ses_probe", "message_id": "msg_probe", "model_id": "glm-5.3-flash",
-                  "provider_id": "llmgw", "output_tokens": 4, "completed_ms": NOW, "finish": "stop"}
+                  "provider_id": "llmgw", "output_tokens": 4, "reasoning_tokens": 0,
+                  "completion_tokens": 4, "completed_ms": NOW, "finish": "stop"}
         proof = probe.compose_proof("configured-route-probe:ses_probe", "ip-10-0-0-1", "llmgw/glm-5.3-flash",
                                     "rev-one", "opencode:config:/cfg#provider.llmgw.models.glm-5.3-flash", record)
         self.assertEqual(proof["witness"]["configured_model"], proof["model"])
@@ -186,6 +206,17 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(proof["request"], {"kind": "configured_model_request", "max_output_tokens": 4, "tools": "none"})
         self.assertEqual(proof["result"], {"kind": "succeeded", "response_receipt": "opencode:assistant-message:msg_probe"})
         self.assertEqual(proof["observed_at"], record["completed_ms"])
+        self.assertIn("opencode:tokens-completion:4", proof["receipts"])
+
+    def test_proof_binds_the_reasoning_modeled_completion(self):
+        record = {"session_id": "ses_probe", "message_id": "msg_probe", "model_id": "glm-5.3-flash",
+                  "provider_id": "llmgw", "output_tokens": 0, "reasoning_tokens": 80,
+                  "completion_tokens": 80, "completed_ms": NOW, "finish": "stop"}
+        proof = probe.compose_proof("configured-route-probe:ses_probe", "ip-10-0-0-1", "llmgw/glm-5.3-flash",
+                                    "rev-one", "opencode:config:/cfg#provider.llmgw.models.glm-5.3-flash", record)
+        self.assertEqual(proof["request"]["max_output_tokens"], 80)
+        self.assertEqual(proof["witness"]["observed_max_output_tokens"], 80)
+        self.assertEqual(proof["witness"]["allowed_actual_models"], ["glm-5.3-flash"])
 
 
 if __name__ == "__main__":

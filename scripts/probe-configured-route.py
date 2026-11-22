@@ -16,7 +16,8 @@ producer:
 2. It runs exactly ONE bounded, neutral, tools-free configured-model request
    through the actual configured route via the local opencode transport.
 3. It reads the transport's own durable records (its SQLite store) — never log
-   inference — to capture model identity, output tokens and completion time.
+   inference — to capture model identity, completion tokens (text output plus
+   reasoning; providers account them differently) and completion time.
 4. It composes the `ProviderRequestProofSchema` proof from those receipts and,
    with `--submit` and the caller's existing BRIDGE_MCP_URL/BRIDGE_TOKEN
    environment (the same contract as scripts/recover-provider-batch.py),
@@ -282,10 +283,17 @@ def capture_record(db_path: str, title: str, configured_model: str, output_bound
         tokens = data.get("tokens") or {}
         completed = int((data.get("time") or {}).get("completed") or 0)
         output = int(tokens.get("output") or 0)
-        if output <= 0:
-            raise Refusal(3, "capture-empty: no output tokens recorded")
-        if output > output_bound:
-            raise Refusal(3, f"capture-overbound: {output} > {output_bound}")
+        reasoning = int(tokens.get("reasoning") or 0)
+        # Providers account the completion differently: some report text
+        # output, reasoning-modeled routes (e.g. llmgw/glm-5.3-flash) report
+        # the whole generation under `reasoning` with `output` 0. The ceiling
+        # the proof attests is the transport-recorded completion, the sum of
+        # both — still read from the durable record, never inferred.
+        completion = output + reasoning
+        if completion <= 0:
+            raise Refusal(3, "capture-empty: no completion tokens recorded")
+        if completion > output_bound:
+            raise Refusal(3, f"capture-overbound: {completion} > {output_bound}")
         if completed <= 0:
             raise Refusal(3, "capture-missing: no completion timestamp")
         if completed < probe_start_ms:
@@ -294,7 +302,9 @@ def capture_record(db_path: str, title: str, configured_model: str, output_bound
             raise Refusal(3, "capture-stale: past the freshness budget")
         return {"session_id": session_id, "message_id": msg[0],
                 "model_id": model.get("id"), "provider_id": model.get("providerID"),
-                "output_tokens": output, "completed_ms": completed, "finish": data.get("finish")}
+                "output_tokens": output, "reasoning_tokens": reasoning,
+                "completion_tokens": completion, "completed_ms": completed,
+                "finish": data.get("finish")}
     finally:
         con.close()
 
@@ -312,16 +322,18 @@ def compose_proof(proof_id: str, host: str, configured_model: str, config_revisi
         "result": {"kind": "succeeded", "response_receipt": response_receipt},
         "observed_at": record["completed_ms"],
         "receipts": [f"opencode:session:{record['session_id']}", response_receipt,
-                     f"opencode:tokens-output:{record['output_tokens']}"],
+                     f"opencode:tokens-output:{record['output_tokens']}",
+                     f"opencode:tokens-reasoning:{record['reasoning_tokens']}",
+                     f"opencode:tokens-completion:{record['completion_tokens']}"],
         "request": {"kind": "configured_model_request",
-                    "max_output_tokens": record["output_tokens"], "tools": "none"},
+                    "max_output_tokens": record["completion_tokens"], "tools": "none"},
         "actual_model": actual,
         "configuration_receipt": config_receipt,
         "witness": {
             "kind": "configured_proxy_request",
             "configured_model": configured_model,
             "allowed_actual_models": [actual],
-            "observed_max_output_tokens": record["output_tokens"],
+            "observed_max_output_tokens": record["completion_tokens"],
             "configuration_receipt": config_receipt,
         },
     }
@@ -337,8 +349,8 @@ def main(argv=None) -> int:
     parser.add_argument("--expect-model")
     parser.add_argument("--expect-config-revision")
     parser.add_argument("--host", help="Gateway inventory label; defaults to the failed attempt's host")
-    parser.add_argument("--max-output-tokens", type=int, default=64,
-                        help="Refuse the capture when the transport recorded more output tokens (default 64)")
+    parser.add_argument("--max-output-tokens", type=int, default=256,
+                        help="Refuse the capture when the transport recorded more completion tokens, output plus reasoning (default 256)")
     parser.add_argument("--freshness-seconds", type=int, default=240,
                         help="Refuse when the capture is older than this at proof time (default 240; hub gate is 300)")
     parser.add_argument("--cooldown-seconds", type=int, default=900,
