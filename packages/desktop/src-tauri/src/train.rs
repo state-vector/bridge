@@ -3678,6 +3678,36 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
             log(Some(key), &format!("queue[{qi}] {head_id} PR #{pr} live state is {st} (not OPEN) — unlandable, never a batch candidate, advancing to the next queue entry (card stays for the humans)"));
             return Ok(());
         }
+        // BR#23699 (superpositional@main stall, 2026-11-28): a queued PR whose
+        // live GitHub baseRefName is NOT the lane base can never land on this
+        // lane — `gh pr merge` writes to the PR's OWN base, and GitHub computes
+        // mergeable/mergeStateStatus against that base, so a stacked PR (base =
+        // its parent stack branch) reads CLEAN here every scan, reaches the
+        // batch, and is then silently Deferred at the write boundary ("the PR
+        // now targets a different base branch"): one local log line, no
+        // train_event, no card touch, no owner signal — the lane starves on
+        // phantom-ready cars (12h+, 0 merges, 2 gate-ready candidates held).
+        // Bounce it typed-gate hub-side like the BR#22592 reap: the card
+        // carries the retarget/re-stack brief and the queue_facts cls is
+        // honest ("blocked"). The write boundary keeps its Deferred guard —
+        // a mid-drain retarget defers this tick and bounces on the next scan.
+        if vstr(&facts, "baseRefName").is_some_and(|live| live != base) {
+            let live_base = vstr(&facts, "baseRefName").unwrap_or_default();
+            renew_lease(ctx, repo, base);
+            let defect = format!(
+                "PR #{pr} targets base {live_base}, not the lane base {base} — a PR stacked on another branch can never merge on this lane (merge writes to the PR's own base); retarget the PR to {base} or re-stack, re-verify, re-queue"
+            );
+            ctx.mcp("train_event", json!({
+                "repo": repo, "base": base, "kind": "bounced", "pr": pr, "task_id": head_id,
+                "head_sha": vstr(&facts, "headRefOid"),
+                "reason": defect, "bounce_kind": "gate",
+                "merge_state_status": vstr(&facts, "mergeStateStatus").unwrap_or(""),
+            }))?;
+            qfacts.push(json!({ "id": head_id, "pr": pr, "cls": "blocked" }));
+            ctx.note(&format!("bounced PR #{pr} [gate] — targets base {live_base}, not the lane base {base}"));
+            log(Some(key), &format!("queue[{qi}] {head_id} PR #{pr} targets base {live_base}, not the lane base {base} — phantom-ready stacked car bounced typed-gate (BR#23699), advancing to the next queue entry"));
+            return Ok(());
+        }
         let head_sha = vstr(&facts, "headRefOid").unwrap_or("").to_string();
         // BR#4996: the lane's base sha + verdict are read ONCE per
         // classification walk, LAZILY — only an entry that reaches the gate
@@ -8534,6 +8564,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wrong_base_pr_bounces_typed_gate_instead_of_silent_deferral_br23699() {
+        // The BR#23699 incident shape: a PR stacked on another branch (base =
+        // its parent stack branch) reads CLEAN against ITS OWN base, so the
+        // scan admitted it "ready" every tick while the write boundary
+        // silently Deferred it — no event, no card touch, a starved lane.
+        // The fix: the scan bounces it typed-gate hub-side and advances.
+        let repo = Repo::new("wrong-base");
+        let head = repo.side_commit("ready", "reviewed change");
+        repo.git(&["push", "-q", "origin", "HEAD:refs/pull/2/head"]);
+        let base = repo.git(&["rev-parse", "main"]);
+        let card = json!({ "id": "BR#2", "status": "blocked", "meta": {
+            "prs": [{ "repo": "o/r", "number": 2, "head_sha_at_acceptance": head }],
+            "merge_train": { "state": "queued", "pr": 2 }
+        } });
+        let (hub, calls) = mock_hub_with(move |params| {
+            let args = call_args(params);
+            match call_name(params).as_str() {
+                "get_artefact" if args["id"] == "BR#2" => Ok(card.clone()),
+                "get_artefact" => Err("unrelated task lookup failed".into()),
+                "train_status" => Ok(json!({"lanes":[{"lane":"o/r@main","currently":null}]})),
+                "train_history" => Ok(json!({"events":[]})),
+                "train_ci" => Ok(json!({"decided":"pending"})),
+                "train_lease" | "train_queue_facts" | "train_event" => Ok(json!({})),
+                other => panic!("unexpected hub operation {other}"),
+            }
+        });
+        let mut ctx = test_ctx(&hub);
+        ctx.workdir = repo.dir.to_string_lossy().to_string();
+        ctx.base_probe = true;
+        ctx.sh_mock = Some(std::sync::Arc::new(move |cmd, args| {
+            if cmd != "gh" { return None; }
+            if args.first() == Some(&"pr") {
+                if args[1] == "merge" { panic!("a wrong-base PR must never reach the merge write"); }
+                // GitHub computes mergeable/mergeStateStatus against the PR's
+                // OWN base — the phantom-ready read that starved the lane.
+                return Some(Ok(json!({ "state": "OPEN", "headRefOid": head,
+                    "baseRefName": "ready", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                    "mergeCommit": Value::Null
+                }).to_string()));
+            }
+            let endpoint = args.get(1).copied().unwrap_or("");
+            if endpoint == "repos/o/r" { return Some(Ok(json!({"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}).to_string())); }
+            if endpoint.contains("/rules/branches/") { return Some(Ok("[]".into())); }
+            if endpoint.ends_with("/commits/main") { return Some(Ok(json!({"sha":base,"committed_at":crate::logging::iso(now_ms())}).to_string())); }
+            if endpoint.contains("/check-runs?") { return Some(Ok(json!([{"id":1,"name":"Test","status":"completed","conclusion":"success"}]).to_string())); }
+            if endpoint.contains("/actions/runs?") { return Some(Ok("[]".into())); }
+            panic!("unexpected gh command {args:?}");
+        }));
+        let lane = json!({"queue":[json!({"id":"BR#2"})],"required_workflows":["Test"]});
+        let result = drive_lane_inner(&mut ctx, &lane, "o/r@main", "o/r", "main", 60_000, 10);
+        assert!(result.is_ok(), "{result:?}");
+        let calls = calls.lock().unwrap();
+        let bounce = calls.iter().find(|p| call_name(p) == "train_event" && call_args(p)["kind"] == "bounced")
+            .unwrap_or_else(|| panic!("expected a typed bounce, got {:?}", calls.iter().map(|p| call_name(p).to_string()).collect::<Vec<_>>()));
+        let args = call_args(bounce);
+        assert_eq!(args["bounce_kind"], json!("gate"));
+        assert_eq!(args["pr"], json!(2));
+        assert_eq!(args["base"], json!("main"));
+        let reason = args["reason"].as_str().unwrap();
+        assert!(reason.contains("ready") && reason.contains("not the lane base main"), "{reason}");
+        let facts = calls.iter().filter(|p| call_name(p) == "train_queue_facts").last()
+            .map(|p| call_args(p)["entries"].clone()).unwrap();
+        assert_eq!(facts, json!([{ "id": "BR#2", "pr": 2, "cls": "blocked" }]));
     }
 
     #[test]
