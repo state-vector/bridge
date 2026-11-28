@@ -161,7 +161,9 @@ export const TrainLineFactsSchema = z.object({
   queue_facts: z.object({
     at: z.number(),
     entries: z.array(z.object({ id: z.string(), pr: z.number().int().positive().nullish(),
-      cls: z.enum(["ready", "waiting", "conflict", "needs-review", "blocked"]), pr_hold: TrainPrHoldSchema.optional() })).optional(),
+      // "stacked" (BR#23699): live PR base ≠ lane base — not landable here
+      // until the parent lands / it is retargeted.
+      cls: z.enum(["ready", "waiting", "conflict", "needs-review", "blocked", "stacked"]), pr_hold: TrainPrHoldSchema.optional() })).optional(),
     candidates_observed: z.object({ at: z.number(), base_sha: z.string().min(1) }).optional(),
     scan: TrainQueueScanSchema.optional(),
     base_observed_at: z.number().optional(),
@@ -209,6 +211,9 @@ export function currentTrainCandidateWaits(queue: TrainLineFacts["queue"], q: Tr
     const entry = entries.get(car.id);
     if (car.pr == null || car.at == null || car.at > observation.at || entry?.pr !== car.pr) return null;
     if (car.conflict_park === true && entry.cls === "conflict") return "conflict" as const;
+    // BR#23699: a stacked car (live PR base ≠ lane base) is a named wait —
+    // the projection must never fold it into "needs a rebase".
+    if (entry.cls === "stacked") return "stacked" as const;
     return entry.cls === "waiting" ? entry.pr_hold ?? null : null;
   });
 }
@@ -332,7 +337,7 @@ export function projectTrainLine(f: TrainLineFacts, now: number): TrainLineProje
     }
     if (blockers.every(reason => reason !== null)) {
       const details = f.queue.slice(0, 3).map((car, i) => `PR #${car.pr} ${
-        blockers[i] === "draft" ? "is a draft" : blockers[i] === "changes_requested" ? "has changes requested" : "needs a rebase"}`);
+        blockers[i] === "draft" ? "is a draft" : blockers[i] === "changes_requested" ? "has changes requested" : blockers[i] === "stacked" ? "targets a stacked base branch — land its parent PR, then retarget it (gh pr edit --base)" : "needs a rebase"}`);
       if (f.queue.length > 3) details.push(`${f.queue.length - 3} more ${f.queue.length === 4 ? "PR is" : "PRs are"} not ready`);
       return make("candidate_wait", "Waiting on queued PRs",
         `Main is green. No queued PR is eligible: ${details.join("; ")}.`,

@@ -186,7 +186,7 @@ export interface KbTrainLease {
   expires_ts: number;
 }
 
-export type KbTrainEntryClass = "ready" | "waiting" | "conflict" | "needs-review" | "blocked";
+export type KbTrainEntryClass = "ready" | "waiting" | "conflict" | "needs-review" | "blocked" | "stacked";
 export type KbBaseRedPhase =
   | "diagnosing"
   | "fix_in_progress"
@@ -383,6 +383,9 @@ export interface KbTrainLane {
     entries: { id: string; pr?: number; cls: KbTrainEntryClass | string;
       repair?: { kind: string; checks?: { name: string; url?: string }[] };
       repair_task?: string;
+      /** BR#23699: the executor's per-entry reason for cls "stacked" —
+       *  names the live base branch and the retarget exit. */
+      note?: string;
     }[];
     conflict_pairs?: [number, number][];
     base_state?: {

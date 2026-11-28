@@ -272,7 +272,10 @@ export const TOOL_ARG_SCHEMAS = {
     // a batch was selected, merges were attempted, and NOTHING landed for
     // STALL_ALARM_TICKS consecutive ticks (default 3, env
     // MERGE_TRAIN_STALL_TICKS). The hub renders the STALLED lane/banner and
-    // files the one-per-episode alarm ask.
+    // files the one-per-episode alarm ask. BR#23699 widens the arm: a
+    // selected batch where every member DEFERRED before any gh attempt
+    // (stacked/retargeted base, closed PR, moved head) counts the same —
+    // the silent fake-busy class must fire the alarm too.
     // BR#4687 "updated": the executor's silent machine-rebase carry — the
     // train updates its OWN behind worker-authored branch and stamps the
     // carry the moment the update lands (no bounce, no status change).
@@ -366,7 +369,8 @@ export const TOOL_ARG_SCHEMAS = {
   // queue blocks. Executor-fed facts (it gates every entry it walks);
   // hub stores + serves them; classes: ready (merges this pass) |
   // waiting (checks/mergeability pending) | conflict | needs-review |
-  // blocked (protection/other).
+  // blocked (protection/other) | stacked (BR#23699: live PR base ≠ lane
+  // base — held until the parent lands or the PR is retargeted).
   train_queue_facts: z.looseObject({
     repo: z.string(),
     base: z.string().optional(),
@@ -374,7 +378,7 @@ export const TOOL_ARG_SCHEMAS = {
     entries: z.array(z.looseObject({
       id: z.string(),
       pr: z.number().int().optional(),
-      cls: z.enum(["ready", "waiting", "conflict", "needs-review", "blocked"]),
+      cls: z.enum(["ready", "waiting", "conflict", "needs-review", "blocked", "stacked"]),
       pr_hold: TrainPrHoldSchema.optional(),
       repair: CandidateRepairSchema.optional(),
       integration: CandidateIntegrationSchema.optional(),

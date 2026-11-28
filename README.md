@@ -2879,8 +2879,16 @@ main landed nothing. Two laws close the class:
   `stalled_resolution` block (batch / ticks / for_ms / last_error / the episode's
   OPEN alarm ask verbatim / the unblock) that the trains panel renders as an AMBER
   banner pinned directly below the red blocked banner, suppressed while base-red
-  owns the lane, and gone the moment anything lands. A tick that never attempts
-  (empty batch, no merge leg) is idle, not stalled; any landing resets the episode.
+  owns the lane, and gone the moment anything lands. An EMPTY batch is idle,
+  not stalled; any landing resets the episode. BR#23699 widens the arm: a
+  selected batch where every member DEFERS at the write boundary before any gh
+  attempt (stacked/retargeted base, closed PR, moved head) counts the same —
+  the 2026-11-29 superpositional@main receipt: PRs #4190/#4191, stacked on
+  `fix/overlay-wire-phase2a`/`phase3`, were deferred every tick for 705 minutes
+  while the deferral logged to the executor's local log only and the stall
+  tracker read each tick as idle. The tick's deferral reason now feeds
+  `last_error`, so the STALLED banner names the real exit ("action the named
+  error"), not just "restart the gateway".
 - **Merge-method fallback**: a merge-method refusal (`…not allowed on this
   repository` — or the ruleset-era answer `the base branch policy prohibits the
   merge`, BR#6673: a branch ruleset pinning `allowed_merge_methods` to
@@ -2892,6 +2900,18 @@ main landed nothing. Two laws close the class:
   so a policy mismatch lands the member instead of looping 945 times. A fallback
   success still rides the full merged-event path (provenance stamp, awaiting-CI
   settle) — nothing is waved through.
+- **Stacked cars classify loudly (BR#23699)**: a queued car whose LIVE PR base
+  branch is not the lane base (`baseRefName ≠ base` — a PR stacked on a feature
+  branch, MERGEABLE/CLEAN against its parent) is classified `cls: "stacked"` by
+  the scan walk, with a note naming the live base and the exit: land the parent
+  PR, then retarget (`gh pr edit <pr> --base <base>`), or delete the merged
+  parent branch so GitHub auto-retargets. It never enters a batch, never
+  bounces (the card is held, not de-queued), and the hub renders it held with
+  the note on the queue block and the lane card — never "eligible to merge
+  now", never the fake-busy checking line. The write-boundary deferral that
+  used to be a one-line local log stays as the fail-closed backstop and now
+  names the same exit. An unreadable `baseRefName` stays fail-open to the old
+  behavior.
 
 After a merge in a batch, the gateway briefly rechecks GitHub mergeability
 when the provider is still computing it. Before it lands another member, it

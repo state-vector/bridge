@@ -16962,13 +16962,19 @@ export class KnowledgeHub {
     // says executor breakage, never the fake-busy "checking" vocabulary
     // that hid the 2026-10-30 refusal loop. Names the batch, the duration,
     // and WHY (the executor's last error); the unblock is the restart.
+    // BR#23699 widens the arm: a batch where every member DEFERRED before
+    // any gh attempt (stacked/retargeted base, closed PR, moved head) is
+    // the SAME episode class — the 2026-11-29 superpositional@main
+    // starvation read fake-busy for 705 minutes because deferral ticks
+    // counted as idle; the last error now names the deferral reason and
+    // the unblock names both exits.
     else if (queue.length > 0 && stalledBlock) {
       const st: any = stalledBlock;
       const batchStr = (Array.isArray(st.batch) ? st.batch : []).map((p: any) => `#${Number(p)}`).filter((s: string) => s !== "#0").join(", ");
       const ticks = Math.max(0, Math.floor(Number(st.ticks ?? 0) || 0));
       const mins = Math.max(1, Math.round(Number(st.for_ms ?? 0) / 60_000));
       const errNote = String(st.last_error ?? "").trim();
-      reason = `merge-train: STALLED — ${batchStr || "the batch"} selected to merge, 0 landed in ${mins}m (${ticks} tick(s))${errNote ? ` — last error: ${errNote.slice(0, 160)}` : ""} — likely executor breakage; restart the gateway onto the current build`;
+      reason = `merge-train: STALLED — ${batchStr || "the batch"} selected to merge, 0 landed in ${mins}m (${ticks} tick(s))${errNote ? ` — last error: ${errNote.slice(0, 160)}` : ""} — likely executor breakage or a structural deferral; restart the gateway onto the current build or action the named error`;
     }
     else if (meta.zombie) {
       // BR#4129: the last holder was evicted mid-queue — show WHY the lane is
@@ -23795,13 +23801,14 @@ Keep changes and disposition receipts on the affected task. Finish this recovery
 
         // 1. Queued cars (already verify-accepted onto the merge train).
         // When the executor walk completed without terminating early on a bounce
-        // (every walked entry is "ready" or "waiting"), any queued card that was
+        // (every walked entry is "ready", "waiting", or "stacked" — the
+        // BR#23699 loud advance, not a bounce), any queued card that was
         // already queued BEFORE the walk (`status_ts <= qfAt`) and has NO entry in
         // `facts` was skipped by the walk because its PR is CLOSED on GitHub.
         const qfAt = Number(meta.lane?.queue_facts?.at ?? 0);
         const walkCompletedWithoutBounce =
           facts.length > 0 &&
-          facts.every((e: any) => e.cls === "ready" || e.cls === "waiting");
+          facts.every((e: any) => e.cls === "ready" || e.cls === "waiting" || e.cls === "stacked");
         for (const q of queue) {
           seenCards.add(q.id);
           if (q.pr) seenPrs.add(Number(q.pr));
@@ -23837,6 +23844,20 @@ Keep changes and disposition receipts on the affected task. Finish this recovery
           const skippedByWalk = walkCompletedWithoutBounce && cls === "" && (!qCardRow || Number(qCardRow.status_ts ?? 0) <= qfAt);
           if (cls === "conflict" || cls === "blocked" || skippedByWalk) {
             inProgress++;
+          } else if (cls === "stacked") {
+            // BR#23699: a stacked car is held with a named exit — never
+            // "eligible to merge now" (the write boundary defers it) and
+            // never the fake-busy checking line.
+            batchCandidates.push({
+              id: q.id,
+              ...(q.pr ? { pr: q.pr } : {}),
+              ...(q.bounces != null ? { bounces: q.bounces } : {}),
+              ...(q.over_budget ? { over_budget: true } : {}),
+              state: "waiting",
+              detail: typeof fact?.note === "string" && fact.note.trim()
+                ? `stacked — ${String(fact.note).trim()}`
+                : `stacked — the PR targets a base branch other than ${lane.base}; land its parent PR, then retarget (gh pr edit --base)`,
+            });
           } else if (cls === "needs-review" || fact?.pr_hold === "draft" || fact?.pr_hold === "changes_requested") {
             batchCandidates.push({
               id: q.id,

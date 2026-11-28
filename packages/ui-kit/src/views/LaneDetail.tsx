@@ -115,6 +115,7 @@ export function LaneDetailView({ task, lane, loaded, error, receivedAt, now, ver
               : fact?.cls === "blocked" ? "Failing checks / blocked"
               : fact?.cls === "conflict" ? "Merge conflict"
               : fact?.cls === "needs-review" ? "Needs review"
+              : fact?.cls === "stacked" ? (fact.note?.trim() ? fact.note : "Stacked base — land the parent PR, then retarget")
               : fact?.cls === "waiting" ? "Waiting for checks / lane" : "Readiness unconfirmed";
             return <li key={`${entry.id}-${entry.pr}`}>
               <div>{entry.pr && <><a href={`https://github.com/${repo}/pull/${entry.pr}`} target="_blank" rel="noreferrer">PR #{entry.pr}</a> · </>}

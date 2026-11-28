@@ -37,6 +37,13 @@ export const TrainEntryClassSchema = z.enum([
   "conflict",
   "needs-review",
   "blocked",
+  // BR#23699: a queued car whose LIVE PR base branch is not the lane base —
+  // a stacked PR. It is not landable on this lane as-is (the write boundary
+  // defers it forever), so the scan classifies it LOUDLY instead of letting
+  // the lane read the fake-busy "checking review, signatures and CI" line
+  // that hid the 2026-11-29 705-minute starvation. Exit: land the parent
+  // PR (+ delete its branch → GitHub auto-retargets) or `gh pr edit --base`.
+  "stacked",
 ]);
 export type TrainEntryClass = z.infer<typeof TrainEntryClassSchema>;
 
@@ -325,7 +332,15 @@ export type TrainCandidateActivity =
 
 const ActivityFactsSchema = z.object({
   at: z.number(),
-  entries: z.array(z.object({ id: z.string(), cls: TrainEntryClassSchema, error: z.string().optional() })),
+  entries: z.array(z.object({
+    id: z.string(),
+    cls: TrainEntryClassSchema,
+    error: z.string().optional(),
+    // BR#23699: the executor's per-entry reason for the "stacked" class —
+    // carries the live base branch and the retarget command so the lane
+    // card names the exit on plain reading.
+    note: z.string().optional(),
+  })),
 });
 
 export function trainCandidateActivity(head: string | null, facts: unknown, now: number): TrainCandidateActivity | null {
@@ -337,6 +352,12 @@ export function trainCandidateActivity(head: string | null, facts: unknown, now:
   switch (current?.cls) {
     case "needs-review": return { class: "awaiting-review", note: `waiting on ${head} — the current PR head needs a fresh review before it can merge` };
     case "blocked": case "conflict": return { class: "held-checks", note: `held on ${head} — PR has failing head checks or conflicts` };
+    case "stacked": return {
+      class: "held-checks",
+      note: current.note
+        ? `held on ${head} — ${current.note}`
+        : `held on ${head} — the PR targets a stacked base branch, not the lane base; land its parent PR or retarget it (gh pr edit --base)`,
+    };
     case "waiting": return { class: "waiting-checks", note: `waiting on ${head} — PR checks or mergeability still running` };
     case "ready": case undefined: return { class: "merge-checks", note: `working on ${head} — checking review, signatures and CI before merging` };
   }

@@ -314,6 +314,12 @@ struct Ctx {
     tick_attempted: bool,
     tick_landed: u32,
     tick_error: Option<String>,
+    /// BR#23699: the last write-boundary DEFERRAL reason this tick (a
+    /// batch member that never reached a gh merge call). Feeds
+    /// stall_settle's last_error when no hard error ended the tick, so a
+    /// selected-but-never-attempted batch stalls LOUDLY with its real
+    /// reason instead of reading idle.
+    tick_deferred: Option<String>,
     /// Per-(lane, sha) auto-rerun guard for rapid red-train self-healing:
     /// when a lane stops on a failing required workflow (no burst bisect),
     /// the executor automatically triggers one `gh run rerun` per `(key, sha)`
@@ -462,6 +468,7 @@ impl Ctx {
             tick_attempted: false,
             tick_landed: 0,
             tick_error: None,
+            tick_deferred: None,
             auto_rerun_shas: std::collections::HashSet::new(),
             auto_deploy_dispatched_shas: std::collections::HashMap::new(),
             cancelled_redundant_runs: std::collections::HashSet::new(),
@@ -1561,10 +1568,17 @@ fn method_fallback_merge(ctx: &mut Ctx, key: &str, repo: &str, base: &str, pr: i
 /// there, which the event handler requires.
 fn stall_settle(ctx: &mut Ctx, key: &str) {
     let batch = std::mem::take(&mut ctx.tick_batch);
-    let attempted = ctx.tick_attempted;
     let landed = ctx.tick_landed;
-    let err = ctx.tick_error.clone().unwrap_or_default();
-    let (next, _fire) = stall_next(ctx.stall.get(key), &batch, attempted, landed, &err, now_ms(), stall_alarm_ticks());
+    // BR#23699: a hard tick error outranks the deferral reason, but a tick
+    // that ended with only write-boundary deferrals (no gh attempt, no
+    // error) still carries WHY — the silent arm of the stall law.
+    let err = ctx
+        .tick_error
+        .clone()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| ctx.tick_deferred.clone())
+        .unwrap_or_default();
+    let (next, _fire) = stall_next(ctx.stall.get(key), &batch, landed, &err, now_ms(), stall_alarm_ticks());
     match next {
         Some(st) => {
             log(
@@ -1580,7 +1594,7 @@ fn stall_settle(ctx: &mut Ctx, key: &str) {
         }
         None => {
             if ctx.stall.remove(key).is_some() {
-                log(Some(key), "stall episode cleared — the batch landed (or the lane stopped attempting)");
+                log(Some(key), "stall episode cleared — the batch landed (or the queue went idle)");
             }
         }
     }
@@ -1724,8 +1738,9 @@ fn stall_alarm_ticks() -> u32 {
 /// One lane's batch-stall episode state.
 #[derive(Clone, Debug, PartialEq)]
 struct BatchStall {
-    /// Consecutive land-0 ticks (batch non-empty + a merge attempt ran +
-    /// nothing landed).
+    /// Consecutive land-0 ticks (batch non-empty + nothing landed — merges
+    /// refused, or every member deferred at the write boundary before any
+    /// gh attempt: BR#23699's silent arm).
     ticks: u32,
     /// Episode start (ms epoch) — the display's "none landed in Xm".
     since_ms: u64,
@@ -1741,21 +1756,25 @@ struct BatchStall {
 
 /// The stall counter's transition law, pure for the fixture. Called once per
 /// lane per tick (after the walk's landing leg settled, Ok or Err). A tick
-/// counts as STALLED only when a batch was selected, a merge attempt ran,
-/// and NOTHING landed — a lane that never attempts is idle, not stalled, and
-/// any landing resets the episode (progress is the anti-alarm).
+/// counts toward the STALL episode when a batch was selected and NOTHING
+/// landed — in BOTH failure arms: merges attempted and refused (the
+/// BR#5376 receipt: gh refusals logged locally only) AND merges never
+/// attempted because every member deferred at the write boundary (the
+/// BR#23699 receipt: stacked PRs deferred on baseRefName for 705 minutes
+/// with zero hub events while the lane read fake-busy "checking review,
+/// signatures and CI"). An EMPTY batch is idle, not stalled, and any
+/// landing resets the episode (progress is the anti-alarm).
 /// Returns the next state (None = no active episode) and whether the
 /// threshold event should fire this tick.
 fn stall_next(
     prev: Option<&BatchStall>,
     batch: &[i64],
-    attempted: bool,
     landed: u32,
     last_error: &str,
     now_ms: u64,
     threshold: u32,
 ) -> (Option<BatchStall>, bool) {
-    if batch.is_empty() || !attempted || landed > 0 {
+    if batch.is_empty() || landed > 0 {
         return (None, false);
     }
     let (ticks, since_ms, was_fired) = match prev {
@@ -1983,6 +2002,7 @@ fn drive_lane(ctx: &mut Ctx, lane: &Value) {
     ctx.tick_attempted = false;
     ctx.tick_landed = 0;
     ctx.tick_error = None;
+    ctx.tick_deferred = None;
     ctx.note(&format!("ticking {key}"));
     let result = drive_lane_inner(ctx, lane, &key, &repo, &base, typical_ms, burst_cap);
     ctx.operation_deadline = None;
@@ -2212,8 +2232,14 @@ fn candidate_ready_to_land(ctx: &mut Ctx, repo: &str, base: &str, cand: &BatchCa
     if vstr(&facts, "headRefOid") != Some(&cand.head_sha) {
         return Ok(Deferred("GitHub no longer reports the selected reviewed head".into()));
     }
-    if vstr(&facts, "baseRefName").is_some_and(|current| current != base) {
-        return Ok(Deferred("the PR now targets a different base branch".into()));
+    if let Some(current) = vstr(&facts, "baseRefName").filter(|current| *current != base) {
+        // BR#23699: the scan now classifies stacked cars loudly (cls
+        // "stacked") so this arm should be unreachable for them — it stays
+        // as the write-boundary backstop, now naming the exit.
+        return Ok(Deferred(format!(
+            "PR #{n} targets {current}, not {base} (stacked/retargeted base) — land its parent PR, then retarget (gh pr edit {n} --base {base})",
+            n = cand.pr
+        )));
     }
     if let Some(hold) = pr_hold(&facts) {
         return Ok(BatchCandidateReadiness::Held(hold));
@@ -3678,6 +3704,36 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
             log(Some(key), &format!("queue[{qi}] {head_id} PR #{pr} live state is {st} (not OPEN) — unlandable, never a batch candidate, advancing to the next queue entry (card stays for the humans)"));
             return Ok(());
         }
+        // BR#23699: a queued car whose LIVE PR base branch is not the lane
+        // base is STACKED. GitHub reports it MERGEABLE/CLEAN against its
+        // stacked parent, so every downstream gate reads it "ready" — but
+        // the write boundary (candidate_ready_to_land) defers it on
+        // baseRefName != base forever, silently: local log only, zero hub
+        // events, zero merge attempts, so the BR#5376 stall tracker reads
+        // the tick as idle and never fires. That is exactly the 2026-11-29
+        // superpositional@main receipt: PR #4190 stacked on
+        // fix/overlay-wire-phase2a and #4191 on phase3 read fake-busy
+        // "checking review, signatures and CI" for 705 minutes with the
+        // starve banner as the only signal. Classify it loudly HERE — the
+        // scan owns admission truth, and the entry is NOT a batch
+        // candidate on this lane until the parent lands (GitHub
+        // auto-retargets when the parent's branch is deleted) or the PR
+        // is retargeted (gh pr edit --base). An unreadable/absent
+        // baseRefName stays fail-open to the old behavior; the write
+        // boundary remains the backstop either way.
+        let live_base = vstr(&facts, "baseRefName").unwrap_or("").to_string();
+        if !live_base.is_empty() && live_base != base {
+            qfacts.push(json!({
+                "id": head_id, "pr": pr, "cls": "stacked",
+                "note": format!(
+                    "PR #{pr} targets {live_base}, not {base} (stacked base) — land its parent PR, then retarget (gh pr edit {pr} --base {base}) or delete the merged parent branch so GitHub retargets"
+                ),
+            }));
+            log(Some(key), &format!(
+                "queue[{qi}] PR #{pr} ({head_id}) STACKED — live base branch {live_base} ≠ lane base {base}; not a batch candidate on this lane (BR#23699); exit: land the parent / retarget"
+            ));
+            return Ok(());
+        }
         let head_sha = vstr(&facts, "headRefOid").unwrap_or("").to_string();
         // BR#4996: the lane's base sha + verdict are read ONCE per
         // classification walk, LAZILY — only an entry that reaches the gate
@@ -4425,6 +4481,12 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 continue;
             }
             Ok(BatchCandidateReadiness::Deferred(reason) | BatchCandidateReadiness::Recomputing(reason)) => {
+                // BR#23699: record the deferral reason for the stall tracker —
+                // a batch where every member defers (no gh attempt) must stall
+                // LOUDLY with its real reason, not read as an idle tick.
+                if ctx.tick_error.is_none() {
+                    ctx.tick_deferred = Some(trunc(&reason, 240).to_string());
+                }
                 log(Some(key), &format!("PR #{pr}: {} — leaving it for a fresh check and continuing other changes", trunc(&reason, 240)));
                 continue;
             }
@@ -5777,6 +5839,7 @@ fn ctx_for_daemon(cfg: &DaemonTrainConfig) -> Result<Ctx, String> {
         tick_attempted: false,
         tick_landed: 0,
         tick_error: None,
+        tick_deferred: None,
         auto_rerun_shas: std::collections::HashSet::new(),
         auto_deploy_dispatched_shas: std::collections::HashMap::new(),
         cancelled_redundant_runs: std::collections::HashSet::new(),
@@ -6647,48 +6710,66 @@ mod tests {
     }
 
     #[test]
-    fn stall_never_starts_without_an_attempt_or_a_batch_br5376() {
-        let (batch, attempted, th) = stall(3);
+    fn stall_never_starts_without_a_batch_br5376_br23699() {
+        let (batch, _attempted, th) = stall(3);
         // no batch → idle, never stalled
-        assert_eq!(stall_next(None, &[], attempted, 0, "", T0, th).0, None);
-        // batch but no attempt (identity gate, pre-merge skip) → not a stall
-        assert_eq!(stall_next(None, &batch, false, 0, "", T0, th).0, None);
+        assert_eq!(stall_next(None, &[], 0, "", T0, th).0, None);
         // any landing resets (or never starts) the episode — progress is the
         // anti-alarm
-        let (next, fire) = stall_next(None, &batch, attempted, 1, "", T0, th);
+        let (next, fire) = stall_next(None, &batch, 1, "", T0, th);
         assert_eq!(next, None);
         assert!(!fire);
     }
 
     #[test]
+    fn stall_counts_the_silent_all_deferred_arm_br23699() {
+        // BR#23699 receipt: a non-empty batch where every member DEFERRED
+        // before any gh attempt (stacked/retargeted base, closed PR, moved
+        // head) reads as a land-0 tick — the 2026-11-29 superpositional@main
+        // starvation counted these as idle for 705 minutes.
+        let (batch, _attempted, th) = stall(3);
+        let reason = "PR #4190 targets fix/overlay-wire-phase2a, not main (stacked/retargeted base) — land its parent PR, then retarget";
+        let (s1, f1) = stall_next(None, &batch, 0, reason, T0, th);
+        let s1 = s1.unwrap();
+        assert!(!f1);
+        assert_eq!(s1.ticks, 1);
+        assert_eq!(s1.last_error, reason);
+        let (s2, f2) = stall_next(Some(&s1), &batch, 0, reason, T0 + 45_000, th);
+        assert!(!f2);
+        let (s3, f3) = stall_next(Some(&s2.unwrap()), &batch, 0, reason, T0 + 90_000, th);
+        assert!(f3, "threshold crossing fires on the silent arm too");
+        assert!(s3.unwrap().fired);
+    }
+
+    #[test]
     fn stall_accumulates_and_fires_exactly_once_per_episode_br5376() {
-        let (batch, attempted, th) = stall(3);
-        let (s1, f1) = stall_next(None, &batch, attempted, 0, "refused: not allowed", T0, th);
+        let (batch, _attempted, th) = stall(3);
+        let (s1, f1) = stall_next(None, &batch, 0, "refused: not allowed", T0, th);
         let s1 = s1.unwrap();
         assert!(!f1);
         assert_eq!(s1.ticks, 1);
         assert_eq!(s1.since_ms, T0);
         assert_eq!(s1.last_error, "refused: not allowed");
-        let (s2, f2) = stall_next(Some(&s1), &batch, attempted, 0, "refused: not allowed", T0 + 45_000, th);
+        let (s2, f2) = stall_next(Some(&s1), &batch, 0, "refused: not allowed", T0 + 45_000, th);
         let s2 = s2.unwrap();
         assert!(!f2);
         assert_eq!(s2.ticks, 2);
         assert_eq!(s2.since_ms, T0, "episode start never re-inits");
-        let (s3, f3) = stall_next(Some(&s2), &batch, attempted, 0, "refused: not allowed", T0 + 90_000, th);
+        let (s3, f3) = stall_next(Some(&s2), &batch, 0, "refused: not allowed", T0 + 90_000, th);
         let s3 = s3.unwrap();
         assert!(f3, "threshold crossing fires");
         assert!(s3.fired, "the episode remembers its own alarm");
         // a REPEAT crossing never re-fires — one event per episode
-        let (_s4, f4) = stall_next(Some(&s3), &batch, attempted, 0, "refused: not allowed", T0 + 135_000, th);
+        let (_s4, f4) = stall_next(Some(&s3), &batch, 0, "refused: not allowed", T0 + 135_000, th);
         assert!(!f4);
     }
 
     #[test]
     fn stall_resets_the_moment_anything_lands_br5376() {
-        let (batch, attempted, th) = stall(3);
-        let (s1, _) = stall_next(None, &batch, attempted, 0, "e", T0, th);
+        let (batch, _attempted, th) = stall(3);
+        let (s1, _) = stall_next(None, &batch, 0, "e", T0, th);
         let s1 = s1.unwrap();
-        let (s2, f2) = stall_next(Some(&s1), &batch, attempted, 2, "e", T0 + 45_000, th);
+        let (s2, f2) = stall_next(Some(&s1), &batch, 2, "e", T0 + 45_000, th);
         assert_eq!(s2, None, "a landed prefix settles the episode");
         assert!(!f2);
     }
@@ -7562,6 +7643,7 @@ mod tests {
             tick_attempted: false,
             tick_landed: 0,
             tick_error: None,
+            tick_deferred: None,
             auto_rerun_shas: std::collections::HashSet::new(),
             auto_deploy_dispatched_shas: std::collections::HashMap::new(),
             cancelled_redundant_runs: std::collections::HashSet::new(),
@@ -7960,6 +8042,61 @@ mod tests {
             Some(&json!(true)),
             "the dead car's published fact must carry resolved:true, got {:?}",
             entry
+        );
+    }
+
+    #[test]
+    fn stacked_base_classifies_loudly_and_advances_br23699() {
+        // The 2026-11-29 superpositional@main receipt: the lane's two held
+        // cars were STACKED — live baseRefName fix/overlay-wire-phase2a /
+        // fix/overlay-wire-phase3 ≠ lane base main. GitHub read them
+        // MERGEABLE/CLEAN against their stacked parent, the scan admitted
+        // them toward the batch, and the write boundary
+        // (candidate_ready_to_land) Deferred them EVERY tick — local log
+        // only, zero hub events, zero merge attempts — so the BR#5376 stall
+        // tracker read the tick as idle and the lane read fake-busy
+        // "checking review, signatures and CI" for 705 minutes. The scan
+        // now classifies the car "stacked" with the named exit and
+        // advances: no merge attempt, no bounce, the hub renders the hold.
+        let gh = FakeGh::new("{\"number\":40,\"state\":\"OPEN\",\"headRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"mergeCommit\":null,\"mergedAt\":null,\"baseRefName\":\"fix/overlay-wire-phase2a\",\"isDraft\":false,\"reviewDecision\":\"APPROVED\"}");
+        let (hub, calls) = mock_hub(vec![
+            ok(json!({ "note": "lease granted — lane was free" })),   // acquire
+            ok(json!({ "id": "BR#1", "status": "in_progress", "meta": {
+                "prs": [ { "repo": "state-vector/bridge", "number": 40, "base": "main" } ],
+                "merge_train": { "pr": 40, "state": "queued" },
+            } })),                                                    // get_artefact BR#1
+            ok(json!({ "ok": true })),                                // publish checked entries
+            ok(json!({ "lanes": [ { "lane": "state-vector/bridge@main", "queue": [], "currently": null, "stop": null } ] })), // release_if_idle status
+            ok(json!({ "note": "lease released — idle" })),           // release
+        ]);
+        let mut ctx = test_ctx(&hub);
+        gh.attach(&mut ctx);
+        drive_lane(&mut ctx, &lane());
+        let recorded = calls.lock().unwrap();
+        let names: Vec<String> = recorded.iter().map(call_name).collect();
+        assert!(
+            !names.iter().any(|n| n == "train_event"),
+            "a stacked car is a loud classification, not a bounce — no train_event, got {:?}",
+            names
+        );
+        let pub_idx = names.iter().position(|n| n == "train_queue_facts")
+            .unwrap_or_else(|| panic!("the walk must publish its checked entries, got {:?}", names));
+        let facts = call_args(&recorded[pub_idx]);
+        let entry = facts
+            .pointer("/entries")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().find(|e| e.get("id").and_then(|i| i.as_str()) == Some("BR#1")))
+            .unwrap_or_else(|| panic!("BR#1 must appear in the published facts, got {:?}", facts));
+        assert_eq!(
+            entry.get("cls"),
+            Some(&json!("stacked")),
+            "the live-base mismatch must classify stacked, got {:?}",
+            entry
+        );
+        let note = String::from(entry.get("note").and_then(|v| v.as_str()).unwrap_or(""));
+        assert!(
+            note.contains("fix/overlay-wire-phase2a") && note.contains("retarget"),
+            "the note must name the live base and the exit, got: {note}"
         );
     }
 
@@ -8378,6 +8515,7 @@ mod tests {
                 tick_attempted: false,
                 tick_landed: 0,
                 tick_error: None,
+                tick_deferred: None,
                 auto_rerun_shas: std::collections::HashSet::new(),
                 auto_deploy_dispatched_shas: std::collections::HashMap::new(),
                 cancelled_redundant_runs: std::collections::HashSet::new(),
