@@ -474,9 +474,18 @@ failure determines which repair, typed prerequisites, and review stay ahead
 of owed turns. Other recovery work participates in the bound. For blocked
 work creation age still drives diagnosis. Idle capacity with eligible work for two minutes produces a
 `dispatch_starved` incident, and the alarm repeats every 30 minutes while the
-scheduler stays starved. The `stats` surface carries `starved_1h` (starvation
+scheduler stays starved — throttled on the durable ledger row, so a health-row
+flicker cannot reset the pace (BR#6992). A card whose claim the lifecycle
+gates refuse is not eligible work: each pre-claim gate rejection is a durable
+receipt that holds the card under the `lifecycle_gate` reason (re-probe after
+15 minutes), and three unchanged-card rejections park it on a 6-hour window
+with one throttled `dispatch_candidate_parked` signal naming the exact gate —
+a host cannot starve on a card it can never claim, and editing the card
+re-derives eligibility instantly. The `stats` surface carries `starved_1h`
+(starvation
 alarms in the trailing hour), per-host `starved_since` and held counts by
-reason, and a retry-budget pile over 30 tasks raises one `retry_budget_pile`
+reason, `lifecycle_parked` (parked cards with oldest age and sample ids), and
+a retry-budget pile over 30 tasks raises one `retry_budget_pile`
 class alarm per 30 minutes naming the storm. A writer killed at startup —
 interrupted within 30 seconds of its begin with the runner's exact
 startup-interrupt stderr, zero stdout and no cause — is stamped with the

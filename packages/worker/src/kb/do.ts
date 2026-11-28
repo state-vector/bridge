@@ -350,6 +350,25 @@ const LAUNCH_SIGNAL_SKEW_MS = 10_000;
  *  fresh wait of this length instead of leaving an expired atom in place
  *  (24h, mirroring the churn-guard cooldown that put BR#3124 on a timer). */
 const ANCHOR_REARM_MS = 24 * 60 * 60_000;
+/** BR#6992 (recurring starve episodes): a machine claim the lifecycle gates
+ *  refused (dispatch_candidate_rejected) is not eligible work. The receipt
+ *  holds the card out of selection for this long after the LAST rejection —
+ *  the runner's idle re-poll is ≤5s (gateway_pipeline.rs), so the lapse →
+ *  retry → re-reject turn completes well inside the 120s starve threshold
+ *  and the stamp never sees a gated card as eligible. Any real state change
+ *  on the card (status_ts moves) invalidates the receipts immediately. */
+const LIFECYCLE_GATE_PROBE_MS = 15 * 60_000;
+/** BR#6992 — receipts this many strikes deep (with no card state change in
+ *  between) prove the card is DETERMINISTICALLY unclaimable by dispatch, not
+ *  a transient race: the hold stretches to the park window and the health
+ *  sweep speaks the park (note + throttled signal) so the card carries its
+ *  own why instead of cycling silently. */
+const LIFECYCLE_GATE_STRIKES = 3;
+/** BR#6992 — the parked (≥3-strike) hold window: the card is re-probed at
+ *  6h cadence instead of 15m while its claim gate keeps refusing. Bounded
+ *  and self-reverting — a card edit, registration or supersession re-derives
+ *  eligibility instantly via status_ts. */
+const LIFECYCLE_GATE_PARK_MS = 6 * 60 * 60_000;
 /** BR#5377 F1: the human-actor test for the verdict-apply note (mirrors
  *  machine.ts HUMAN_ACTOR — prose attribution, not legality: the gate itself
  *  stays in machine.ts). Distinguishes "accepted by human" (a panel ratify of
@@ -5233,6 +5252,13 @@ export class KnowledgeHub {
         task_id TEXT NOT NULL, host TEXT NOT NULL, fingerprint TEXT NOT NULL,
         PRIMARY KEY (task_id, host, fingerprint)
       );
+      CREATE TABLE IF NOT EXISTS dispatch_claim_rejections (
+        task_id TEXT PRIMARY KEY,
+        strikes INTEGER NOT NULL,
+        last_rejected_at INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL,
+        reason TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS workspaces (
         slug TEXT PRIMARY KEY,
         owner TEXT NOT NULL,
@@ -7988,6 +8014,22 @@ export class KnowledgeHub {
     for (const r of this.state.storage.sql.exec(
       `SELECT task_id AS tid, host AS host, fingerprint AS fp FROM executor_start_rejections WHERE task_id IN (SELECT value FROM json_each(?))`, idList,
     ).toArray()) startupRejections.add(`${String(r.tid)}\u0000${String(r.host)}\u0000${String(r.fp)}`);
+    // BR#6992 (recurring starve episodes) — lifecycle-gate rejection receipts.
+    // A machine claim the card's lifecycle gates refused is NOT eligible work,
+    // no matter how eligible the card's shape looks to the reason cascade:
+    // the recurring-starve host showed exactly this card (a reconcile-spawned
+    // verify duty whose claim is deterministically rejected) counted eligible
+    // every poll, rejected every poll, feeding the starve alarm forever.
+    // Bulk-prefetch per sweep; the row loop holds the card while the receipt
+    // is fresh and deletes receipts whose updated_ts no longer matches (any
+    // real edit to the card may be the fix for the gate condition itself).
+    const gateRejections = new Map<string, { strikes: number; at: number; updatedTs: number; reason: string }>();
+    for (const r of this.state.storage.sql.exec(
+      `SELECT task_id AS tid, strikes AS strikes, last_rejected_at AS at, updated_ts AS updated_ts, reason AS reason
+       FROM dispatch_claim_rejections WHERE task_id IN (SELECT value FROM json_each(?))`, idList,
+    ).toArray()) gateRejections.set(String(r.tid), {
+      strikes: Number(r.strikes), at: Number(r.at), updatedTs: Number(r.updated_ts), reason: String(r.reason ?? ""),
+    });
     const routeFailures = new Map(this.state.storage.sql.exec(
       `SELECT route_key, failed_at FROM scheduler_provider_routes WHERE host=? AND failed_at>0`, host,
     ).toArray().map(row => [String(row.route_key), Number(row.failed_at)]));
@@ -8041,7 +8083,12 @@ export class KnowledgeHub {
           && recoveryPermitMatches(state, c, host, revision, Date.now()));
         const awaitingPermitHost = scheduledProofCurrent && (hold === "retry_budget" || hold === "provider_route") && state && recoveryPermitCoversAttempt(state, Date.now())
           && state.recovery_permit?.task_revision === revision;
-        reason = permit ? null : awaitingPermitHost ? "recovery_route" : hold;
+        reason = permit ? null : awaitingPermitHost ? "recovery_route" : hold
+          // BR#6992 — a fresh lifecycle-gate rejection receipt holds the card
+          // out of selection: the claim gates already refused this exact card
+          // this cycle; re-offering it every poll is the starve loop's fuel.
+          // Admission holds keep precedence (older machinery, same effect).
+          ?? this.lifecycleGateHold(id, Number(row.updated_ts ?? 0), gateRejections.get(id));
       }
       const attempt = state?.attempt;
       const routeScope = attempt?.executor && schedulerRouteScope(attempt.host, attempt.executor, attempt.executor.inventory_revision);
@@ -8136,6 +8183,61 @@ export class KnowledgeHub {
     routeCandidates.sort((a, b) => a.created - b.created || Number(a.id.slice(3)) - Number(b.id.slice(3)));
     return { eligible, entries, reasons, held, holdOldest, taskHolds, automaticRouteCandidates, routeCandidates: routeCandidates.map(task => task.id),
       managedRouteCandidates: routeCandidates.flatMap(({ id, proof }) => proof ? [{ id, proof }] : []) };
+  }
+
+  /** BR#6992 (recurring starve episodes) — does a live lifecycle-gate
+   *  rejection receipt hold this card out of selection? A receipt is valid
+   *  only while the card has not been edited since its rejection
+   *  (updated_ts moves on every real edit — a meta fix can be the fix for
+   *  the gate condition itself, so eligibility re-derives first-hand the
+   *  moment the card moves) and only until its window lapses. Lapsed
+   *  receipts mean the card is re-probed by an ordinary reserve poll: the
+   *  gate re-decides from live state, never from cached verdicts. The
+   *  rejection loop itself never bumps updated_ts (ledger signals only),
+   *  so the receipt cannot invalidate itself. Mirrors
+   *  executor_start_rejections (startup_prerequisite): claim-time refusals
+   *  feed the sweep, they never mutate the card. */
+  private lifecycleGateHold(id: string, updatedTs: number, receipt: { strikes: number; at: number; updatedTs: number; reason: string } | undefined): SchedulingReason | null {
+    if (!receipt) return null;
+    if (updatedTs > receipt.updatedTs) {
+      // The card moved since the rejection — the receipt describes a state
+      // that no longer exists. Delete so the table cannot rot.
+      this.state.storage.sql.exec(`DELETE FROM dispatch_claim_rejections WHERE task_id=?`, id);
+      return null;
+    }
+    const window = receipt.strikes >= LIFECYCLE_GATE_STRIKES ? LIFECYCLE_GATE_PARK_MS : LIFECYCLE_GATE_PROBE_MS;
+    return Date.now() - receipt.at < window ? "lifecycle_gate" : null;
+  }
+
+  /** BR#6992 — record that this card's lifecycle gates refused a machine
+   *  claim BEFORE any state change (the transition threw; the card is still
+   *  todo). Strikes scale the re-probe window: early strikes re-probe at
+   *  LIFECYCLE_GATE_PROBE_MS (a transient race is cheap to re-try), and the
+   *  deterministic regime — enough unchanged-card strikes — parks the card
+   *  on the LIFECYCLE_GATE_PARK_MS window with one throttled signal naming
+   *  the exact gate, so the card carries its own why on the ledger instead
+   *  of cycling silently through eligible → reject → starve. */
+  private recordLifecycleGateRejection(id: string, updatedTs: number, message: string, now = Date.now()) {
+    const row = this.one(`SELECT strikes,updated_ts FROM dispatch_claim_rejections WHERE task_id=?`, id);
+    // A card that moved between rejections restarts the strike count: the
+    // earlier strikes describe a state that no longer exists.
+    const carry = row && Number(row.updated_ts) === updatedTs ? Number(row.strikes) + 1 : 1;
+    this.state.storage.sql.exec(
+      `INSERT INTO dispatch_claim_rejections(task_id,strikes,last_rejected_at,updated_ts,reason) VALUES(?,?,?,?,?)
+       ON CONFLICT(task_id) DO UPDATE SET strikes=excluded.strikes, last_rejected_at=excluded.last_rejected_at,
+         updated_ts=excluded.updated_ts, reason=excluded.reason`,
+      id, carry, now, updatedTs, message.slice(0, 500));
+    if (carry >= LIFECYCLE_GATE_STRIKES) {
+      // The park signal repeats at most once per park window per card —
+      // every subsequent rejection means the 6h window lapsed, the card was
+      // re-probed honestly, and the gate refused again.
+      if (!this.one(`SELECT seq FROM ledger WHERE kind='signal' AND action='dispatch_candidate_parked' AND artefact_id=? AND ts>? LIMIT 1`,
+        id, now - LIFECYCLE_GATE_PARK_MS)) {
+        this.audit("system:scheduler", "dispatch_candidate_parked", id, {
+          strikes: carry, reprobe_at: now + LIFECYCLE_GATE_PARK_MS, gate: message.slice(0, 500),
+        });
+      }
+    }
   }
 
   private boardDispatch(ids: string[], now: number): Map<string, GatewayDispatch> {
@@ -8389,7 +8491,12 @@ export class KnowledgeHub {
         if (status.live && status.readiness.kind === "ready" && status.eligible && atAdmissionCap) {
           this.state.storage.sql.exec(`INSERT OR IGNORE INTO dispatch_health(token_id,since) VALUES(?,?)`, status.token_id, now);
           const pending = this.one(`SELECT since,attention_at FROM dispatch_health WHERE token_id=?`, status.token_id);
-          if (now - Number(pending.since) >= 120_000 && (!pending.attention_at || now - Number(pending.attention_at) >= 1_800_000)) {
+          // BR#6992 — ledger-durable throttle (see the dispatch_starved note
+          // below): the health row flicker must not reset this alarm's pace.
+          if (now - Number(pending.since) >= 120_000 && !this.one(
+            `SELECT seq FROM ledger WHERE kind='signal' AND action='admission_at_capacity' AND json_extract(data,'$.host')=? AND ts>? LIMIT 1`,
+            status.host, now - 1_800_000,
+          )) {
             this.state.storage.transactionSync(() => {
               this.state.storage.sql.exec(`UPDATE dispatch_health SET attention_at=? WHERE token_id=?`, now, status.token_id);
               this.audit("system:scheduler", "admission_at_capacity", null, { host: status.host, eligible: status.eligible, active: status.active, reserved: status.reserved, admission_cap: status.admission_cap, capacity: status.capacity, since: pending.since });
@@ -8411,7 +8518,19 @@ export class KnowledgeHub {
       // scheduler alarms persistently (one per class window, stop-the-line
       // pattern), and stats (W3) carries the starved state so the board
       // shows it without fetching schedule_status.
-      if (now - Number(pending.since) >= 120_000 && (!pending.attention_at || now - Number(pending.attention_at) >= 1_800_000)) {
+      // BR#6992 — the throttle is LEDGER-durable, not row-local: the health
+      // row is deliberately deleted on every non-starve shape (episode
+      // flicker — observation staleness, a readiness blip, a transient
+      // eligible=0) and INSERT OR IGNORE recreates it with attention_at
+      // NULL, so a row-local throttle RESETS on every flicker and let the
+      // alarm fire far faster than one per 30m per host (starved_1h rose
+      // 9→11 inside one throttle window on the recurring-starve host). The
+      // ledger signal row persists across the flicker; same shape as
+      // admission_at_capacity / retry_budget_pile / root_fix_dispatch_starved.
+      if (now - Number(pending.since) >= 120_000 && !this.one(
+        `SELECT seq FROM ledger WHERE kind='signal' AND action='dispatch_starved' AND json_extract(data,'$.host')=? AND ts>? LIMIT 1`,
+        status.host, now - 1_800_000,
+      )) {
         this.state.storage.transactionSync(() => {
           this.state.storage.sql.exec(`UPDATE dispatch_health SET attention_at=? WHERE token_id=?`, now, status.token_id);
           this.audit("system:scheduler", "dispatch_starved", null, { host: status.host, eligible: status.eligible, active: status.active, reserved: status.reserved, capacity: status.capacity, since: pending.since });
@@ -8601,10 +8720,26 @@ export class KnowledgeHub {
         this.state.storage.sql.exec(`UPDATE execution_commands SET result=? WHERE task_id=? AND command_id=?`, JSON.stringify({ kind: "reservation_pending", ...facts, task_id: id, session }), key, commandId);
         try {
           const winner = selection.entries.get(id)!;
-          await this.transition({ ...body, id, to: "in_progress", session, gateway: true, agent: capabilities.worker.kind === "provisioned" ? capabilities.worker.label : "", note: "Hub scheduler reserved eligible work" }, host, "machine", () => {
-            const waited = [...selection.entries.values()].filter(other => other.id !== id && !gated.has(other.id) && bypassesWaiter(winner, other)).map(other => other.id);
-            this.recordSelectionBypasses("dispatch", waited);
-          });
+          try {
+            await this.transition({ ...body, id, to: "in_progress", session, gateway: true, agent: capabilities.worker.kind === "provisioned" ? capabilities.worker.label : "", note: "Hub scheduler reserved eligible work" }, host, "machine", () => {
+              const waited = [...selection.entries.values()].filter(other => other.id !== id && !gated.has(other.id) && bypassesWaiter(winner, other)).map(other => other.id);
+              this.recordSelectionBypasses("dispatch", waited);
+            });
+          } catch (claimError) {
+            // BR#6992 — the claim never happened: the card's lifecycle gates
+            // refused it BEFORE any state change. Feed the rejection back to
+            // selection as a receipt so the sweep stops counting this card as
+            // eligible work it can never claim. Post-claim rejections
+            // (reservation lapsed, recovery route drifted) land in the OUTER
+            // catch and must NOT write receipts: the card is in_progress
+            // there and the watchdog owns its release — a receipt would hold
+            // a claimed card out of selection.
+            const claimMessage = String(claimError);
+            if (claimMessage.includes("gate:") || claimMessage.includes("[rule:")) {
+              this.recordLifecycleGateRejection(id, Number(task.updated_ts ?? 0), claimMessage);
+            }
+            throw claimError;
+          }
           const reservation = this.one(`SELECT expires_at FROM dispatch_reservations WHERE task_id=? AND token_id=? AND session=?`, id, tokenId, session);
           if (!reservation) throw new Error("gate: reservation no longer held after claim");
           const assigned = this.one(`SELECT id,title,body_md,project,meta,roles,tags FROM artefacts WHERE id=?`, id)!;
@@ -12527,6 +12662,26 @@ export class KnowledgeHub {
           .map(([k, ts]) => [k, Math.max(0, Math.round((Date.now() - Number(ts)) / 3_600_000))])),
       }));
     } catch { /* scheduling shape varies — best-effort */ }
+    // BR#6992 — lifecycle-gate parked cards: claims the card's own gates
+    // refused deterministically (unchanged-state strikes past the park
+    // threshold) are held on the long re-probe window with one throttled
+    // signal each. The parked count + oldest rejection age rides the stats
+    // route so "why is this card not dispatching" is answerable without
+    // fetching schedule_status — the same surface rule as starved_1h.
+    let lifecycle_parked: { parked: number; oldest_hours: number; sample: string[] } | undefined;
+    try {
+      const parked = this.state.storage.sql.exec(
+        `SELECT task_id AS tid, last_rejected_at AS at FROM dispatch_claim_rejections WHERE strikes >= ?`,
+        LIFECYCLE_GATE_STRIKES,
+      ).toArray();
+      if (parked.length) {
+        lifecycle_parked = {
+          parked: parked.length,
+          oldest_hours: Math.max(0, Math.round((Date.now() - Math.min(...parked.map(r => Number(r.at)))) / 3_600_000)),
+          sample: parked.map(r => String(r.tid)).slice(0, 10),
+        };
+      }
+    } catch { /* best-effort */ }
     return {
       counts: byType,
       ...(options.park_inventory === true && { park_inventory: this.parkInventory(String(options.after_park ?? "")) }),
@@ -12534,6 +12689,7 @@ export class KnowledgeHub {
       ...(occupancy?.length ? { occupancy } : {}),
       ...(launch_failed_1h ? { launch_failed_1h } : {}),
       ...(starved_1h ? { starved_1h } : {}),
+      ...(lifecycle_parked ? { lifecycle_parked } : {}),
       ...(launch_circuit ? { launch_circuit } : {}),
       ...(scheduler?.length ? { scheduler } : {}),
       channel: {

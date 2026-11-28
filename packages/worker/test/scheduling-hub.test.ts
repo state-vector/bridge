@@ -204,8 +204,15 @@ beforeEach(async () => {
         // re-fire thresholds), tick the sweep once, and report the class
         // alarms it raised so a test can assert the throttle windows exactly.
         if (path === "/fixture/scheduling-health") {
-          const { age_s = 0, backdate_attention_s = 0, backdate_alarm_ms = 0 } = await request.json();
+          const { age_s = 0, backdate_attention_s = 0, backdate_alarm_ms = 0, flicker = false } = await request.json();
           const now = Date.now();
+          // BR#6992 — simulate the health-row flicker: the episode row is
+          // deleted on a transient non-starve shape (observation staleness,
+          // readiness blip, momentary eligible=0) and re-seeded past the
+          // waiting window by age_s. The ledger-durable throttle must
+          // survive it — this is what reset the row-local attention_at and
+          // let dispatch_starved outrun its 30m pace on the starve host.
+          if (flicker) this.state.storage.sql.exec("DELETE FROM dispatch_health");
           if (age_s) {
             // Seed a dispatch_health row for every advertised host so the
             // backdate lands even before the first sweep saw this host.
@@ -228,6 +235,32 @@ beforeEach(async () => {
             "SELECT d.token_id, d.since, d.attention_at FROM dispatch_health d JOIN auth_tokens t ON t.id=d.token_id WHERE t.revoked_ts IS NULL",
           ).toArray().map(row => ({ token_id: String(row.token_id), since: Number(row.since), attention_at: row.attention_at == null ? null : Number(row.attention_at) }));
           return Response.json({ ok: true, alarms, health });
+        }
+        // BR#6992 — seed review-lifecycle metadata the create/update gates
+        // own (the parent's bound review target + frozen-snapshot mismatch
+        // that makes the duty's claim gate refuse deterministically).
+        if (path === "/fixture/seed-parent-review") {
+          const { id, meta } = await request.json();
+          const row = this.state.storage.sql.exec("SELECT meta FROM artefacts WHERE id=?", id).toArray()[0];
+          const merged = { ...JSON.parse(String(row.meta ?? "{}")), ...meta };
+          this.state.storage.sql.exec("UPDATE artefacts SET meta=? WHERE id=?", JSON.stringify(merged), id);
+          return Response.json({ ok: true });
+        }
+        // BR#6992 — lifecycle-gate rejection receipt probe: read the receipt
+        // table and the parked signals, optionally lapsing the re-probe
+        // window (backdating last_rejected_at) so a test can drive the
+        // strike counter through honest rejections.
+        if (path === "/fixture/lifecycle-gate-rejections") {
+          const { lapse_minutes = 0 } = await request.json();
+          if (lapse_minutes) this.state.storage.sql.exec(
+            "UPDATE dispatch_claim_rejections SET last_rejected_at=?", Date.now() - lapse_minutes * 60_000);
+          const receipts = this.state.storage.sql.exec(
+            "SELECT task_id AS tid, strikes AS strikes, last_rejected_at AS at, reason AS reason FROM dispatch_claim_rejections ORDER BY task_id",
+          ).toArray().map(row => ({ task_id: String(row.tid), strikes: Number(row.strikes), at: Number(row.at), reason: String(row.reason) }));
+          const parked = this.state.storage.sql.exec(
+            "SELECT artefact_id, data FROM ledger WHERE kind='signal' AND action='dispatch_candidate_parked' ORDER BY seq DESC LIMIT 5",
+          ).toArray().map(row => ({ artefact_id: String(row.artefact_id), data: JSON.parse(String(row.data)) }));
+          return Response.json({ ok: true, receipts, parked });
         }
         // BR#14528 — stamp a stale unquiesced running attempt so a test can
         // drive occupancy drift between a reservation and its begin (the
@@ -1846,9 +1879,20 @@ describe("eligibility-first scheduling on real SQLite", () => {
     // One class alarm per 30m window: an immediate re-tick is silent.
     expect((await health({})).alarms).toHaveLength(0);
     // Past the throttle window the alarm re-fires for the still-starved host.
-    const refire = await health({ backdate_attention_s: 1801 });
+    // BR#6992 — the throttle clock is the LEDGER signal row, not the health
+    // row's attention_at stamp: backdating the row-local stamp no longer
+    // re-arms the alarm. (A health-row flicker used to reset attention_at to
+    // NULL and let the alarm outrun its 30m pace — starved_1h rose 9→11
+    // inside one window on the recurring-starve host.)
+    const refire = await health({ backdate_alarm_ms: 1_801_000 });
     expect(refire.alarms).toHaveLength(1);
     expect(refire.alarms[0]).toMatchObject({ action: "dispatch_starved" });
+    // BR#6992 — an episode flicker (row deleted on a transient non-starve
+    // shape, re-seeded past the waiting window) does NOT reset the throttle:
+    // the fresh row re-earns the 120s waiting window, the ledger row is
+    // still inside its 30m window → silent.
+    const flickered = await health({ flicker: true, age_s: 7200 });
+    expect(flickered.alarms).toHaveLength(0);
     const stats = await post("stats", {});
     expect(stats.starved_1h).toBe(2);
     const scheduler = stats.scheduler as { host: string; starved_since: number; eligible: number; held: Record<string, number> }[];
@@ -1858,6 +1902,74 @@ describe("eligibility-first scheduling on real SQLite", () => {
     // trailing hour only — here the counter still reflects the live storm.
     expect((await health({})).alarms).toHaveLength(0);
     expect((await post("stats", {})).starved_1h).toBe(2);
+  });
+  it("BR#6992: a deterministically gate-rejected candidate stops counting as eligible, parks after repeated strikes, and a card edit re-derives eligibility", async () => {
+    const project = "starve-loop-6992", g = await gateway(project, 4);
+    // The recurring-starve host's exact card shape: a verify duty
+    // (roles=[review], single child_of subject, no review_offer, no frozen
+    // acceptance snapshot) whose legacy submission match fails
+    // deterministically — the duty's note names PR 9, the parent's bound
+    // review target is PR 7. The parent sits blocked (the production shape:
+    // its recovery duty owns the exit, so no fresh review is spawned).
+    const parent = await task(project, {
+      acceptance: { authored_by: "author", basis: "BR#6992 repro", criteria: [{ id: "c1", statement: "Ship the widget", kind: "human" }] },
+    });
+    // The bound review target is lifecycle-owned metadata: seed it the way
+    // the park-blocked fixture seeds blocked state (the API gates it).
+    expect((await stub.fetch("https://fixture/fixture/seed-parent-review", { method: "POST", body: JSON.stringify({
+      id: parent, meta: { review_target: { kind: "pull_request", legs: [{ repo: "acme/widgets", number: 7 }] } },
+    }) })).ok).toBe(true);
+    expect((await stub.fetch("https://fixture/fixture/park-blocked", { method: "POST", body: JSON.stringify({ id: parent }) })).ok).toBe(true);
+    const duty = await post("create", { actor: "author", type: "task", title: "Verify submission", project, qualified: true, roles: ["review"], body_md: "verify https://github.com/acme/widgets/pull/9" });
+    expect(duty.error).toBeUndefined();
+    expect((await post("link", { src: duty.id, relation: "child_of", dst: parent })).error).toBeUndefined();
+    const receipts = async () => (await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: "{}" })).json() as Promise<{ receipts: { task_id: string; strikes: number }[]; parked: { artefact_id: string; data: Record<string, unknown> }[] }>;
+    // Before the first claim the duty is eligible — the starve loop's
+    // premise: the sweep cannot see the claim gate from the card's shape.
+    const oriented = await g.cmd({ kind: "schedule_status", refresh: true, host: g.host });
+    expect(oriented.hosts[0].candidates[0]).toBe(duty.id);
+    expect(oriented.hosts[0].eligible).toBe(1);
+    // The claim is gate-rejected with the exact production gate message —
+    // and the rejection is now a receipt, not a silent
+    // eligible→reject→still-eligible cycle.
+    const rejected = await reserve(g);
+    expect(rejected).toMatchObject({ kind: "no_eligible_work", eligible: 1, reasons: { lifecycle_gate: 1 } });
+    expect(await receipts()).toMatchObject({ receipts: [{ task_id: duty.id, strikes: 1 }], parked: [] });
+    // The very next poll (the runner's idle cadence is ≤5s): the duty no
+    // longer counts as eligible work — a host cannot starve on a card its
+    // own lifecycle gates refuse to let it claim.
+    const settled = await g.cmd({ kind: "schedule_status", refresh: true, host: g.host });
+    expect(settled.hosts[0]).toMatchObject({ eligible: 0, reasons: { lifecycle_gate: 1 } });
+    expect(settled.hosts[0].held.lifecycle_gate).toEqual([duty.id]);
+    // Ordinary work still dispatches on the same host — the hold is scoped
+    // to the gated card, never to the lane.
+    const ordinary = await task(project);
+    expect(await reserve(g)).toMatchObject({ kind: "reserved", task_id: ordinary });
+    // Lapse the probe window and let the gate refuse twice more. The third
+    // deterministic refusal parks the card on the 6h window and speaks one
+    // signal naming the exact gate.
+    for (let i = 0; i < 2; i++) {
+      await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: JSON.stringify({ lapse_minutes: 16 }) });
+      expect(await reserve(g)).toMatchObject({ kind: "no_eligible_work", reasons: { lifecycle_gate: 1 } });
+    }
+    const after = await receipts();
+    expect(after.receipts).toMatchObject([{ task_id: duty.id, strikes: 3 }]);
+    expect(after.parked[0]).toMatchObject({ artefact_id: duty.id, data: { strikes: 3 } });
+    expect(String(after.parked[0].data.gate)).toContain("this unclaimed review belongs to a different submission");
+    // The parked window is 6h: a 15m lapse no longer re-probes the card.
+    await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: JSON.stringify({ lapse_minutes: 16 }) });
+    const parkedStatus = await g.cmd({ kind: "schedule_status", refresh: true, host: g.host });
+    expect(parkedStatus.hosts[0]).toMatchObject({ eligible: 0, reasons: { lifecycle_gate: 1 } });
+    expect(await reserve(g)).toMatchObject({ kind: "no_eligible_work" });
+    // Stats surfaces the parked card without fetching schedule_status.
+    const stats = await post("stats", {});
+    expect(stats.lifecycle_parked).toMatchObject({ parked: 1, sample: [duty.id] });
+    // A card edit is the release: any real change may be the fix for the
+    // gate condition itself, so eligibility re-derives first-hand at once.
+    expect((await post("update", { id: duty.id, actor: "author", title: "Verify submission (re-scoped)" })).error).toBeUndefined();
+    const rederived = await g.cmd({ kind: "schedule_status", refresh: true, host: g.host });
+    expect(rederived.hosts[0].candidates).toContain(duty.id);
+    expect((await receipts()).receipts).toEqual([]);
   });
   it("BR#14703: a retry-budget pile over 30 raises one throttled class alarm and stats carries held-by-reason", async () => {
     const project = "budget-pile", g = await gateway(project);

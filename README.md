@@ -735,15 +735,45 @@ capacity, eligible work, exclusion counts, readiness, last scheduling result and
 work-conservation health. A ready gateway with free slots and eligible work but
 no new reservations for two minutes raises a `dispatch_starved` audit incident,
 and the alarm REPEATS every 30 minutes while the scheduler stays starved — a
-dispatch loop dead for a day is never silent after its first alarm.
+dispatch loop dead for a day is never silent after its first alarm. The
+throttle clock is the durable ledger signal row (one per host per 30 minutes),
+never the in-memory health row: the episode row is deliberately deleted on
+transient non-starve shapes, and a row-local throttle reset on every such
+flicker — the recurring-starve host inflated `starved_1h` from 9 to 11 inside
+one throttle window before BR#6992 made the throttle ledger-durable.
 Reservations clear the episode; this is machine diagnosis, not a human approval
 queue.
+
+A card whose claim the lifecycle gates refuse is **not eligible work**
+(BR#6992 — the recurring hourly starve episodes): the reserve loop's claim
+transition can be deterministically rejected — a reconcile-spawned verify duty
+whose legacy submission match fails while its parent is not `in_review` is
+exactly this shape — and before BR#6992 that rejection fed nothing back: the
+card counted eligible every poll, was gate-rejected every poll (the outcome was
+mislabelled `no_eligible_work` with `lifecycle_gate` buried in its reasons),
+and the host starved for hours on a card it could never claim. Now every
+pre-claim gate rejection is a durable receipt (`dispatch_claim_rejections`):
+the selection sweep holds the card with the `lifecycle_gate` scheduling reason
+(release wait: admission satisfied), re-probing it after 15 minutes, and after
+three rejections with no card change in between — proof the refusal is
+deterministic, not a race — the card parks on a 6-hour re-probe window and
+speaks one throttled `dispatch_candidate_parked` signal naming the exact gate
+message, so the card carries its own why on the ledger. The receipt invalidates
+the moment the card is edited (any real change may be the fix for the gate
+condition — eligibility re-derives first-hand on the next poll), the rejection
+cycle itself never mutates the card (ledger-only writes, so a receipt cannot
+invalidate itself), and post-claim rejections (reservation lapsed, recovery
+route drifted) never write receipts — those cards are `in_progress` and the
+watchdog owns their release.
 
 The `stats` surface carries the same truth without fetching `schedule_status`:
 `starved_1h` counts `dispatch_starved` alarms in the trailing hour (nonzero
 exactly while starvation is live, decaying to zero an hour after recovery),
 each scheduler host reports `starved_since` plus held counts by reason
-(`retry_budget`, `provider_route`, `unknown_operations`, ...), and a
+(`retry_budget`, `provider_route`, `unknown_operations`, ...),
+`lifecycle_parked` counts parked cards with their oldest rejection age and
+sample ids (why a specific card is not dispatching, answerable from stats
+alone), and a
 retry-budget pile over 30 simultaneously held tasks raises one
 `retry_budget_pile` class alarm per 30 minutes naming the storm — failure
 cooldowns cannot silently fence off a third of the backlog.
