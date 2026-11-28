@@ -8240,6 +8240,71 @@ export class KnowledgeHub {
     }
   }
 
+  /** BR#22567 (BR#6992 wrap) — the third unchanged-card strike proved the
+   *  claim refusal deterministic; the ORPHANED-REVIEW class now retires
+   *  instead of parking forever. The submission fence's refusal tells the
+   *  caller to "request the current independent review" — a cure that
+   *  auto-spawns only while the subject rests in in_review (the claim gate
+   *  branch that calls createIndependentReview). A subject outside in_review
+   *  (blocked, todo, in_progress, done, superseded) leaves the unclaimed duty
+   *  a dead end: the fence is actor-independent (no one — machine or
+   *  interactive — can ever claim it), and the subject's next in_review
+   *  entry spawns the review for the CURRENT submission fresh regardless of
+   *  this card. Pre-park the duty cycled eligible → refused → starve every
+   *  poll; post-park it re-probed every 6h forever. Retire it with the exact
+   *  pen retireReplacedReview uses (superseded, never deleted; version row
+   *  names the subject and its status; delivery legs conserved), and
+   *  re-arrange any W2 episode acceptance whose round this duty was — the
+   *  episode check counts open execution_review_of duties, so the stale round
+   *  must go before a fresh one can spawn. Every other gate class (credential
+   *  fences, ownership races) keeps the honest re-probe park: only the
+   *  semantically-provable orphan retires. */
+  private async retireDeterministicallyGatedReview(id: string, updatedTs: number): Promise<void> {
+    try {
+      const receipt = this.one(`SELECT strikes,updated_ts FROM dispatch_claim_rejections WHERE task_id=?`, id);
+      if (!receipt || Number(receipt.strikes) < LIFECYCLE_GATE_STRIKES || Number(receipt.updated_ts) !== updatedTs) return;
+      const pending = this.unclaimedReview(id);
+      if (!pending) return; // claimed meanwhile, or an execution hold owns this card's exit
+      // Re-derive the submission-fence semantics first-hand (never from the
+      // refusal prose — BR#22007): a single review subject whose live
+      // submission the duty is fenced to no longer presents.
+      const subjects = new Set(this.state.storage.sql.exec(`SELECT dst_id FROM relations WHERE src_id=? AND relation='child_of'`, id).toArray().map(r => String(r.dst_id)));
+      if (typeof pending.meta.execution_review_of === "string") subjects.add(String(pending.meta.execution_review_of));
+      if (subjects.size !== 1) return;
+      const subjectId = [...subjects][0];
+      const subjectRow = this.one(`SELECT status,meta FROM artefacts WHERE id=? AND type='task'`, subjectId);
+      if (!subjectRow) return;
+      // The in_review subject auto-spawns its replacement on every refusal —
+      // the park stays honest there and the orphan retires once the subject
+      // moves on. Only the unreachable-cure shape retires now.
+      if (String(subjectRow.status) === "in_review") return;
+      const parentMeta = JSON.parse(String(subjectRow.meta ?? "{}"));
+      const registered = this.firstReviewRegistration(id, subjectId);
+      if (registered?.revision === (parentMeta.work_revision ?? "legacy")) return; // a live round, never an orphan
+      const target = taskReviewTarget(parentMeta);
+      const offer = pending.meta.review_offer as ReviewOffer | undefined;
+      const stale = offer ? offer.revision !== String(parentMeta.work_revision ?? "legacy") || !sameReviewTarget(offer.target, target)
+        : !this.legacyReviewMatchesSubmission(pending.row, pending.meta, subjectId, parentMeta, target);
+      if (!stale) return; // a different gate refused this claim — the re-probe park owns it
+      const episodes = this.openVerifyingEpisodesFor(subjectId);
+      this.conserveDelivery(pending.row, "", false);
+      const now = Date.now();
+      this.state.storage.sql.exec(
+        `UPDATE artefacts SET status='superseded', status_ts=?, updated_ts=? WHERE id=? AND status='todo' AND (owner IS NULL OR owner='')`,
+        now, now, id,
+      );
+      if (String(this.one(`SELECT status FROM artefacts WHERE id=?`, id)?.status) !== "superseded") return; // lost a claim race — stand down
+      this.state.storage.sql.exec(`DELETE FROM dispatch_claim_rejections WHERE task_id=?`, id);
+      this.version(id, "system:review", "transition",
+        `Orphaned review retired: ${Number(receipt.strikes)} unchanged-card claim refusals proved the submission fence deterministic while the subject sits ${String(subjectRow.status)} (not in_review) — the current independent review this duty's refusal names can never auto-spawn. The review for the subject's current submission spawns fresh when it re-enters in_review.`,
+        { from: "todo", to: "superseded", subject: subjectId, subject_status: String(subjectRow.status), strikes: Number(receipt.strikes) });
+      this.audit("system:review", "orphaned_review_retired", id, {
+        subject: subjectId, subject_status: String(subjectRow.status), machine_duty: pending.meta.machine_duty ?? null,
+      });
+      if (episodes.length) await this.ensureRecoveryAcceptanceDuties(episodes, now);
+    } catch { /* a failed retirement leaves the lifecycle_gate park in charge — never fail the dispatch path */ }
+  }
+
   private boardDispatch(ids: string[], now: number): Map<string, GatewayDispatch> {
     const result = new Map<string, GatewayDispatch>();
     if (!ids.length) return result;
@@ -8737,6 +8802,11 @@ export class KnowledgeHub {
             const claimMessage = String(claimError);
             if (claimMessage.includes("gate:") || claimMessage.includes("[rule:")) {
               this.recordLifecycleGateRejection(id, Number(task.updated_ts ?? 0), claimMessage);
+              // BR#22567: a deterministically-refused orphan review duty
+              // retires (typed re-derivation inside) instead of re-probing
+              // its unreachable cure forever; every other gate class keeps
+              // the park.
+              await this.retireDeterministicallyGatedReview(id, Number(task.updated_ts ?? 0));
             }
             throw claimError;
           }

@@ -1307,7 +1307,10 @@ export const BREACH_THRESHOLDS: Record<string, number> = {
   // again: zero state destroyed, the duty stays fenced to the submission it
   // was spawned for, and the refusal's own instruction is the cure (request
   // the current independent review — the same guard auto-spawns it when the
-  // subject is resting in_review). The specimen complied: 3 claim attempts
+  // subject is resting in_review; BR#22567 closes the orphan arm — a
+  // subject outside in_review can never auto-spawn the cure, so the
+  // deterministic three-strike proof now retires that duty server-side,
+  // superseded with a version row, instead of parking it forever). The specimen complied: 3 claim attempts
   // on BR#17846 (the verify duty for BR#17812 / superpositional PR #3583,
   // spawned 2026-11-20 11:42:50Z with review_offer revision 3530bc46 /
   // PR head 4912a279) hit the fence 12:53:23–12:53:26Z after the parent

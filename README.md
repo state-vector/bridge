@@ -766,6 +766,28 @@ invalidate itself), and post-claim rejections (reservation lapsed, recovery
 route drifted) never write receipts — those cards are `in_progress` and the
 watchdog owns their release.
 
+The orphaned-review class gets a terminal disposition, not an eternal park
+(BR#22567 — the exact card the park machinery first caught): the submission
+fence's refusal tells the caller to "request the current independent review" —
+a cure that auto-spawns only while the subject rests `in_review`. A subject
+outside `in_review` (blocked, todo, in_progress, done, superseded) leaves the
+unclaimed duty a dead end no actor — machine or interactive — can ever claim,
+and before the park it cycled eligible → refused → starve every poll. Now the
+third unchanged-card strike — the same deterministic proof that parks the
+honest classes — hands the orphan to a server-side pen that re-derives the
+submission-fence semantics first-hand (single review subject, the live
+submission the duty is fenced to no longer presents, execution-hold fence
+clear), then retires the duty exactly the way a replaced review round is
+retired: `superseded`, never deleted, one version row naming the subject and
+its status, the receipt row deleted so the retired card leaves no parked
+residue in `stats`, and any W2 verifying episode whose acceptance round this
+duty was is re-arranged in the same pen (a fresh recovery-acceptance duty
+spawns, so the recovery line never loses its reviewer — the subject's next
+`in_review` entry also spawns the review for its current submission fresh,
+regardless of this card). Every other gate class (credential fences, ownership
+races) keeps the honest re-probe park: only the semantically-provable orphan
+retires.
+
 The `stats` surface carries the same truth without fetching `schedule_status`:
 `starved_1h` counts `dispatch_starved` alarms in the trailing hour (nonzero
 exactly while starvation is live, decaying to zero an hour after recovery),

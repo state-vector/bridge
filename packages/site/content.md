@@ -481,7 +481,13 @@ receipt that holds the card under the `lifecycle_gate` reason (re-probe after
 15 minutes), and three unchanged-card rejections park it on a 6-hour window
 with one throttled `dispatch_candidate_parked` signal naming the exact gate —
 a host cannot starve on a card it can never claim, and editing the card
-re-derives eligibility instantly. The `stats` surface carries `starved_1h`
+re-derives eligibility instantly. The orphaned-review class retires instead of
+parking forever (BR#22567): when the deterministic refusal is the submission
+fence and the subject is not `in_review` — so the replacement review the
+refusal demands can never auto-spawn — the third strike retires the duty
+server-side (`superseded`, never deleted, one version row naming the subject,
+receipt deleted, and any W2 episode acceptance re-arranged with a fresh duty),
+while every other gate class keeps the honest park. The `stats` surface carries `starved_1h`
 (starvation
 alarms in the trailing hour), per-host `starved_since` and held counts by
 reason, `lifecycle_parked` (parked cards with oldest age and sample ids), and

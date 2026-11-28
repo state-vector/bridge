@@ -313,6 +313,15 @@ beforeEach(async () => {
           this.state.storage.sql.exec("UPDATE artefacts SET status='blocked',owner=?,meta=? WHERE id=?", owner, JSON.stringify(meta), id);
           return Response.json({ ok: true });
         }
+        // BR#6992/BR#22567 — the in_review mirror of the park fixtures: the
+        // parent seeded straight to in_review (the claim gate's staleOffer
+        // branch spawns the replacement round exactly there), without a
+        // live writer path.
+        if (path === "/fixture/park-in-review") {
+          const { id } = await request.json();
+          this.state.storage.sql.exec("UPDATE artefacts SET status='in_review' WHERE id=?", id);
+          return Response.json({ ok: true });
+        }
         if (path !== "/fixture/spent-route" && path !== "/fixture/watchdog-release") return super.fetch(request);
         const { id } = await request.json();
         const sql = this.state.storage.sql;
@@ -1903,7 +1912,7 @@ describe("eligibility-first scheduling on real SQLite", () => {
     expect((await health({})).alarms).toHaveLength(0);
     expect((await post("stats", {})).starved_1h).toBe(2);
   });
-  it("BR#6992: a deterministically gate-rejected candidate stops counting as eligible, parks after repeated strikes, and a card edit re-derives eligibility", async () => {
+  it("BR#6992/BR#22567: three unchanged-card refusals retire the orphaned review duty — the cure its gate names can never auto-spawn", async () => {
     const project = "starve-loop-6992", g = await gateway(project, 4);
     // The recurring-starve host's exact card shape: a verify duty
     // (roles=[review], single child_of subject, no review_offer, no frozen
@@ -1945,15 +1954,95 @@ describe("eligibility-first scheduling on real SQLite", () => {
     // to the gated card, never to the lane.
     const ordinary = await task(project);
     expect(await reserve(g)).toMatchObject({ kind: "reserved", task_id: ordinary });
-    // Lapse the probe window and let the gate refuse twice more. The third
-    // deterministic refusal parks the card on the 6h window and speaks one
-    // signal naming the exact gate.
+    // A card edit is the release while the count is still sub-threshold:
+    // any real change may be the fix for the gate condition itself, so
+    // eligibility re-derives first-hand at once and strikes restart.
+    await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: JSON.stringify({ lapse_minutes: 16 }) });
+    expect(await reserve(g)).toMatchObject({ kind: "no_eligible_work", reasons: { lifecycle_gate: 1 } });
+    expect(await receipts()).toMatchObject({ receipts: [{ task_id: duty.id, strikes: 2 }] });
+    expect((await post("update", { id: duty.id, actor: "author", title: "Verify submission (re-scoped)" })).error).toBeUndefined();
+    const rederived = await g.cmd({ kind: "schedule_status", refresh: true, host: g.host });
+    expect(rederived.hosts[0].candidates).toContain(duty.id);
+    expect((await receipts()).receipts).toEqual([]);
+    // BR#22567 — the orphan class: the parent sits blocked, so the fresh
+    // independent review this refusal demands never auto-spawns (that cure
+    // fires only while the subject rests in_review). Three unchanged-card
+    // refusals prove the fence deterministic and the pen retires the duty
+    // server-side — superseded, receipt deleted, one version row naming
+    // the subject and its status — instead of parking it on a 6h re-probe
+    // forever. The parked signal stays in the ledger as history.
+    for (let i = 0; i < 3; i++) {
+      if (i) await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: JSON.stringify({ lapse_minutes: 16 }) });
+      expect(await reserve(g)).toMatchObject({ kind: "no_eligible_work", reasons: { lifecycle_gate: 1 } });
+    }
+    expect((await post("get", { id: duty.id })).status).toBe("superseded");
+    const after = await receipts();
+    expect(after.receipts).toEqual([]);
+    expect(after.parked[0]).toMatchObject({ artefact_id: duty.id, data: { strikes: 3 } });
+    expect(String(after.parked[0].data.gate)).toContain("this unclaimed review belongs to a different submission");
+    const history = await post("get_history", { id: duty.id });
+    const retired = (history.versions as { action: string; summary: string; data: Record<string, unknown> }[])
+      .find(v => v.action === "transition" && v.data?.to === "superseded");
+    expect(retired, JSON.stringify(history)).toBeTruthy();
+    expect(retired!.summary).toContain("Orphaned review retired");
+    expect(retired!.data).toMatchObject({ from: "todo", to: "superseded", subject: parent, subject_status: "blocked" });
+    // The retired orphan leaves no parked residue: stats and the hold are
+    // clean, and the host still dispatches ordinary work.
+    const stats = await post("stats", {});
+    expect(stats.lifecycle_parked).toBeUndefined();
+    const final = await g.cmd({ kind: "schedule_status", refresh: true, host: g.host });
+    expect(final.hosts[0]).toMatchObject({ eligible: 0 });
+    expect(final.hosts[0].held.lifecycle_gate ?? []).toEqual([]);
+    const ordinary2 = await task(project);
+    expect(await reserve(g)).toMatchObject({ kind: "reserved", task_id: ordinary2 });
+  });
+  it("BR#6992: the refusal whose subject rests in_review keeps the honest park — the auto-spawned fresh round is the cure", async () => {
+    const project = "starve-loop-6992-inreview", g = await gateway(project, 4);
+    // The mirror shape: the identical stale duty, but the parent sits
+    // in_review — the exact state whose claim refusals auto-spawn the
+    // replacement round (the cure the refusal names). Retirement must
+    // stand down here: the cure is reachable, the park stays honest, and
+    // the card edit stays the release.
+    const parent = await task(project, {
+      acceptance: { authored_by: "author", basis: "BR#6992 in_review repro", criteria: [{ id: "c1", statement: "Ship the widget", kind: "human" }] },
+    });
+    expect((await stub.fetch("https://fixture/fixture/seed-parent-review", { method: "POST", body: JSON.stringify({
+      id: parent, meta: { review_target: { kind: "pull_request", legs: [{ repo: "acme/widgets", number: 7 }] } },
+    }) })).ok).toBe(true);
+    expect((await stub.fetch("https://fixture/fixture/park-in-review", { method: "POST", body: JSON.stringify({ id: parent }) })).ok).toBe(true);
+    const duty = await post("create", { actor: "author", type: "task", title: "Verify submission", project, qualified: true, roles: ["review"], body_md: "verify https://github.com/acme/widgets/pull/9" });
+    expect(duty.error).toBeUndefined();
+    expect((await post("link", { src: duty.id, relation: "child_of", dst: parent })).error).toBeUndefined();
+    const receipts = async () => (await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: "{}" })).json() as Promise<{ receipts: { task_id: string; strikes: number }[]; parked: { artefact_id: string; data: Record<string, unknown> }[] }>;
+    const reviewRounds = async () => {
+      const rel = await post("relations", { id: parent });
+      const children = ((rel.relations ?? []) as { relation: string; dir: string; artefact_id: string }[])
+        .filter(r => r.relation === "child_of" && r.dir === "in").map(r => String(r.artefact_id));
+      const rounds: { id: string; status: string }[] = [];
+      for (const id of children) {
+        const card = await post("get", { id });
+        if (Array.isArray(card.roles) && (card.roles as string[]).includes("review")) rounds.push({ id: String(card.id), status: String(card.status) });
+      }
+      return rounds;
+    };
+    // First refusal: the gate spawns the fresh round for the CURRENT
+    // submission (the in_review cure), then refuses the stale duty.
+    const rejected = await reserve(g);
+    expect(rejected).toMatchObject({ kind: "no_eligible_work", eligible: 1, reasons: { lifecycle_gate: 1 } });
+    const rounds = await reviewRounds();
+    expect(rounds, JSON.stringify(rounds)).toHaveLength(2);
+    const fresh = rounds.find(r => r.id !== duty.id)!;
+    // The fresh round is claimable immediately — it IS the cure.
+    expect(await reserve(g)).toMatchObject({ kind: "reserved", task_id: fresh.id });
+    // The stale duty parks, never retires: two more lapsed refusals reach
+    // the third strike and the 6h window, and the card stays todo.
     for (let i = 0; i < 2; i++) {
       await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: JSON.stringify({ lapse_minutes: 16 }) });
       expect(await reserve(g)).toMatchObject({ kind: "no_eligible_work", reasons: { lifecycle_gate: 1 } });
     }
+    expect(await receipts()).toMatchObject({ receipts: [{ task_id: duty.id, strikes: 3 }] });
+    expect((await post("get", { id: duty.id })).status).toBe("todo");
     const after = await receipts();
-    expect(after.receipts).toMatchObject([{ task_id: duty.id, strikes: 3 }]);
     expect(after.parked[0]).toMatchObject({ artefact_id: duty.id, data: { strikes: 3 } });
     expect(String(after.parked[0].data.gate)).toContain("this unclaimed review belongs to a different submission");
     // The parked window is 6h: a 15m lapse no longer re-probes the card.
@@ -1970,6 +2059,86 @@ describe("eligibility-first scheduling on real SQLite", () => {
     const rederived = await g.cmd({ kind: "schedule_status", refresh: true, host: g.host });
     expect(rederived.hosts[0].candidates).toContain(duty.id);
     expect((await receipts()).receipts).toEqual([]);
+    expect((await post("get", { id: duty.id })).status).toBe("todo");
+  });
+  it("BR#22567 W2: retiring a fenced recovery-acceptance round re-arranges the episode's fresh acceptance duty", async () => {
+    const project = "starve-loop-6992-w2", g = await gateway(project, 4);
+    const repo = "state-vector/br22567-w2", sha = (c: string) => c.repeat(40);
+    // A real W2 episode (BR#14696): red deploy observed on a registered
+    // lane, repaired and delivered, then a covered green deploy — the
+    // episode rests in verifying with its receipts met while nobody staffs
+    // acceptance. The lane read staffs the acceptance duty.
+    const repair = String((await post("create", { actor: "repairer", type: "task", title: "Repair the red deploy", project, qualified: true, roles: ["impl"] })).id);
+    expect((await post("transition", { id: repair, to: "in_progress", actor: "repairer", session: "impl-w2", note: "claim repair" })).error).toBeUndefined();
+    expect((await post("train.lease", { repo, base: "main", action: "acquire", actor: "merger-w2", required_workflows: ["Deploy Dev"] })).error).toBeUndefined();
+    expect((await post("train.queue_facts", { repo, actor: "merger-w2", entries: [], base_state: { verdict: "green", tip_sha: sha("7"), red: [], unsettled: [] } })).error).toBeUndefined();
+    const cause = { kind: "test_failure", check: "Deploy Dev", suite: "smoke", test: "br22567" };
+    const observe = (id: number, conclusion: string) => post("train.observe_deploy", {
+      repo, actor: "observer",
+      observation: {
+        tip_sha: sha("7"), observed_at: Date.now(),
+        runs: [{ id, name: "Deploy Dev", head_sha: sha("7"), status: "completed", conclusion, html_url: `https://github.com/${repo}/actions/runs/${id}` }],
+        ...(conclusion === "failure" ? { failures: [{ run_id: id, name: "Deploy Dev", url: `https://github.com/${repo}/actions/runs/${id}/job/1`, cause, repair_task_id: repair }] } : {}),
+      },
+    });
+    expect((await observe(1, "failure")).error).toBeUndefined();
+    const command = (event_id: string, event: Record<string, unknown>) =>
+      post("train.recovery_event", { repo, head_sha: sha("7"), cause, event_id, event, actor: "repairer" });
+    expect((await command("diag", { kind: "diagnosed", task_id: repair, diagnosis: "Deploy red on the BR#22567 surface", next: "Fix and redeploy" })).error).toBeUndefined();
+    expect((await command("start", { kind: "attempt_started", task_id: repair, attempt_id: "r1", attempt_kind: "repair", action: "Fix the deploy", next: "Publish the repair" })).error).toBeUndefined();
+    expect((await command("done", { kind: "attempt_finished", task_id: repair, attempt_id: "r1", outcome: "delivered", summary: "Repair published", receipts: [`https://github.com/${repo}/commit/${sha("a")}`], next: "Verify deployment" })).error).toBeUndefined();
+    expect((await post("transition", { id: repair, to: "todo", actor: "repairer", session: "impl-w2", note: "release claim; acceptance unstaffed" })).error).toBeUndefined();
+    expect((await observe(2, "success")).error).toBeUndefined();
+    expect((await post("train.queue_facts", {
+      repo, actor: "merger-w2", entries: [],
+      base_state: { verdict: "green", tip_sha: sha("7"), red: [], unsettled: [], deploy_coverage: { phase: "covered", tip_sha: sha("7"), tip_age_secs: 60, covered_by_sha: sha("7"), covered_by_run_id: 2 } },
+    })).error).toBeUndefined();
+    expect((await post("train.status", { repo })).error).toBeUndefined();
+    const receipts = async () => (await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: "{}" })).json() as Promise<{ receipts: { task_id: string; strikes: number }[]; parked: { artefact_id: string; data: Record<string, unknown> }[] }>;
+    const acceptanceDuties = async () => {
+      const rel = await post("relations", { id: repair });
+      const children = ((rel.relations ?? []) as { relation: string; dir: string; artefact_id: string }[])
+        .filter(r => r.relation === "child_of" && r.dir === "in").map(r => String(r.artefact_id));
+      const duties: { id: string; status: string }[] = [];
+      for (const id of children) {
+        const card = await post("get", { id });
+        if (Array.isArray(card.roles) && (card.roles as string[]).includes("review") && card.meta?.execution_review_of === repair)
+          duties.push({ id: String(card.id), status: String(card.status) });
+      }
+      return duties;
+    };
+    const staffed = await acceptanceDuties();
+    expect(staffed, JSON.stringify(staffed)).toHaveLength(1);
+    const stale = staffed[0];
+    // BR#14366: criteria added to the parent AFTER the spawn never bind the
+    // old round — the duty's frozen scope no longer matches the parent, so
+    // its claim gate refuses deterministically.
+    expect((await stub.fetch("https://fixture/fixture/seed-parent-review", { method: "POST", body: JSON.stringify({
+      id: repair, meta: { acceptance: { authored_by: "author", basis: "BR#22567 W2 repro", criteria: [{ id: "c1", statement: "Deploy stays green", kind: "human" }] } },
+    }) })).ok).toBe(true);
+    // Park the repair blocked: its recovery duty owns the exit, so the
+    // acceptance duty is the only card cycling through the gate.
+    expect((await stub.fetch("https://fixture/fixture/park-blocked", { method: "POST", body: JSON.stringify({ id: repair }) })).ok).toBe(true);
+    // Three deterministic refusals prove the fence; the round then retires
+    // AND re-arranges: the episode's fresh acceptance duty spawns in the
+    // same pen, so the W2 leg is never stranded without its reviewer.
+    for (let i = 0; i < 3; i++) {
+      if (i) await stub.fetch("https://fixture/fixture/lifecycle-gate-rejections", { method: "POST", body: JSON.stringify({ lapse_minutes: 16 }) });
+      expect(await reserve(g)).toMatchObject({ kind: "no_eligible_work" });
+    }
+    expect((await post("get", { id: stale.id })).status).toBe("superseded");
+    expect((await receipts()).receipts).toEqual([]);
+    const history = await post("get_history", { id: stale.id });
+    const retired = (history.versions as { action: string; summary: string; data: Record<string, unknown> }[])
+      .find(v => v.action === "transition" && v.data?.to === "superseded");
+    expect(retired, JSON.stringify(history)).toBeTruthy();
+    expect(retired!.summary).toContain("Orphaned review retired");
+    // The episode is re-staffed: exactly ONE open acceptance duty, fresh,
+    // and claimable — the recovery line never lost its reviewer.
+    const restaffed = (await acceptanceDuties()).filter(d => d.status !== "superseded");
+    expect(restaffed, JSON.stringify(await acceptanceDuties())).toHaveLength(1);
+    expect(restaffed[0].id).not.toBe(stale.id);
+    expect(await reserve(g)).toMatchObject({ kind: "reserved", task_id: restaffed[0].id });
   });
   it("BR#14703: a retry-budget pile over 30 raises one throttled class alarm and stats carries held-by-reason", async () => {
     const project = "budget-pile", g = await gateway(project);
