@@ -37,6 +37,7 @@ export const TOOL_NAMES = [
   "create_artefact",
   "get_artefact",
   "get_history",
+  "lane_retire_ghost",
   "link_artefacts",
   "list_agents",
   "log_progress",
@@ -423,6 +424,24 @@ export const TOOL_ARG_SCHEMAS = {
     kind: z.string().optional(),
     pr: z.number().int().optional(),
     limit: z.number().int().max(200).optional(),
+  }),
+  // BR#10510 — retire a VERIFIED ghost merge-train lane card (repo and owner
+  // both 404 on GitHub): the single sanctioned machinery-owned exception to
+  // infrastructure-close-protection, bounded to the ghost-lane class. The
+  // executor supplies the ask reference and its fresh first-hand gh probe
+  // (the hub holds no VCS credentials, BR#3507 — the same executor-fed-facts
+  // pattern as train_lane's base_live); the hub re-verifies every authority
+  // and ghost predicate server-side at apply time, fail-closed.
+  lane_retire_ghost: z.looseObject({
+    id: z.string(),
+    ask_id: z.string(),
+    probe: z.looseObject({
+      repos_status: z.number().int(),
+      users_status: z.number().int(),
+      observed_at: z.number().int(),
+      receipt: z.string().max(400).optional(),
+    }),
+    session: z.string().optional(),
   }),
   train_lane: z.looseObject({
     repo: z.string(),

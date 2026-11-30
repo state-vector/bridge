@@ -3515,6 +3515,39 @@ later) — the labeler maps best-fit.
   PR stamp (`meta.pr.base`, defaulting to `main`) — a second lane on the same repo
   can never inherit another base's queue (the retired drill lane used to show
   `@main`'s queue as its own).
+- **Ghost-lane retirement: the ONE machinery close (BR#10510)**: a standing lane
+  card whose repo cannot exist (owner AND repo both 404 — the BR#5324 misparse
+  residue minted before the validator) can never merge anything and only
+  generates watchdog stalls; close-protection (BR#4977/BR#5061/BR#5151) means
+  agents can never drop it, and the batch path structurally excludes typed
+  asks and protects all infrastructure (BR#5061). `lane.retire_ghost` is the
+  single sanctioned machinery-owned exception, bounded to the ghost class and
+  fail-closed at every layer: authority is ONLY an ANSWERED human ask bound to
+  the exact card (ask bound to the id, decision naming the id) whose recorded
+  answer is the verb-first SUPERSEDE disposition naming that card — refusal
+  verbs (KEEP/HOLD/…), batch-scoped SUPERSEDE grammar ("SUPERSEDE all N …"),
+  mis-bound asks and superseded asks are all refused `[rule: ghost-lane-*]`,
+  terminal per BR#4403; ghost-ness is re-verified at apply time from a FRESH
+  (≤10 min) executor-fed gh probe (repos + users both 404 — the hub holds no
+  VCS credentials, BR#3507, the `train_lane` `base_live` fed-facts pattern)
+  plus the registry (no OTHER live lane card for the repo), an empty derived
+  queue, no volatile lane state (lease/currently/stop) and no delivery PR
+  legs — a live repo, a live lane or a non-lane target is refused, never
+  dropped. The drop itself is the supersedeTask machinery pen composed as
+  `system:question(<answered_by>)` (the BR#5391/BR#5571 precedent), consuming
+  the dead park atomically (the expired timer is deleted, never re-parked)
+  with the full lineage stamped (`meta.batch_auth` ask receipt +
+  `meta.ghost_retirement` evidence: ask, answerer, probe, verified_ts). The
+  adapter's drills surfaced and fixed a real latent defect in the shared pen:
+  the atomicity guard compared its FOLDED entry read (the canonical lane_cards
+  view appends `__lane_revision` by design — "revision travels only inside
+  hub reads") against a RAW re-read, an always-unequal comparison for every
+  canonical lane card; the guard now compares like-for-like folded reads, and
+  the terminal transaction re-saves the canonical lane snapshot (the
+  doTransition write boundary) so the dead park cannot resurrect through the
+  view on a retired card. Idempotent consume-once: re-applying the same ask
+  returns the same recorded result; a different ask cannot re-retire a
+  terminal card.
 - **Event-driven tick (BR#4806)**: when a lane's derived queue transitions empty →
   non-empty, the hub broadcasts `lane.queued {repo, base, depth}` on the push channel
   (SSE, the same transport as `lane.starved` — subscribe at `/api/kb/sse` with a gateway
@@ -4236,7 +4269,11 @@ and the classifier/feed pins in
 
 `train.status` (GET `/train` mirrors it) · `train.lease` (acquire / renew / release) ·
 `train.event` (`merged | bounced | stopped | landed`) · `train.ci` (executor-fed check
-runs on the merge commit) · `train.lane` (ensure / configure) · `train.history` (the
+runs on the merge commit) · `train.lane` (ensure / configure) ·
+`lane.retire_ghost` (BR#10510 — the bounded machinery close for VERIFIED ghost
+lane cards: an answered human SUPERSEDE ask bound to the exact card plus a
+fresh first-hand 404 probe; every authority and ghost predicate is re-verified
+fail-closed at apply time) · `train.history` (the
 `train_events` ledger — provenance serving). The executor never self-certifies:
 `train:landed` re-classifies the fed check runs and REJECTS a non-green report outright
 ("post train.ci instead and let the hub decide").
