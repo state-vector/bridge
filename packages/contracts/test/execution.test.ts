@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ExecutionStateSchema, attemptDiagnosisCoversAttempt, executionNeedsRecoveryPermit, legacyTimeoutChargeGeneration, chargeExecutionFailure, executionAttemptBudgetExhausted, executionAdmissionHold, openLargerModelStrategy, providerRecoveryDiagnosis, validRecoveryRequestProof, recoveryPermitMatches, capabilityBlockers, initialExecution, reduceExecution, nextExecutorStartBarrier, recoverResourceStartBarrier, externalWaitCoveredBy, externalWaitHeadMoved, isReadOnlyCheckObservation, actionableMailbox, isAcpStartupInterrupt, startupInterruptBackoffMs, ACP_STARTUP_INTERRUPT_STDERR, EXECUTION_BUDGET_DECAY_MS, lastExecutionActivity, type Checkpoint, type ExecutionCommand, type ExecutionMessage, type ExecutionState } from "../src/execution.ts";
+import { ExecutionStateSchema, attemptDiagnosisCoversAttempt, executionNeedsRecoveryPermit, legacyTimeoutChargeGeneration, chargeExecutionFailure, executionAttemptBudgetExhausted, executionAdmissionHold, openLargerModelStrategy, providerRecoveryDiagnosis, validRecoveryRequestProof, recoveryPermitMatches, capabilityBlockers, initialExecution, reduceExecution, nextExecutorStartBarrier, recoverResourceStartBarrier, externalWaitCoveredBy, externalWaitHeadMoved, isReadOnlyCheckObservation, actionableMailbox, isAcpStartupInterrupt, startupInterruptBackoffMs, ACP_STARTUP_INTERRUPT_STDERR, EXECUTION_BUDGET_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, lastExecutionActivity, type Checkpoint, type ExecutionCommand, type ExecutionMessage, type ExecutionState } from "../src/execution.ts";
 import { continueRecoveryLineage, reduceRecoveryEpisode, type RecoveryCause } from "../src/train-recovery.ts";
 
 const cp: Checkpoint = { repo: "https://github.com/state-vector/bridge.git", commit: "a".repeat(40), tree: "b".repeat(40), base: "c".repeat(40), environment: ["linux"], next: "Run failing integration test", tests: [] };
@@ -587,7 +587,13 @@ describe("accepted recovery diagnosis stamps (BR#18198)", () => {
     s.operations = [{ id: "publish", action: "Push exact ref", input_revision: "old-head", deadline: 2_000, state: "outcome_unknown", receipts: [] }];
     expect(() => reduceExecution(s, stamp, "system:recovery", "", 2_000, "revision")).toThrow(/reconciled external operations/);
     expect(attemptDiagnosisCoversAttempt(s)).toBe(false);
-    expect(executionAdmissionHold(s, "revision")).toBe("unknown_operations");
+    expect(executionAdmissionHold(s, "revision", 2_000)).toBe("unknown_operations");
+    // BR#23808 — unresolved operations fence RECENT activity only: past the
+    // 48h quiet window the hold is starvation (nothing has touched this
+    // attempt in two days — the ops are stale, not in flight), and the
+    // admission hold releases exactly like retry_budget's decay window.
+    expect(executionAdmissionHold(s, "revision", lastExecutionActivity(s) + EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS - 1)).toBe("unknown_operations");
+    expect(executionAdmissionHold(s, "revision", lastExecutionActivity(s) + EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS)).toBeNull();
   });
   it("acknowledges an identical replay without a second write", () => {
     const stamped = reduceExecution(exhausted(), stamp, "system:recovery", "", 2_000, "revision");
