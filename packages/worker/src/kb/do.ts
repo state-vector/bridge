@@ -268,7 +268,7 @@ import { decideTakeover, type TakenOverStamp } from "./takeover.ts";
 import { CompletionContractSchema, ExecutionResultSchema, DispositionRequestSchema, ReviewSubjectSchema, HumanDeliveryApprovalSchema, completionContract, mergeCompletesTask, planTaskRecovery, HumanDecisionSchema, resolveChoice, legacyOptionAction, dutyOutcome, AcceptanceCriteriaSchema, AcceptanceCriterionSchema, type AcceptanceCriterion, type AcceptanceCriteria, type CriterionVerdict, type RecoveryReason, type CurrentTaskReview } from "@bridge/contracts";
 import { DeployCoverageStateSchema, DeployObservationSchema, TrainBranchPreparationSchema, TrainExecutionHoldSchema, TrainBranchUpdateFenceSchema, TrainQueueScanSchema, TrainCarReadinessSchema, TrainLineFactsSchema, projectTrainLine, trainBaseObservedAt, repairProgressText, taskRemediation, RecoveryOwnerMergeSchema, RecoveryMergeGateSchema, recoveryRepairScope, type RecoveryRepairScope, ReviewResultSchema, parseReviewResult, askRoute, askLifecycle, isHumanDecisionAsk, requireHumanDecision, AskTemplateSchema, composeTemplateAsk, deployCoverageReceipt, type TrainLineProjection, type ReviewResult, type IndependentReviewReceipt } from "@bridge/contracts";
 import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, recoveryEpisodeKey, recoveryIsOpen, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
-import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities } from "@bridge/contracts";
+import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities } from "@bridge/contracts";
 import { continueRecoveryLineage, recoveryCauseKey } from "@bridge/contracts";
 import { StartupWaitSchema, startupWaitReason, startupProofChanged, startupPrerequisiteFingerprint, executorStartupFingerprint, type StartupWait } from "@bridge/contracts";
 import { HandoffCheckpointSchema } from "@bridge/contracts";
@@ -1538,6 +1538,7 @@ export class KnowledgeHub {
     // unblock conditions re-evaluated periodically; the unblock duty
     // auto-spawns when the proxy flips TRUE. Isolated like its siblings.
     let parkLiveness: Record<string, unknown> | undefined;
+    let holdTtl: Record<string, unknown> | undefined;
     try {
       await this.unblockProxySweep(now);
     } catch (e) {
@@ -1554,6 +1555,18 @@ export class KnowledgeHub {
       parkLiveness = await this.parkLivenessSweep(now);
     } catch (e) {
       this.audit("system:proxy-watch", "sweep_error", "park_liveness_sweep", { error: String((e as Error).message ?? e).slice(0, 300) });
+    }
+
+    // (F1b) BR#23808 Leg 3 — the capacity contract: per-class dispatch hold
+    // TTLs (a hold is pacing inside its window, starvation past it — the pin
+    // releases, the expiry audits, qualification never releases by age) and
+    // the eligible=0-with-demand invariant alarm. The first tick after a
+    // deploy is the one-time backfill: claims already past TTL release
+    // immediately (the 58-held incident shape).
+    try {
+      holdTtl = await this.holdTtlSweep(now);
+    } catch (e) {
+      this.audit("system:scheduler", "sweep_error", "hold_ttl_sweep", { error: String((e as Error).message ?? e).slice(0, 300) });
     }
 
     // (F2) BR#18328 — the durable external-CI wait evaluator: todo cards
@@ -3450,6 +3463,178 @@ export class KnowledgeHub {
       }
     }
     return { ts: now, ...census };
+  }
+
+  /** BR#23808 Leg 3 — the per-class hold TTL table (minutes). Settings key
+   *  `hold_ttl_minutes` (JSON, per-class override) — defaults per the card:
+   *  startup_interrupt 30m (BR#22116's own backoff is the cap's executor),
+   *  qualification 120m, independent_wait 24h, provider_route 24h,
+   *  unknown_operations 48h. Classes NOT in the table keep their own
+   *  hub-derived exits (BR#23275): operator_gate, question, handoff,
+   *  retry_budget decay, host_affinity, capability, lifecycle_gate. */
+  private holdTtlMinutes(): Record<string, number> {
+    const defaults: Record<string, number> = {
+      startup_interrupt: 30, qualification: 120, independent_wait: 1440,
+      provider_route: 1440, unknown_operations: 2880,
+    };
+    try {
+      const raw = JSON.parse(this.settingValue("hold_ttl_minutes", "{}") || "{}");
+      for (const k of Object.keys(defaults)) {
+        const v = Number((raw as any)[k]);
+        if (Number.isFinite(v) && v >= 1 && v <= 10080) defaults[k] = Math.round(v);
+      }
+    } catch { /* malformed knob falls back to defaults */ }
+    return defaults;
+  }
+
+  /** BR#23808 Leg 3 — the capacity contract sweep: every dispatch hold is
+   *  TIME-BOUNDED. Walks the todo pool with the dispatch cascade's own
+   *  predicate vocabulary (todoLifecycleHold / startupWait / isExecutionWait
+   *  / unmet enforceable bars / executionAdmissionHold — the selection
+   *  cascade in dispatchCandidates stays THE classification authority; this
+   *  sweep is the TTL authority), and for each held card past its class TTL
+   *  performs the class exit:
+   *  - independent_wait: the stale pin releases — a startup-wait row nobody
+   *    is starting, an external-checks wait that can never wake — both
+   *    provable by age on an unowned todo card (nothing in flight);
+   *  - qualification: audit + alarm only — age is not evidence, the
+   *    qualification gate never releases by TTL;
+   *  - provider_route / unknown_operations / startup_interrupt: the decay
+   *    windows in executionAdmissionHold are the release (quiet past the
+   *    class window → one fresh dispatch); the sweep audits the starvation
+   *    it observes.
+   *  Then the capacity INVARIANT: eligible===0 while a live gateway demands
+   *  work with capacity free is an ALARM (eligible_zero_with_demand), never
+   *  silence. The first run after deploy is the one-time backfill: claims
+   *  already past TTL release immediately. */
+  private async holdTtlSweep(now: number): Promise<Record<string, unknown>> {
+    const ttls = this.holdTtlMinutes();
+    const rows = this.state.storage.sql.exec(
+      `SELECT id, title, meta, roles, status_ts, created_ts, updated_ts FROM artefacts WHERE type='task' AND status='todo' AND owner=''`,
+    ).toArray() as any[];
+    const ids = rows.map(r => String(r.id));
+    const { analysisEv, reviewEv } = this.qualificationEvidence(ids);
+    const openAskIds = new Set<string>();
+    for (const r of this.state.storage.sql.exec(
+      `SELECT artefact_id AS pid FROM asks WHERE status = 'open' AND artefact_id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids),
+    ).toArray()) openAskIds.add(String(r.pid));
+    const census = {
+      checked: rows.length, held: {} as Record<string, number>, expired_released: 0,
+      expired_audited: 0, released_ids: [] as string[], alarm: false,
+    };
+    for (const r of rows) {
+      const id = String(r.id);
+      try {
+        const meta = JSON.parse(String(r.meta ?? "{}"));
+        // the dispatch cascade's own predicate order (dispatchCandidates):
+        // operator/question gates own their exits and are not TTL classes.
+        let klass: string | null = null;
+        if (meta.operator_gated || isQuestionTask(meta)) klass = null;
+        else if (this.enforceableBars((meta.qualification ?? {}).bars ?? [])
+          .some(b => /review/.test(b) ? !reviewEv.has(id) : !analysisEv.has(id))) klass = "qualification";
+        else if (this.startupWait(id) || isExecutionWait(meta)
+          || openAskIds.has(id) || this.todoLifecycleHold(id, meta)) klass = "independent_wait";
+        else {
+          const state = this.executionState(id);
+          if (state) {
+            const hold = executionAdmissionHold(state, String(meta.work_revision ?? "legacy"), now);
+            if (hold === "provider_route" || hold === "unknown_operations" || hold === "startup_interrupt") klass = hold;
+            else if (hold === null) {
+              // BR#23808 quiet-decayed classes: the raw shape without the
+              // decay window — the starvation the sweep must make visible
+              const quiet = now - lastExecutionActivity(state);
+              if (state.attempt && state.terminal
+                && state.terminal.generation === state.attempt.generation && state.terminal.attempt_id === state.attempt.attempt_id
+                && providerRecoveryDiagnosis(state.terminal.outcome) === "provider_route_unavailable"
+                && quiet >= EXECUTION_PROVIDER_ROUTE_DECAY_MS) klass = "provider_route";
+              else if (state.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown")
+                && quiet >= EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS) klass = "unknown_operations";
+            }
+          }
+        }
+        if (!klass) continue;
+        census.held[klass] = (census.held[klass] ?? 0) + 1;
+        const ttlMs = (ttls[klass] ?? 0) * 60_000;
+        if (!ttlMs) continue;
+        const holdSince = Number(r.status_ts ?? r.updated_ts ?? r.created_ts ?? 0);
+        if (!holdSince || now - holdSince <= ttlMs) continue; // lawful pacing — inside the window
+        // PAST THE TTL — the class exit
+        if (klass === "independent_wait") {
+          // release only the pins the hub itself can prove dead by age on an
+          // unowned todo card (nothing in flight can still resolve them);
+          // handoff/lifecycle/open-ask pins keep their own owners (audited)
+          const pin: string | null = this.startupWait(id) ? "startup_wait"
+            : isExecutionWait(meta) ? "external_checks_wait"
+            : openAskIds.has(id) ? "open_ask" : this.todoLifecycleHold(id, meta) ? "lifecycle_hold" : null;
+          if (pin === "startup_wait" || pin === "external_checks_wait") {
+            if (pin === "startup_wait") this.state.storage.sql.exec(`DELETE FROM executor_start_waits WHERE task_id=?`, id);
+            if (pin === "external_checks_wait") {
+              delete meta.execution_wait;
+              this.state.storage.sql.exec(`UPDATE artefacts SET meta=?,updated_ts=? WHERE id=?`, JSON.stringify(meta), now, id);
+            }
+            census.expired_released++;
+            if (census.released_ids.length < 12) census.released_ids.push(id);
+            this.audit("system:scheduler", "hold_expired", id, { class: klass, released: true, pin, held_since: holdSince, ttl_minutes: ttls[klass] });
+            this.version(id, "system:scheduler", "hold_expired",
+              `dispatch hold expired (BR#23808 no-languish law): ${klass}/${pin} held ${Math.round((now - holdSince) / 3_600_000)}h past its ${ttls[klass]}m TTL — the stale pin released, the card re-enters dispatchability`, { class: klass, pin, released: true });
+          } else {
+            census.expired_audited++;
+            this.audit("system:scheduler", "hold_expired", id, { class: klass, released: false, pin, held_since: holdSince, ttl_minutes: ttls[klass], reason: "the pin's own owner (handoff/lifecycle/ask SLA) holds the exit" });
+          }
+        } else {
+          // qualification (age is not evidence) + decayed execution classes:
+          // audit + alarm — never a release that buys eligibility by age
+          census.expired_audited++;
+          this.audit("system:scheduler", "hold_expired", id, { class: klass, released: false, held_since: holdSince, ttl_minutes: ttls[klass] });
+        }
+      } catch (e) {
+        this.audit("system:scheduler", "hold_ttl_sweep_error", id, { error: String((e as Error).message ?? e).slice(0, 300) });
+      }
+    }
+    this.state.storage.sql.exec(
+      `INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler.hold_census', ?)`,
+      JSON.stringify({ ts: now, ...census }),
+    );
+    this.audit("system:scheduler", "hold_ttl_sweep", "watchdog", { ...census });
+    census.alarm = this.eligibleZeroWithDemandAlarm(now);
+    return { ts: now, ...census };
+  }
+
+  /** BR#23808 Leg 3 — the capacity invariant: eligible===0 while a live
+   *  gateway demands work with capacity free is an ALARM. The gateway's own
+   *  last dispatch observation (dispatch_observations) carries the demand
+   *  signal and the capacity counts; execution_hosts carries liveness. One
+   *  alarm per episode (1h dedup). */
+  private eligibleZeroWithDemandAlarm(now: number): boolean {
+    const rows = this.state.storage.sql.exec(
+      `SELECT o.token_id AS tid, o.outcome AS outcome, h.observed_ts AS observed, t.label AS host
+       FROM dispatch_observations o
+       JOIN execution_hosts h ON h.token_id = o.token_id
+       LEFT JOIN auth_tokens t ON t.id = o.token_id`,
+    ).toArray() as any[];
+    for (const r of rows) {
+      try {
+        const outcome = SchedulingOutcomeSchema.parse(JSON.parse(String(r.outcome)));
+        if (outcome.kind !== "no_eligible_work") continue;
+        const heldTotal = Object.values(outcome.reasons ?? {}).reduce((a, b) => a + Number(b), 0);
+        if (heldTotal <= 0) continue; // an empty board is not a violation
+        if (outcome.active + outcome.reserved >= (outcome.admission_cap || outcome.capacity)) continue; // capacity busy, not idle
+        if (now - Number(r.observed ?? 0) > 24 * 3_600_000) continue; // the demanding host is not live
+        const alarmLast = Number(this.settingValue("scheduler.eligible_zero_alarm_ts", "0")) || 0;
+        if (now - alarmLast < 3_600_000) return false; // one alarm per episode
+        this.audit("system:scheduler", "eligible_zero_with_demand", "watchdog", {
+          host: String(r.host ?? r.tid), reasons: outcome.reasons, eligible: 0,
+          active: outcome.active, reserved: outcome.reserved, capacity: outcome.capacity,
+          admission_cap: outcome.admission_cap,
+          law: "capacity is either actively used or released, never held for work not in flight (BR#23808)",
+        });
+        this.state.storage.sql.exec(
+          `INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler.eligible_zero_alarm_ts', ?)`, String(now),
+        );
+        return true;
+      } catch { /* one bad observation never blocks the invariant */ }
+    }
+    return false;
   }
 
   /** Ledger/board-only verdict for one typed await — the liveness backstop's
@@ -6706,6 +6891,7 @@ export class KnowledgeHub {
         case "admin.settings_set":
         case "admin.unblock_proxy_sweep":
         case "admin.park_liveness_sweep":
+        case "admin.hold_ttl_sweep":
         case "admin.stall_sweep":
         case "admin.startup_sweep":
         case "admin.awaiting_requeue_sweep":
@@ -6744,6 +6930,15 @@ export class KnowledgeHub {
             // proxy checks past the silence window; per-card guards still
             // apply (lanes, anchors, human bounds, live executors).
             const census = await this.parkLivenessSweep(Number(body.now ?? Date.now()));
+            return this.json({ ok: true, census });
+          }
+          if (op === "admin.hold_ttl_sweep") {
+            // drill/liveness path for the BR#23808 capacity contract: per-
+            // class dispatch hold TTLs (expiry → pin release + audit) and
+            // the eligible=0-with-demand invariant alarm. pass
+            // now=<future epoch ms> to age holds past their windows; the
+            // first run after deploy is the one-time backfill.
+            const census = await this.holdTtlSweep(Number(body.now ?? Date.now()));
             return this.json({ ok: true, census });
           }
           if (op === "admin.stall_sweep") {

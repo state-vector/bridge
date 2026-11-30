@@ -17,6 +17,18 @@ export const EXECUTION_LEASE_MS = 120_000;
  * diagnosis dispositions remain the primary, evidence-backed exits; the
  * quiet release is the bounded backstop a dead fleet cannot starve on. */
 export const EXECUTION_BUDGET_DECAY_MS = 6 * 3_600_000;
+
+/** BR#23808 — the no-languish decay windows (Ray's law: "capacity is either
+ *  actively used or released, NEVER held for work not in flight"). The two
+ *  admission-hold classes that had no exit of their own get the same
+ *  quiet-window law as retry_budget: a provider_route or unknown_operations
+ *  hold whose last durable activity is older than its class window is
+ *  starvation, not pacing — the hold releases exactly one fresh dispatch,
+ *  whose begin re-arms the clock; a fresh failure re-fences for a full
+ *  window. Decay can never become a storm: a permanently failing route
+ *  retries at most once per window. */
+export const EXECUTION_PROVIDER_ROUTE_DECAY_MS = 24 * 3_600_000;
+export const EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS = 48 * 3_600_000;
 const text = z.string().min(1).max(4000);
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/);
 export const ReasoningTierSchema = z.enum(["small", "medium", "large"]);
@@ -1080,7 +1092,11 @@ export function executionAdmissionHold(state: ExecutionState | undefined, revisi
   "writer_not_quiescent" | "unknown_operations" | "provider_route" | "retry_budget" | "startup_interrupt" | null {
   if (!state) return null;
   if (state.attempt && state.attempt.phase !== "quiesced") return "writer_not_quiescent";
-  if (state.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown")) return "unknown_operations";
+  // BR#23808 — unresolved operations fence RECENT activity only: past the
+  // 48h quiet window the hold is starvation (nothing has touched this
+  // attempt in two days — the ops are stale, not in flight).
+  if (state.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown")
+    && now - lastExecutionActivity(state) < EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS) return "unknown_operations";
   const { attempt, terminal } = state;
   const terminalMatches = !!attempt && !!terminal && terminal.generation === attempt.generation && terminal.attempt_id === attempt.attempt_id;
   // BR#22116 — a zero-effect startup interrupt is a dispatch-path cadence
@@ -1095,7 +1111,8 @@ export function executionAdmissionHold(state: ExecutionState | undefined, revisi
   }
   if (attempt && terminal && terminalMatches
     && !(state.retry_strategy?.task_revision === revision && attempt.generation < state.retry_strategy.first_generation)
-    && providerRecoveryDiagnosis(terminal.outcome) === "provider_route_unavailable") return "provider_route";
+    && providerRecoveryDiagnosis(terminal.outcome) === "provider_route_unavailable"
+    && now - lastExecutionActivity(state) < EXECUTION_PROVIDER_ROUTE_DECAY_MS) return "provider_route";
   if (executionAttemptBudgetExhausted(state, revision, now)) {
     // BR#18198 — a durable accepted diagnosis of THIS stopped attempt clears
     // the budget hold: the scheduler's own reservation is the admissible

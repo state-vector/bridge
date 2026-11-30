@@ -223,7 +223,18 @@ describe("BR#23808 — the no-languish law (real DO)", () => {
     expect(mint.status, JSON.stringify(mint.body)).toBe(200);
     const identity = await kbJson("/auth.identify", { bearer: mint.body.secret });
     expect(identity.status, JSON.stringify(identity.body)).toBe(200);
-    await readyGateway((p, b) => kbJson(p, b), String(identity.body.token_id), "br23808-gw", 4);
+    const tokenId = String(identity.body.token_id);
+    await readyGateway((p, b) => kbJson(p, b), tokenId, "br23808-gw", 4);
+
+    // the gateway DEMANDS work (schedule inspect — the real dispatch door):
+    // the only todo card is held → the observation records no_eligible_work
+    // with held reasons while its capacity sits free
+    const sched = await kbJson("/execution", {
+      id: "gateway", actor: "br23808-gw", token_id: tokenId, session: "br23808-schedule",
+      command_id: "br23808:inspect-1", command: { kind: "schedule", mode: "inspect" },
+    });
+    expect(sched.status, `schedule failed: ${JSON.stringify(sched.body)}`).toBe(200);
+    expect(sched.body.kind ?? sched.body.outcome?.kind, "the dispatch outcome itself is the demand signal").toBe("no_eligible_work");
 
     const sweep = await kbJson("/admin.hold_ttl_sweep", { now: t0 + 90 * 60_000 });
     expect(sweep.status, JSON.stringify(sweep.body)).toBeLessThan(500);
