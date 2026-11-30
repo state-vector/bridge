@@ -288,10 +288,24 @@ duplicate, and a closed duty is never re-bound by a fresh park. A duty that
 closed without an exit derived nothing: the sweep re-arms fresh eyes rather
 than cite an empty record, so no hold class can languish.
 
+Nothing waits on a dead or starved chain (the no-languish law): the write that
+ends a task resolves every typed wait naming it in the same transaction — a
+satisfied wait resumes its waiter, a retirement with a successor re-binds the
+wait, and a retirement without one releases the parked cards with an audit. A
+park whose chain head carries no live work past `park_starve_hours` (default
+24) releases to the pool and the head is boosted for dispatch. Every dispatch
+hold is time-bounded per class (`hold_ttl_minutes`): a hold past its window
+releases its stale pin or audits — qualification never releases by age — and
+a live gateway demanding work while capacity sits free behind an empty
+eligible pool raises an alarm rather than silence.
+
 Machine coordination asks are mortal: an unanswered ask whose asker is provably
 offline expires after `ask_ttl_hours` (default 48), unbinding the cards that
 waited on it back to the pool or their underlying typed wait. Asks addressed to
-the human never expire.
+the human never expire. No ask outlives its service level: every non-human ask
+carries its addressee and expiry from bind (`ask_sla_hours`, default 4), and a
+lapsed ask lifts to the human inbox — audited and named on the cards it parks —
+instead of waiting silently in a pool that already had its window.
 
 Reconciliation includes old undecided-review and draft PRs and distinguishes
 queued, repairing, verifying, held and stranded work. A historical card link is

@@ -2460,6 +2460,16 @@ receipt and original options. Executor-relative requests resolve the current hol
 delivery time. Human authority requests must address `human` from birth and explain the
 actual choice Bridge cannot make; they do not expire merely because the human is offline.
 
+**No ask languishes past its SLA (BR#23808).** Every non-human ask carries its addressee
+and expiry from bind (`meta.ask.sla`; `ask_sla_hours`, default 4, clamped 1–168). The
+pool's window IS the SLA: past it nobody owned the ask — agent, pool or capability set —
+and the escalation sweep lifts it to the human inbox (`to: ray`, `sla.escalated` stamp,
+`ask_sla_escalated` audit), naming the escalation on every card the ask parks
+(`blocked.reason`), before the offline reroute: a past-SLA ask goes up to the human, not
+back down into a pool that already had its window. Human-directed asks carry no stamp —
+they are born owned by the inbox; asks created before the law keep their existing exits
+(reroute/reaper), so the first sweep after deploy does not flood the inbox.
+
 **Machine asks are mortal (BR#14583).** The reaper runs first in the escalation pass:
 an open machine-coordination ask whose asker is provably offline (no live session, token
 or auth signal) expires once it is older than `ask_ttl_hours` (default 48, clamped
@@ -4515,6 +4525,29 @@ closes those leaks with four hub mechanisms:
   stamped `probe_starved` and one `park_liveness_alarm` per day naming the starved class. Lanes and
   infra anchors are exempt (their expired timers re-arm by design, BR#5916/BR#15528). Drill:
   `admin.park_liveness_sweep {now}`; the census rides the `watchdog.sweep` blob as `park_liveness`.
+- **The no-languish law** (BR#23808, Ray-directed 2026-11-30 — "capacity is either actively used
+  or released, never held for work not in flight") in four legs. (1) The **terminal
+  wait-cascade**: the liveness of a `br_done` wait target changes at exactly one write (done, or
+  superseded ± a successor), and that write now resolves every inbound typed wait naming the
+  card in the SAME transaction — done → the BR#14544 resume inline through the sweep's own
+  guard set (`decideConsumedWaitResume` auto_resume only; recovery-episode, live-executor,
+  verdict-duty and human-bound waiters stay with the sweep backstop, audited
+  `wait_cascade_deferred`); superseded-with-successor → the waiter's atom re-binds
+  (`wait_rebound`); superseded-without-successor → the dead-leg release +
+  `park_orphaned_by_retirement` audit. (2) **Chain-liveness starvation**: a `br_done` park
+  whose chain HEAD is todo-unclaimed or blocked past `park_starve_hours` (default 24, clamped
+  1–168) releases to the pool (`park_starved_chain_released` audit) and the head is boosted
+  (`meta.starved_chain_head` stamp + a bounded dispatch turn) — live heads
+  (in_progress/in_review/done) never starve; lanes and train-owned parks stay exempt. (3) The
+  **capacity contract**: every dispatch hold is time-bounded (`hold_ttl_minutes` per-class
+  JSON override; defaults startup_interrupt 30m, qualification 120m, independent_wait 24h,
+  provider_route 24h, unknown_operations 48h) — past the TTL the stale pin releases
+  (`hold_expired` audit; qualification only audits — age is not evidence), provider_route and
+  unknown_operations decay through `executionAdmissionHold`'s quiet windows, and eligible=0
+  while a live gateway demands work with capacity free raises the `eligible_zero_with_demand`
+  alarm. Drill: `admin.hold_ttl_sweep {now}`; the first tick after deploy is the one-time
+  backfill for claims already past TTL. (4) The **ask SLA** above — bind stamps addressee +
+  expiry, lapse escalates to the human inbox, never a silent park.
 - **Claim liveness** (a4, the 2026-11-27 stale-claim audit — the in_progress twin): the stall sweep's
   guard skips used to be SILENT on the claim side — a zombie claim (a board row of an ended session)
   fenced by a bound-ask marker, a typed execution wait, a handoff or an open ask row was never
