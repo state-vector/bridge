@@ -8647,7 +8647,8 @@ export class KnowledgeHub {
     // verify duty whose claim is deterministically rejected) counted eligible
     // every poll, rejected every poll, feeding the starve alarm forever.
     // Bulk-prefetch per sweep; the row loop holds the card while the receipt
-    // is fresh and deletes receipts whose updated_ts no longer matches (any    // real edit to the card may be the fix for the gate condition itself).
+    // is fresh and deletes receipts whose updated_ts no longer matches (any
+    // real edit to the card may be the fix for the gate condition itself).
     const gateRejections = new Map<string, { strikes: number; at: number; updatedTs: number; reason: string }>();
     for (const r of this.state.storage.sql.exec(
       `SELECT task_id AS tid, strikes AS strikes, last_rejected_at AS at, updated_ts AS updated_ts, reason AS reason
@@ -15485,14 +15486,21 @@ export class KnowledgeHub {
       this.version(id, actor, "transition", `answered by ${actor}: ${answer.slice(0, 200)}`, { from: node.status, to: "done", answer: answer.slice(0, 200), claim_resolved: hadClaim || undefined });
       // BR#8821 — a provider-account ask answer REPORTS what the human did;
       // it never resolves the incident (only an observed success on the
-      // exact route does) and never lifts the route backoff. Stamped on the
-      // incident row for the churn guard: a fresh ask mints only on NEW
-      // failure evidence after this timestamp.
-      if (m.ask?.provider_account_incident) {
-        this.state.storage.sql.exec(
-          `UPDATE scheduler_provider_incidents SET answered_ts=?, updated_ts=? WHERE incident_key=? AND resolved_at IS NULL`,
-          now, now, String(m.ask.provider_account_incident),
-        );
+      // exact route does) and never lifts the route backoff. The ask carries
+      // its account group (meta.ask.provider_account = "backend|model",
+      // bound at creation by the incident sync): stamped on every OPEN row of
+      // that account as durable row-local answer provenance — the churn
+      // guard itself reads the ask's own answered_ts (the ask meta is the
+      // single source of truth; a fresh ask mints only on NEW failure
+      // evidence after the answer).
+      if (typeof m.ask?.provider_account === "string" && m.ask.provider_account.includes("|")) {
+        const [answeredBackend, answeredModel] = String(m.ask.provider_account).split("|");
+        try {
+          this.state.storage.sql.exec(
+            `UPDATE scheduler_provider_incidents SET answered_ts=?, updated_ts=? WHERE resolved_at IS NULL AND backend=? AND COALESCE(model,'')=?`,
+            now, now, answeredBackend, answeredModel ?? "",
+          );
+        } catch { /* table not migrated yet (mixed versions) */ }
       }
       let taskStatus: string | undefined;
       const subject = this.one(

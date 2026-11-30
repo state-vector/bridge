@@ -338,6 +338,39 @@ describe("BR#8821 typed provider-account incidents", () => {
     expect([id, next]).toContain((recovered as any).task_id);
   });
 
+  it("the REAL ask.answer endpoint records the report, stamps row-local answer provenance, and never resolves or resumes", async () => {
+    const project = "acct-real-answer", g = await gateway(project);
+    const id = await task(project, { execution_requirements: { tier: "small", tools: [], environment: [] } });
+    await runAttempt(g, id, { kind: "failed", exit_code: 1, stdout_tail: "", stderr_tail: "acp session/prompt failed: provider quota", cause: accountCause() });
+    await synced();
+    const ask = (await fixture("/fixture/asks-by-title", { prefix: "Provider account action required for opencode/test/small" })).asks[0];
+
+    // Ray clicks the For Me button: the REAL answer endpoint (no fixture) —
+    // the exact label of the done choice, action "hold".
+    const ans = await post("ask.answer", { id: ask.id, answer: "Done — account fixed / topped up (opencode/test/small)", actor: "web:rayh" });
+    expect(ans).toMatchObject({ id: ask.id, status: "answered" });
+
+    // The ask completed with the answer REPORT stamped on its meta...
+    const answered = (await fixture("/fixture/asks-by-title", { prefix: "Provider account action required for opencode/test/small" })).asks[0];
+    expect(answered.status).toBe("done");
+    expect(String(answered.meta.ask.answer)).toMatch(/account fixed/);
+    expect(Number(answered.meta.ask.answered_ts)).toBeGreaterThan(0);
+
+    // ...the incident row carries durable row-local answer provenance...
+    const incidents = (await fixture("/fixture/incidents", {})).incidents;
+    expect(Number(incidents[0].answered_ts)).toBeGreaterThan(0);
+
+    // ...and the incident is STILL open, the route STILL held: only an
+    // observed success on the exact route resolves, and the answer's typed
+    // hold action never dispatches.
+    expect(incidents[0].resolved_at).toBeNull();
+    expect(await reserve(g)).toMatchObject({ kind: "no_eligible_work", reasons: { provider_account: 1 } });
+
+    // The churn guard via the real path: unchanged evidence never re-asks.
+    await synced();
+    expect((await fixture("/fixture/asks-by-title", { prefix: "Provider account action required for opencode/test/small" })).asks).toHaveLength(1);
+  });
+
   it("new failure evidence after a resolution re-opens the SAME incident and re-asks once with updated impact", async () => {
     const project = "acct-reopen", g = await gateway(project);
     const id = await task(project, { execution_requirements: { tier: "small", tools: [], environment: [] } });
