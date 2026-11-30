@@ -6988,6 +6988,11 @@ export class KnowledgeHub {
         // no VCS credentials, BR#3507). Any caller without the flag keeps the
         // BR#4977 refusal (fail-closed).
         case "train.lane": return this.json(await this.laneEnsure(String(body.repo ?? ""), String(body.base ?? "main"), actor, body.spec, { base_live: body.base_live === true, allow_empty_workflows: body.allow_empty_workflows === true }));
+        // BR#10510 — retire a VERIFIED ghost lane card: the single sanctioned
+        // machinery-owned exception to infrastructure-close-protection,
+        // bounded to the ghost-lane class; every authority + ghost predicate
+        // is re-verified server-side at apply time, fail-closed.
+        case "lane.retire_ghost": return this.json(await this.laneRetireGhost(body, actor));
         case "train.observe_deploy": return this.json(await this.trainObserveDeploy(body, actor));
         case "train.recovery_event": return this.json(await this.trainRecoveryEvent(body, actor));
         // ---- reconcile (BR#4170): the gateway feeds observations, the hub
@@ -11435,7 +11440,15 @@ export class KnowledgeHub {
     delete meta.subprocess;
     delete meta.attempt;
     this.state.storage.transactionSync(() => {
-      const current = this.one(`SELECT status,meta,owner FROM artefacts WHERE id=?`, id);
+      // The guard must compare LIKE-FOR-LIKE read models (BR#10510): `one()`
+      // folds canonical lane cards to the lane_cards view, which appends
+      // `__lane_revision` by design ("revision travels only inside hub
+      // reads; callers cannot author it"), so a folded entry read can never
+      // byte-match a raw re-read — selecting `id` folds both sides and the
+      // guard again detects real changes in EITHER store (a raw artefacts
+      // write moves the overlay's non-runtime keys; a snapshot save moves
+      // the revision and the runtime facts).
+      const current = this.one(`SELECT id,status,meta,owner FROM artefacts WHERE id=?`, id);
       if (current.status !== row.status || current.meta !== row.meta || current.owner !== row.owner) throw new Error("gate: source changed before atomic delivery replacement");
       this.conserveDelivery(row, replacementId, true);
       if (replacementId) meta.delivery_disposition = { kind: "replace", successor: replacementId, reason: note } satisfies DeliveryDisposition;
@@ -11443,6 +11456,13 @@ export class KnowledgeHub {
         `UPDATE artefacts SET status = 'superseded', meta = ?, status_ts = ?, updated_ts = ?, owner = '' WHERE id = ?`,
         JSON.stringify(meta), ts, ts, id,
       );
+      // A lane lifecycle change shares the canonical write boundary (the
+      // doTransition law): on a canonical lane card the snapshot — not the
+      // raw row — is authoritative for the runtime keys, so the terminal
+      // park-consumption (meta.blocked deleted above) must re-save the
+      // snapshot or the lane_cards view keeps serving the dead park forever
+      // (nested commits only, like cascadeTerminalWaits below).
+      if (laneOfMeta(meta) && this.laneStore().isCanonicalCard(id)) this.saveLaneState(id, meta, ts);
       if (replacementId) {
         const rep = this.one(`SELECT id, type FROM artefacts WHERE id = ?`, replacementId);
         if (rep && rep.type === row.type)
@@ -12096,6 +12116,140 @@ export class KnowledgeHub {
       note: `Recorded human batch disposition ${askId}: ${stripped.slice(0, 300)}`,
     }, asActor, authorization);
     return { ...result, batch_auth: { ...authorization, authorized_scope: authorized.length } };
+  }
+
+  /** BR#10510 — the bounded, machinery-owned ghost-lane retirement adapter:
+   *  the ONE sanctioned machinery exception to infrastructure-close-protection
+   *  (BR#4977/BR#5061/BR#5151), bounded to the ghost-lane class. A ghost lane
+   *  is a standing merge-train lane card whose GitHub repo cannot exist
+   *  (owner and repo both 404 — the BR#5324 misparse class): it can never
+   *  merge anything and only generates watchdog stalls and re-dispatch churn.
+   *
+   *  Every precondition is re-verified HERE, at apply time, fail-closed:
+   *  - authority: an ANSWERED ask bound to THIS card (ask.artefact_id === id,
+   *    decision.task_id === id) whose recorded HUMAN answer is the verb-first
+   *    SUPERSEDE disposition naming this card — the recorded-authority law of
+   *    applyBatchAuthorization's per-card path (BR#2480/BR#17095), consumed
+   *    as an ask reference; never the batch path, never a generic
+   *    am.ask.decision consumption, never an answered-then-superseded ask;
+   *  - ghost: the executor's FRESH first-hand gh probe (repos AND users →
+   *    404, ≤10 min old — the hub holds no VCS credentials to probe itself,
+   *    BR#3507, the same executor-fed-facts pattern as train.lane's
+   *    base_live), no OTHER live lane card for the repo in lane_cards, a
+   *    derived queue of zero, no volatile in-flight lane state
+   *    (lease/currently/stop) and no delivery PR legs;
+   *  - execution: the supersedeTask privileged pen (the same direct write
+   *    the web verb uses — agents have no lifecycle edge to supersede), as
+   *    system:question(<answered_by>), with the full ask + probe lineage
+   *    stamped on the terminal card (meta.ghost_retirement) and the batch_auth
+   *    authorization receipt.
+   *  Refusals are typed gate_rejected [rule: ghost-lane-*] (BR#4390) and are
+   *  terminal for the attempt (BR#4403): never repeat a refused call. Live
+   *  repos, live lanes, non-lane targets, mis-bound asks, refusal-verb or
+   *  batch-grammar answers: all refused. */
+  private async laneRetireGhost(body: any, actor: string) {
+    const refuse = (rule: string, message: string): never => {
+      const err: any = new Error(`${message} [rule: ${rule}]`);
+      err.result_class = "gate_rejected";
+      throw err;
+    };
+    const id = String(body.id ?? "").trim();
+    if (!id) refuse("ghost-lane-target", "lane.retire_ghost requires the ghost lane card id");
+    const askRaw = String(body.ask_id ?? "").trim();
+    const askId = /^BR-\d+$/i.test(askRaw) ? `BR#${askRaw.slice(3)}` : askRaw;
+    if (!/^BR#\d+$/.test(askId)) refuse("ghost-lane-ask-id", `ask_id must be the answered authorization ask id (BR#N), got '${askRaw.slice(0, 40)}'`);
+    const row = this.one(`SELECT * FROM artefacts WHERE id = ?`, id);
+    if (!row || row.type !== "task") refuse("ghost-lane-target", `target ${id} not found (or not a task)`);
+    const prior = JSON.parse(String(row.meta ?? "{}"));
+    const lane = prior.lane && typeof prior.lane === "object" ? prior.lane : null;
+    const repo = String(lane?.repo ?? "");
+    const base = String(lane?.base ?? "main");
+    // BR#5329 NOTE: the ghost class's repos are BY CONSTRUCTION the "impossible"
+    // keys (numeric owners, reserved names — minted before the laneEnsure
+    // validator landed), so the strict format gate would make every ghost
+    // unretirable. The shape check stays loose (owner/name, no whitespace);
+    // ghost-ness is proven by the fresh live-404 probe + empty registry +
+    // empty derived queue below, never by format.
+    if (!lane || !/^[^/\s]{1,80}\/[^/\s]{1,120}$/.test(repo) || !base || /\s/.test(base))
+      refuse("ghost-lane-target", `target ${id} is not a merge-train lane card with an owner/name repo — the adapter retires ONLY ghost lane cards; infrastructure-close-protection stays intact everywhere else`);
+    // idempotent consume-once: the same ask already applied is the same result
+    if (row.status === "superseded" && prior.batch_auth?.ask === askId) return { id, status: "superseded", batch_auth: prior.batch_auth, ghost_retirement: prior.ghost_retirement ?? null };
+    if (row.status !== "blocked" && row.status !== "todo") refuse("ghost-lane-target-not-parked", `target ${id} is '${row.status}'; ghost retirement cannot interrupt active work`);
+    if (lane.lease || lane.currently || lane.stop) refuse("ghost-lane-live", `lane ${repo}@${base} carries volatile in-flight state (lease/currently/stop) — it is a live lane, not a ghost`);
+
+    // ---- authority: the recorded human ask, bound to THIS card (BR#2480/
+    // BR#17095 law — the executor supplies an ask reference, never authority)
+    const ask = this.one(`SELECT id, type, status, meta FROM artefacts WHERE id = ?`, askId);
+    if (!ask || ask.type !== "question") refuse("ghost-lane-ask-missing", `authorization ask ${askId} not found (or not a question node)`);
+    if (String(ask.status) === "superseded") refuse("ghost-lane-ask-superseded", `ask ${askId} was superseded — a superseded ask is not recorded authority`);
+    const am = JSON.parse(String(ask.meta ?? "{}"));
+    const answer = String(am.ask?.answer ?? "").trim();
+    const answeredBy = String(am.ask?.answered_by ?? "");
+    if (!answer || !am.ask?.answered_ts) refuse("ghost-lane-ask-unanswered", `ask ${askId} is not answered — ghost-lane retirement authority is the human's recorded SUPERSEDE answer on the ask bound to THIS card; file the ask and let the answer authorize the drop`);
+    if (!HUMAN_ACTOR.test(answeredBy)) refuse("ghost-lane-ask-not-human", `ask ${askId}'s answer was recorded by '${answeredBy}' — ghost-lane retirement requires a human principal (web:/human:)`);
+    const subject = String(am.ask?.artefact_id ?? "");
+    if (subject !== id) refuse("ghost-lane-ask-binding", `ask ${askId} is bound to '${subject || "(unbound)"}', not ${id} — authority is consumed only from an ask bound to the exact card it retires`);
+    const decisionTaskId = am.ask?.decision?.task_id !== undefined ? String(am.ask.decision.task_id) : undefined;
+    if (decisionTaskId !== undefined && decisionTaskId !== id) refuse("ghost-lane-ask-binding", `ask ${askId}'s decision names ${decisionTaskId}, not ${id} — a decision ask authorizes only its named task`);
+    const stripped = answer.replace(/^\(recommended\)\s*/i, "").trim();
+    if (/^(?:NO|KEEP|HOLD|WAIT|RETAIN|DO\s+NOT|DON'T)\b/i.test(stripped)) refuse("ghost-lane-ask-refused", `ask ${askId}'s recorded answer is a refusal ('${stripped.slice(0, 80)}') — nothing to execute`);
+    if (!/^SUPERSEDE\b/i.test(stripped)) refuse("ghost-lane-ask-grammar", `ask ${askId}'s recorded answer is not the verb-first SUPERSEDE disposition ('${stripped.slice(0, 80)}')`);
+    if (/^SUPERSEDE\s+(?:all\b|only\b|(?:the\s+)?\d+\b)/i.test(stripped)) refuse("ghost-lane-ask-grammar", `ask ${askId}'s answer is batch-scoped SUPERSEDE grammar — batch authority rides applyBatchAuthorization, never this adapter`);
+    const idNum = /^BR#(\d+)$/.exec(id)?.[1];
+    if (idNum && !new RegExp(`BR#?${idNum}\\b`, "i").test(stripped)) refuse("ghost-lane-ask-grammar", `ask ${askId}'s answer does not name ${id} — the recorded GO must name the card it retires`);
+
+    // ---- ghost: fresh executor-fed gh probe (BR#3507), registry, queue
+    const probe = body.probe && typeof body.probe === "object" ? body.probe : null;
+    const now = Date.now();
+    const observedAt = Number(probe?.observed_at ?? 0);
+    if (!probe || !Number.isFinite(observedAt) || observedAt <= 0
+      || now - observedAt > 10 * 60_000 || observedAt > now + 2 * 60_000)
+      refuse("ghost-lane-probe", `probe is missing or stale (observed_at ${probe?.observed_at ?? "none"}) — run gh api repos/<owner>/<repo> and users/<owner> first-hand immediately before applying (both must 404; ≤10 min old; the hub holds no VCS credentials, BR#3507)`);
+    const reposStatus = Number(probe.repos_status);
+    const usersStatus = Number(probe.users_status);
+    if (reposStatus !== 404 || usersStatus !== 404)
+      refuse("ghost-lane-probe", `the fresh probe does not show a ghost: repos → ${reposStatus}, users → ${usersStatus} — only a repo whose owner AND repo both 404 is in the ghost class`);
+    const liveLanes = (this.state.storage.sql.exec(
+      `SELECT id FROM lane_cards WHERE json_extract(meta, '$.lane.repo') = ? AND status NOT IN ('done','superseded')`, repo,
+    ).toArray() ?? []) as any[];
+    const others = liveLanes.map((l) => String(l.id)).filter((lid) => lid !== id);
+    if (others.length) refuse("ghost-lane-registry", `repo ${repo} still has live lane card(s) ${others.join(", ")} — live lanes ride the lane lifecycle (BR#4977/BR#5186), never the ghost adapter`);
+    const queue = this.laneQueue(repo, base);
+    if (queue.length) refuse("ghost-lane-queue", `${repo}@${base} derived queue holds ${queue.length} entr${queue.length === 1 ? "y" : "ies"} (${queue.slice(0, 5).map((c: any) => String(c.id ?? c)).join(", ")}) — a ghost lane's derived queue is always empty`);
+    if (trainLegs(prior).length) refuse("ghost-lane-delivery", `target ${id} carries delivery PR legs — a ghost lane never bound a PR; PR obligations ride the delivery disposition path`);
+
+    // ---- execute: the supersedeTask privileged pen, full lineage stamped.
+    // supersedeTask owns the atomic park-consumption write (its source guard
+    // compares raw meta byte-exactly, and this op never precedes it with
+    // foreign writes); the ghost-evidence stamp lands on the terminal card
+    // right after, on the raw row — ghost_retirement is non-runtime meta, so
+    // it survives the canonical lane fold (parity with the web-verb path).
+    const ts = now;
+    const authorization = { ask: askId, answered_by: answeredBy, answered_ts: Number(am.ask.answered_ts), answer: answer.slice(0, 300), applied_by: actor, applied_session: body.session as string | undefined, applied_ts: ts };
+    const asActor = `system:question(${answeredBy})`;
+    const ghostEvidence = {
+      op: "lane.retire_ghost",
+      ask: askId,
+      answerer: answeredBy,
+      repo,
+      base,
+      probe: { repos_status: reposStatus, users_status: usersStatus, observed_at: observedAt, receipt: String(probe.receipt ?? "") || undefined },
+      live_lane_cards_for_repo_other_than_target: 0,
+      derived_queue_len: 0,
+      verified_ts: ts,
+    };
+    const result = await this.supersedeTask({ id, note: `Ghost-lane retirement ${askId}: repo ${repo} 404 on repos+users (fresh gh probe), no live lane, derived queue empty — ${stripped.slice(0, 140)}` }, asActor, authorization);
+    const rawNow = this.state.storage.sql.exec(`SELECT status, meta FROM artefacts WHERE id = ?`, id).toArray()[0];
+    const mNow = JSON.parse(String(rawNow?.meta ?? "{}"));
+    if (!rawNow || String(rawNow.status) !== "superseded" || mNow.batch_auth?.ask !== askId)
+      throw Object.assign(new Error("gate: the supersede pen did not land this adapter's authorization; re-run against fresh state"), { result_class: "gate_rejected" });
+    if (mNow.ghost_retirement === undefined) {
+      mNow.ghost_retirement = ghostEvidence;
+      this.state.storage.sql.exec(`UPDATE artefacts SET meta = ?, updated_ts = ? WHERE id = ?`, JSON.stringify(mNow), ts, id);
+    }
+    this.version(id, actor, "update", `Ghost-lane retirement applied from ${askId} (answerer ${answeredBy}, fresh 404 probe) — machinery pen ${asActor} (BR#10510)`, { ask: askId, ghost_retirement: ghostEvidence });
+    this.audit(actor, "ghost_lane_retire", id, { ask: askId, answered_by: answeredBy, answered_ts: am.ask.answered_ts, repo, base, probe: ghostEvidence.probe, session: String(body.session ?? "") || undefined });
+    return { ...result, batch_auth: authorization, ghost_retirement: ghostEvidence };
   }
 
   private async doTransition(body: any, actor: string, origin: "client" | "machine", beforeWrite?: () => void, reviewTarget?: ReviewTarget) {

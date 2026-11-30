@@ -397,6 +397,11 @@ export const TOOL_TABLE: ToolTable = defineToolTable({
     schema: TOOL_ARG_SCHEMAS.train_history,
     handler: async (args, ctx) => text(JSON.stringify(await ctx.call("train.history", args), null, 1)),
   },
+  lane_retire_ghost: {
+    description: "BR#10510 — retire a VERIFIED ghost merge-train lane card (repo and owner both 404 on GitHub): the single sanctioned machinery-owned exception to infrastructure-close-protection, bounded to the ghost-lane class. Requires an answered HUMAN ask bound to THIS card whose recorded answer is the verb-first SUPERSEDE disposition naming the card, plus a fresh (≤10 min) first-hand gh probe showing repos and users both 404; the hub re-verifies the registry, the derived queue and the target state server-side, fail-closed, and executes the drop as system:question(<answered_by>) with the full ask + probe lineage stamped on the terminal card. Live repos, live lanes, non-lane targets, mis-bound asks, refusal-verb or batch-grammar answers: all refused [rule: ghost-lane-*] — never retry a refusal (BR#4403).",
+    schema: TOOL_ARG_SCHEMAS.lane_retire_ghost,
+    handler: async (args, ctx) => text(JSON.stringify(await ctx.call("lane.retire_ghost", { ...args, session: args.session ?? ctx.sessionName }), null, 1)),
+  },
   train_lane: {
     description: "Find-or-create the standing lane card for repo@base, seeding config from the train_lane setting (or the spec arg). Call once per lane before leasing. Creation and config-refresh REFUSE an empty required_workflows unless allow_empty_workflows=true (BR#4691 — an unconfigured lane lets the awaiting-CI phase pass through unverified; the override is logged and stamped on the lane card).",
     schema: TOOL_ARG_SCHEMAS.train_lane,
