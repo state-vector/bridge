@@ -19,7 +19,7 @@ export type AwaitEvent =
   | { event: "time"; until_ts: number };
 
 type ExecutionRecoveryReason = Extract<SchedulingReason,
-  "provider_route" | "retry_budget" | "recovery_route" | "host_affinity" | "capability" | "startup_prerequisite" | "startup_interrupt">;
+  "provider_route" | "provider_account" | "retry_budget" | "recovery_route" | "host_affinity" | "capability" | "startup_prerequisite" | "startup_interrupt">;
 type PrerequisiteReason = Extract<SchedulingReason,
   "qualification" | "operator_gate" | "question" | "independent_wait" | "lifecycle_gate">;
 
@@ -71,6 +71,11 @@ export const SCHEDULING_REASON_WAIT_PLAN: Record<SchedulingReason, SchedulingRea
   unknown_operations: { wait: "prior_attempt_reconciliation" },
   retry_budget: { wait: "execution_recovery", reason: "retry_budget" },
   provider_route: { wait: "execution_recovery", reason: "provider_route" },
+  // BR#8821 — typed provider-account incident: exits when the admission
+  // window lapses (one fresh exact-configured dispatch is the probe) or the
+  // incident resolves on an observed route success — both surface as
+  // execution_admitted, the execution state stays the single source of truth.
+  provider_account: { wait: "execution_recovery", reason: "provider_account" },
   recovery_route: { wait: "execution_recovery", reason: "recovery_route" },
   host_affinity: { wait: "execution_recovery", reason: "host_affinity" },
   capability: { wait: "execution_recovery", reason: "capability" },
