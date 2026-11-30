@@ -13612,10 +13612,40 @@ export class KnowledgeHub {
       let m: any;
       try { m = JSON.parse(r.meta ?? "{}"); } catch { continue; }
       const ask = m.ask;
-      if (!ask || ask.recovery || isHumanDecisionAsk(ask)) continue;
+      if (!ask || isHumanDecisionAsk(ask)) continue;
+      // BR#23808 Leg 4 — the ask SLA law: a non-human ask carries addressee
+      // + expiry from bind (meta.ask.sla). Past the expiry NOBODY owned it —
+      // agent, pool or capability set — so the ask escalates to the human
+      // inbox (to: ray) with an ask_sla_escalated audit and the escalation
+      // named on every card it parks: never a silent park. This is the leg
+      // BR#3942's reroute deliberately left out (to:any and tag: sets never
+      // re-routed — "the pool gets its window"); the SLA IS that window, and
+      // its lapse is the human's business. It runs BEFORE the offline
+      // reroute: a past-SLA ask goes up to the human, not back down into a
+      // pool that already had its window.
+      const sla = ask.sla;
+      if (sla && !sla.escalated && Number(sla.expires_ts ?? 0) > 0 && now >= Number(sla.expires_ts)) {
+        const from = String(this.askRecipient(ask) || "any");
+        const bound = ask.artefact_id ? String(ask.artefact_id) : null;
+        ask.sla = { ...sla, escalated: now };
+        ask.to = "ray";
+        delete ask.escalated;
+        this.state.storage.sql.exec(`UPDATE artefacts SET meta = ? WHERE id = ?`, JSON.stringify(m), r.id);
+        const summary = `ask SLA lapsed — addressee ${from} did not answer before ${new Date(Number(sla.expires_ts)).toISOString()}; escalated to the human inbox (BR#23808 no-languish law)`;
+        // version kind ≠ audit op (the ask_rerouted idiom): the pairing dedup
+        // (BR#23279) collapses a version and an audit that share
+        // artefact:kind — the audit's SIGNAL row must persist to the ledger.
+        this.version(r.id, "system:watchdog", "sla_escalation", summary, { from, expires_ts: Number(sla.expires_ts), artefact_bound: bound });
+        this.audit("system:watchdog", "ask_sla_escalated", r.id, { from, expires_ts: Number(sla.expires_ts), artefact_bound: bound });
+        if (bound) this.annotateAskEscalationOnCard(bound, String(r.id), now);
+        escalated.push(String(r.id));
+        continue;
+      }
+      if (ask.recovery) continue;
       const to = this.askRecipient(ask);
       // Pools and capabilities already have a recipient set; a failed exact
-      // agent/session delivery returns to that set, without human escalation.
+      // agent/session delivery returns to that set, without human escalation
+      // (the SLA leg above owns the time-based lift to the human inbox).
       if (!to || to === "any" || to.startsWith("tag:")) continue;
       const presence = this.askTargetPresence(to, now);
       const route = askRoute(ask);
@@ -13641,6 +13671,30 @@ export class KnowledgeHub {
       escalated.push(r.id);
     }
     return [...reaped, ...escalated];
+  }
+
+  /** BR#23808 Leg 4 — name the ask-SLA escalation on the card the ask parks:
+   *  the blocked reason carries it, so the park is visible on the board the
+   *  moment the ask lifts to the human inbox. Idempotent (the reason names
+   *  the escalation once); a card the ask does not park is untouched;
+   *  failures are audited, never thrown — the annotation never blocks the
+   *  escalation itself. */
+  private annotateAskEscalationOnCard(artefactId: string, askId: string, now: number): void {
+    try {
+      const row = this.one(`SELECT id, status, meta FROM artefacts WHERE id = ?`, artefactId);
+      if (!row || String(row.status) !== "blocked") return;
+      const cm = JSON.parse(String(row.meta ?? "{}"));
+      const wait = validateAwaitEvent(cm.blocked?.await_event);
+      if (cm.awaiting_ask?.ask_id !== askId && !(wait?.event === "ask" && String(wait.ask_id) === askId)) return;
+      const prior = String(cm.blocked?.reason ?? "");
+      if (/escalat/i.test(prior)) return;
+      cm.blocked = { ...cm.blocked, reason: `${prior ? `${prior} — ` : ""}ask ${askId} SLA lapsed, escalated to the human inbox (BR#23808)`.slice(0, 400) };
+      this.state.storage.sql.exec(`UPDATE artefacts SET meta = ? WHERE id = ?`, JSON.stringify(cm), artefactId);
+      this.version(artefactId, "system:watchdog", "ask_sla_escalated",
+        `the ask parking this card lapsed its SLA and lifted to the human inbox (ask ${askId}) — the wait is named, never a silent park`, { ask_id: askId, ts: now });
+    } catch (e) {
+      this.audit("system:watchdog", "ask_escalation_annotate_error", artefactId, { ask_id: askId, error: String((e as Error).message ?? e).slice(0, 300) });
+    }
   }
 
   /** BR#14583 — the ask reaper: machine coordination asks are MORTAL. An open
@@ -14391,6 +14445,18 @@ export class KnowledgeHub {
       if (prior) return { id: prior, question };
     }
 
+    // BR#23808 Leg 4 — the ask SLA: every non-human ask carries its addressee
+    // and its expiry from bind (meta.ask.sla). The pool's window IS the SLA
+    // (settings ask_sla_hours, default 4, clamp 1-168): past it the
+    // escalation sweep lifts the ask to the human inbox — never a silent
+    // park. Human-directed asks are born owned by the inbox; no stamp (their
+    // clock is the human's own cadence, and the reaper never expires them).
+    // Legacy asks created before this law carry no sla and keep their
+    // existing exits (reroute/reaper) — the stamp is the migration boundary.
+    const slaHours = Math.max(1, Math.min(168, parseInt(this.settingValue("ask_sla_hours", "4").replace(/[^0-9]/g, ""), 10) || 4));
+    const askSla = route.kind === "human_decision" ? undefined
+      : { addressee: to, expires_ts: Date.now() + slaHours * 3_600_000 };
+
     // the ask IS a question node: BR#-numbered, child_of its subject, answered
     // by transition. The legacy asks row is no longer written.
     if (artefactId) {
@@ -14411,7 +14477,7 @@ export class KnowledgeHub {
         // the why, never just the bare question.
         body_md: details || (reason ? `${question}\n\nWHY ESCALATED: ${reason}` : question),
         owner: "",
-        meta: { ask: { route, decision, to, urgency, options, from: actor, reason: reason || undefined, artefact_id: artefactId || undefined, ...(askTemplate ? { template: askTemplate } : {}), ...(body.review_leg ? { review_leg: true } : {}) } },
+        meta: { ask: { route, decision, to, urgency, options, from: actor, reason: reason || undefined, artefact_id: artefactId || undefined, ...(askSla ? { sla: askSla } : {}), ...(askTemplate ? { template: askTemplate } : {}), ...(body.review_leg ? { review_leg: true } : {}) } },
       },
       actor,
       undefined,
