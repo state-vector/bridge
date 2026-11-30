@@ -247,6 +247,10 @@ fn references(value: &serde_json::Value, root: &Path, include_ancestors: bool) -
 }
 
 pub(super) fn no_external_worktrees(repository: &Path, root: &Path) -> Result<(), String> {
+    // BR#23913 — a vanished tree owns nothing: the canonicalize/git legs
+    // below ENOENT on a missing path, churning the error loop instead of
+    // letting a partially deleted tree complete its removal.
+    if !repository.is_dir() || !root.is_dir() { return Ok(()); }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     for line in git(repository, &["worktree", "list", "--porcelain"])?.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {

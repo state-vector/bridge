@@ -705,6 +705,24 @@ impl Owner {
                     return self.save(record);
                 }
             }
+            // BR#23913 — a vanished allocation is a COMPLETED removal, never
+            // an error loop. Live receipts (2026-11-30): records 667b7d… and
+            // 75073f7… churned "spawn failed: No such file or directory (os
+            // error 2)" every 30s for hours — git() sets current_dir(path),
+            // so the spawn ENOENTs the moment the tree is gone, and only the
+            // legacy/generated recycle check above had a vanished-root exit.
+            // Managed/RepositoryCache records re-entered the ladder forever,
+            // inflating the pending census while zero physical bytes freed
+            // (the bytes were already gone; the journal never caught up).
+            // Nothing is left to fence, so the removal completes with the
+            // bytes unaccounted — we did not perform this removal, and the
+            // du-measure stays the authority. A record still InUse runs its
+            // release bookkeeping first and completes on the next pass.
+            if !record.location.root().exists() && !matches!(record.phase, Phase::InUse { .. }) {
+                record.observed_bytes = 0;
+                record.phase = Phase::Removed { reclaimed_bytes: 0, at: now_ms() };
+                return self.save(record);
+            }
         }
         match record.phase.clone() {
             Phase::Cached { last_used_at } => {
@@ -1144,7 +1162,14 @@ impl Owner {
         let mut paths=Vec::new();
         if let Location::Managed {root}=&parent.location {paths.extend([root.join("cache"),root.join("tmp"),root.join("logs")]);}
         for repository in repositories {
-            for name in ["target","node_modules"] {
+            // BR#23913 — the root-level sweep list carries the full
+            // disposable class (target/node_modules plus the receipt-backed
+            // layers/dist build-output names). Nested class-shaped output
+            // stays behind declared-and-verified specials below: a nested
+            // path is repo-specific shape, so the repository's own
+            // committed build declaration is the authority — the same
+            // contract .kb-bundle and packages/cli/target already follow.
+            for name in ["target","node_modules","layers","dist"] {
                 let path=repository.join(name);
                 if path.is_dir() && git(repository,&["check-ignore","--",name]).is_ok() {paths.push(path);}
             }
@@ -1155,6 +1180,16 @@ impl Owner {
             let cli_target = repository.join("packages/cli/target");
             if is_bridge_cli_target(repository, &cli_target)? {
                 paths.push(cli_target);
+            }
+            // BR#23913 — the webapp's deploy-time build output: every
+            // test-suite workspace builds it (npm test runs the wrangler
+            // dry-run bundle leg), every deploy rebuilds it, and the
+            // 2026-11-30 park churned "source retained:
+            // packages/webapp/dist/" on it for hours. Declared by the
+            // committed [build] hook in packages/worker/wrangler.toml.
+            let webapp_dist = repository.join("packages/webapp/dist");
+            if is_bridge_webapp_dist(repository, &webapp_dist)? {
+                paths.push(webapp_dist);
             }
         }
         for path in paths {
@@ -1504,7 +1539,18 @@ fn minimal_roots(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     for path in paths {if !result.iter().any(|root|path.starts_with(root)) {result.push(path);}}
     result
 }
-fn disposable(name: &str) -> bool { matches!(name, "target" | "node_modules" | ".git") }
+// BR#23913 — the disposable CLASS, one list for the fence and the sweep:
+// `layers` and `dist` join `target`/`node_modules` (BR#14740's class ruling)
+// with live receipts from the 2026-11-30 zero-free park — superpositional's
+// own .gitignore declares `layers/` "Native layers (large binaries —
+// downloaded/built in CI)" and bridge's declares `packages/webapp/dist/`
+// "built at deploy time ([build] hook in worker/wrangler.toml)". Both are
+// gitignored build output the repositories themselves document as
+// CI-recreatable; fencing a whole tree on them was the circular deadlock
+// (disk held by grace trees whose only "value" was regenerable cache,
+// dispatch parked by the very disk it held). Files (`.env`) and unknown
+// directory names stay fenced exactly as before.
+fn disposable(name: &str) -> bool { matches!(name, "target" | "node_modules" | ".git" | "layers" | "dist") }
 fn repositories(path: &Path, result: &mut Vec<PathBuf>) -> Result<(), String> {
     if !path.exists() { return Ok(()); }
     if path.join(".git").exists() { result.push(path.to_path_buf()); }
@@ -1571,11 +1617,32 @@ fn is_bridge_cli_target(repository: &Path, target: &Path) -> Result<bool, String
     Ok(legacy::cache_tag(target))
 }
 
+// BR#23913 — the webapp's build output, declared by the committed worker
+// wrangler.toml [build] hook that builds @bridge/webapp into
+// packages/webapp/dist at deploy time. The same declared-build-output
+// contract .kb-bundle follows: the repository's own committed config is
+// the authority that this path is regenerable build exhaust, never unique
+// evidence (the 2026-11-30 park's live refusal class).
+fn is_bridge_webapp_dist(repository: &Path, dist: &Path) -> Result<bool, String> {
+    if !is_ignored_output(repository, dist, "packages/webapp/dist")? {
+        return Ok(false);
+    }
+    Ok(git(repository, &["show", "HEAD:packages/worker/wrangler.toml"]).is_ok_and(|config| {
+        config.contains("cd ../webapp") && config.contains("vite build")
+    }))
+}
+
 pub(super) fn unpreserved_ignored_inputs(path: &Path, discarded: bool) -> Result<(), String> {
     // BR#22672 — a recorded discard receipt already captured the ignored
     // inventory (paths and evidence class) before the ladder ran; this
     // value fence stands down for that tree.
     if discarded { return Ok(()); }
+    // BR#23913 — a vanished path carries no evidence to fence: the guard
+    // passes (there is nothing left to preserve) so a partial external
+    // delete completes its removal instead of churning spawn-ENOENT on
+    // every pass (the stale-snapshot wedge: git()'s current_dir(path)
+    // ENOENTs once the tree behind a Reclaimable/Removing record dies).
+    if !path.is_dir() { return Ok(()); }
     let ignored=git(path,&["ls-files","--others","--ignored","--exclude-standard","--directory","-z"])?;
     // BR#14740 — recreatable caches are disposable BY CLASS, not by per-allocation
     // declaration: node_modules/target (the exact names `disposable()` sanctions
@@ -1586,8 +1653,12 @@ pub(super) fn unpreserved_ignored_inputs(path: &Path, discarded: bool) -> Result
     // THIS check while the disk held 308GB free and dispatch starved. The
     // retention fence exists for unique evidence (.env, measurement outputs,
     // uncommitted source); a cache basename must never wedge the ladder.
-    // `.worktrees/` and undeclared layers stay fenced below — unknowns are
-    // evidence until proven otherwise.
+    // BR#23913 — `layers` and `dist` join the class with live receipts (the
+    // 2026-11-30 zero-free park): the repositories' own committed .gitignore
+    // rules declare them downloaded/built-in-CI and built-at-deploy-time
+    // build output — recreatable cache, not evidence. `.worktrees/` and any
+    // other unknown basename stay fenced below — unknowns are evidence until
+    // proven otherwise.
     if let Some(input)=ignored.split('\0').find(|input| {
         !input.is_empty() && !disposable(input.trim_end_matches('/').rsplit('/').next().unwrap_or(""))
     }) {
@@ -1612,6 +1683,10 @@ fn verify_published_source(path: &Path, discarded: bool) -> Result<(), String> {
     // this fence guards (local changes, refs outside HEAD, an unpublished
     // HEAD); the receipt is the explicit reset authority BR#14525 names.
     if discarded { return Ok(()); }
+    // BR#23913 — a vanished repo has no unpublished HEAD to fence: the
+    // guard passes so a partially deleted tree completes its removal
+    // instead of churning spawn-ENOENT on stale snapshot paths.
+    if !path.is_dir() { return Ok(()); }
     if !git(path, &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() {
         return Err("workspace has local changes; source retained".into());
     }

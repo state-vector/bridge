@@ -396,6 +396,100 @@ fn unique_ignored_evidence_survives_while_its_disposable_build_cache_is_reclaime
     assert!(owner.read(&id).unwrap().error.unwrap().contains("ignored input"));
 }
 
+// BR#23913 — the pressure reclaim ladder freed ZERO physical bytes on the
+// 2026-11-30 park: two wedging classes, both receipt-backed.
+#[test]
+fn a_vanished_allocation_completes_its_removal_instead_of_erroring_forever_br23913() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);let t=ticket("br23913-vanished");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    // An unpublished local commit: retention holds the tree (the policy
+    // hold), so the record is alive in the ladder when the tree vanishes.
+    git(&a.work,&["commit","--allow-empty","-m","wip"]).unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();let root=a.root.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    owner.reconcile(&[]).unwrap();
+    assert!(root.exists());
+    assert!(!matches!(owner.read(&id).unwrap().phase,Phase::Removed { .. }));
+    // The tree vanishes out from under the journal (external removal,
+    // swept trash, volume repair) — the live shape of records 667b…/75073f…:
+    // every git leg spawn-ENOENTed ("os error 2") and the record re-armed a
+    // 30s retry forever while the pending census counted it flat. The
+    // journal must catch up, not churn.
+    fs::remove_dir_all(&root).unwrap();
+    owner.reconcile(&[]).unwrap();
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Removed { .. }),"a vanished allocation completes");
+    assert!(record.error.is_none(),"no spawn-ENOENT churn: {:?}",record.error);
+    assert!(!root.exists());
+}
+
+#[test]
+fn vanished_snapshot_paths_complete_a_partial_external_delete_br23913() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);let t=ticket("br23913-partial");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();let root=a.root.clone();let work=a.work.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    // A record already inside the ladder whose captured snapshot dies
+    // mid-flight (the work tree removed externally while the allocation
+    // root lives): the value fences stand down for the vanished path so the
+    // removal completes instead of spawn-ENOENTing on the stale snapshot.
+    let mut record=owner.read(&id).unwrap();
+    record.phase=Phase::Reclaimable {snapshots:vec![Snapshot {path:work.clone()}]};
+    record.last_activity_at=1;
+    owner.save(&record).unwrap();
+    fs::remove_dir_all(&work).unwrap();
+    owner.reconcile(&[]).unwrap();
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Removed { .. }),"partial delete completes");
+    assert!(record.error.is_none(),"no stale-snapshot churn: {:?}",record.error);
+    assert!(!root.exists());
+}
+
+#[test]
+fn layers_and_dist_class_cache_sweeps_while_grace_holds_the_tree_br23913() {
+    let sandbox=Sandbox::new();let mut owner=sandbox.owner();
+    let hub=Hub::new(|request| if request["params"]["name"]=="get_artefact" {
+        Some(json!({"id":"br23913-layers","type":"task","status":"todo","meta":{}}))
+    } else { None });
+    owner.cfg.url=hub.url.clone();
+    ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    // The two live refusal classes, as their repositories declare them:
+    // CI-built native layers (superpositional's .gitignore) and the
+    // deploy-time webapp build output (bridge's committed [build] hook) —
+    // plus a genuinely unique .env that must stay fenced.
+    fs::write(source.join(".gitignore"),"layers/\ndist/\n.env\n").unwrap();
+    fs::create_dir_all(source.join("packages/worker")).unwrap();
+    fs::write(source.join("packages/worker/wrangler.toml"),"[build]\ncommand = \"cd ../webapp && vite build\"\n").unwrap();
+    git(&source,&["add",".gitignore","packages/worker/wrangler.toml"]).unwrap();
+    git(&source,&["commit","-m","Declare CI-built layers and the deploy-time dist"]).unwrap();
+    let t=ticket("br23913-layers");let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    fs::create_dir_all(a.work.join("layers/duckdb")).unwrap();
+    fs::write(a.work.join("layers/duckdb/native.dylib"),vec![7u8;2*1024*1024]).unwrap();
+    fs::create_dir_all(a.work.join("packages/webapp/dist")).unwrap();
+    fs::write(a.work.join("packages/webapp/dist/index.js"),vec![7u8;1024*1024]).unwrap();
+    fs::write(a.work.join(".env"),"unique secret evidence").unwrap();
+    let id=a.id.clone();let root=a.root.clone();let work=a.work.clone();
+    a.bind(&attempt(&t)).unwrap();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    let mut record=owner.read(&id).unwrap();record.last_activity_at=1;owner.save(&record).unwrap();
+    // Expired tree, task open and routable: the BR#22672 grace holds the
+    // TREE, but the class cache inside it is swept THIS pass — the circular
+    // deadlock breaker (disk held by grace trees whose only "value" was
+    // CI-recreatable cache, dispatch parked by the very disk it held).
+    let status=owner.reconcile(&[]).unwrap();
+    assert!(root.exists(),"grace holds the tree while the task can route back");
+    assert!(!work.join("layers/duckdb/native.dylib").exists(),"the layers cache is reclaimed under grace");
+    assert!(!work.join("packages/webapp/dist/index.js").exists(),"the dist build output is reclaimed under grace");
+    assert_eq!(fs::read_to_string(work.join(".env")).unwrap(),"unique secret evidence");
+    let record=owner.read(&id).unwrap();
+    assert!(record.retained_value.as_deref().unwrap_or("").contains("task-liveness grace"),"grace signal recorded: {:?}",record.retained_value);
+    assert!(record.error.is_none(),"class cache no longer churns the fence: {:?}",record.error);
+    assert!(status.reclaimed_bytes>=3*1024*1024,"physical bytes freed under the grace hold: {}",status.reclaimed_bytes);
+}
+
 #[test]
 fn bridge_build_output_reclamation_preserves_drafts_and_unknown_inputs() {
     let sandbox = Sandbox::new();
