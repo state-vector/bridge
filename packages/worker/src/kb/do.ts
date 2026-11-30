@@ -2463,6 +2463,72 @@ export class KnowledgeHub {
     return { ok: false, receipt: `${[...chain, id].join(" -> ")} — completion dependency cycle`, probeState: "negative" };
   }
 
+  /** BR#23808 Leg 2 — the chain-liveness walker. Follows a br_done wait
+   *  transitively (the same successor-follow semantics as dependencyOutcome,
+   *  cycle-guarded): the chain is LIVE (done/in_progress/in_review, or a
+   *  conclusive dead end the terminal cascade owns) → null; otherwise the
+   *  chain lands on a HEAD whose status is todo-unclaimed or blocked — the
+   *  starvation candidate, with the clock of when that head entered its
+   *  current status. The sweep compares headSince against starve_hours. */
+  private starvedChainHead(id: string, forbidden: readonly string[] = []):
+    { head: string; headStatus: string; headSince: number; chain: string[] } | null {
+    const seen = new Set(forbidden);
+    const chain: string[] = [];
+    for (;;) {
+      if (seen.has(id)) return null; // cycle — the evaluator/cascade owns cycles
+      seen.add(id);
+      const row = this.one(`SELECT type,status,status_ts,owner,meta FROM artefacts WHERE id=?`, id);
+      if (!row) return null;
+      chain.push(id);
+      if (["done", "in_progress", "in_review"].includes(String(row.status))) return null; // live or complete — work in flight is never starvation
+      if (row.status === "superseded") {
+        const meta = JSON.parse(String(row.meta ?? "{}"));
+        const successor = meta.delivery_disposition?.kind === "replace" ? meta.delivery_disposition.successor : meta.superseded_by;
+        const relation = successor ? null : this.one(`SELECT src_id FROM relations WHERE dst_id=? AND relation='supersedes' ORDER BY created_ts DESC LIMIT 1`, id);
+        if (!successor && !relation) return null; // conclusive dead — the terminal cascade / evaluator owns it
+        id = String(successor || relation.src_id);
+        continue;
+      }
+      if (row.status === "blocked") {
+        const wait = validateAwaitEvent(JSON.parse(String(row.meta ?? "{}")).blocked?.await_event);
+        if (wait?.event === "br_done" && wait.id !== id) { id = wait.id; continue; } // the chain continues through a blocked-on-br_done leg
+      }
+      // todo-unclaimed (todo carries no owner by construction) or blocked on
+      // a non-br_done gate: the chain's head. Its status_ts is the board's
+      // own "entered this state at" clock.
+      return { head: id, headStatus: String(row.status), headSince: Number(row.status_ts ?? 0), chain };
+    }
+  }
+
+  /** BR#23808 Leg 2 — boost the starved head: the starvation stamp
+   *  (machine-readable record of which parks it starved) + a bounded
+   *  dispatch turn (BR#17649's own bypass machinery) so the head outranks
+   *  the queue when the pool next dispatches. Only a todo-unowned head can
+   *  take the turn — a blocked head gets the stamp; its own wait owns its
+   *  exit. Failures are audited, never thrown. */
+  private boostStarvedHead(headId: string, releasedId: string, now: number): void {
+    try {
+      const row = this.one(`SELECT status, owner, meta FROM artefacts WHERE id=?`, headId);
+      if (!row) return;
+      const meta = JSON.parse(String(row.meta ?? "{}"));
+      const prior = Array.isArray(meta.starved_chain_head?.released) ? meta.starved_chain_head.released : [];
+      if (!prior.includes(releasedId)) prior.push(releasedId);
+      meta.starved_chain_head = { ts: now, released: prior.slice(-20) };
+      this.state.storage.sql.exec(`UPDATE artefacts SET meta=?,updated_ts=? WHERE id=?`, JSON.stringify(meta), now, headId);
+      if (String(row.status) === "todo" && !String(row.owner ?? "")) {
+        this.state.storage.sql.exec(
+          `INSERT INTO dispatch_selection_bypasses(task_id,stage,bypasses,since) VALUES(?, 'dispatch', 1, ?)
+           ON CONFLICT(task_id,stage) DO UPDATE SET bypasses=MIN(bypasses+1,?), since=?`,
+          headId, now, SELECTION_BYPASS_BOUND, now,
+        );
+      }
+      this.version(headId, "system:proxy-watch", "starved_chain_head_boost",
+        `starved chain head boosted (BR#23808): ${releasedId} released after waiting on this card past the starvation window`, { released: releasedId, ts: now });
+    } catch (e) {
+      this.audit("system:proxy-watch", "starved_head_boost_error", headId, { error: String((e as Error).message ?? e).slice(0, 300) });
+    }
+  }
+
   private assertCompletionWait(id: string, event: unknown): void {
     const wait = validateAwaitEvent(event);
     if (wait?.event !== "br_done") return;
@@ -3264,11 +3330,13 @@ export class KnowledgeHub {
     this.state.storage.sql.exec(`INSERT OR REPLACE INTO settings (key, value) VALUES ('park_liveness_last_ts', ?)`, String(now));
     const staleMs = Math.max(15, Math.min(1440, parseInt(this.settingValue("park_proxy_stale_minutes", "60"), 10) || 60)) * 60_000;
     const probeStaleMs = Math.max(1, Math.min(168, parseInt(this.settingValue("park_probe_stale_hours", "24"), 10) || 24)) * 3_600_000;
+    // BR#23808 Leg 2 — the chain-liveness starvation window (default 24h)
+    const starveMs = Math.max(1, Math.min(168, parseInt(this.settingValue("park_starve_hours", "24"), 10) || 24)) * 3_600_000;
     const rows = this.state.storage.sql.exec(
       `SELECT id, title, meta, roles FROM artefacts WHERE type = 'task' AND status = 'blocked'`,
     ).toArray() as any[];
     const census = {
-      checked: 0, silenced: 0, resumed: 0, dead_released: 0, resume_refused: 0,
+      checked: 0, silenced: 0, resumed: 0, dead_released: 0, starved_released: 0, resume_refused: 0,
       probe_pending: 0, probe_starved: 0, protected_infra: 0, protected_execution: 0, waiting: 0,
       silenced_ids: [] as string[], starved_ids: [] as string[], refused_ids: [] as { id: string; why: string }[],
     };
@@ -3319,6 +3387,35 @@ export class KnowledgeHub {
           census.resume_refused++;
           if (census.refused_ids.length < 12) census.refused_ids.push({ id, why: why.slice(0, 160) });
           continue;
+        }
+        // BR#23808 Leg 2 — chain liveness: a br_done park the evaluator
+        // cannot resolve is not indeterminate silence when its chain HEAD is
+        // todo-unclaimed or blocked past starve_hours with no work in flight
+        // — that is starvation. Release the park (the same guard set as every
+        // other exit: train-owned and protected parks stay parked), audit,
+        // and boost the head out of the starvation via its own bounded
+        // dispatch turn. A live head (in_progress/in_review/done) never
+        // starves; a conclusive-dead chain is the terminal cascade's case.
+        if (aw.event === "br_done" && !isSelfAwait(id, aw)) {
+          const chain = this.starvedChainHead(String(aw.id), [id]);
+          if (chain && chain.headSince > 0 && now - chain.headSince > starveMs) {
+            const receipts = [`starved chain (BR#23808): ${chain.chain.join(" -> ")} — head ${chain.head} ${chain.headStatus} since ${new Date(chain.headSince).toISOString()}, no live work past the ${Math.round(starveMs / 3_600_000)}h starvation window`];
+            const guards = this.consumedWaitResumeGuards(r, meta, receipts, null);
+            const resume = decideConsumedWaitResume(guards);
+            if (resume.kind === "auto_resume"
+              && this.continueBlockedWork(id, meta, { kind: "starved_chain", receipts, head: chain.head })) {
+              census.starved_released++;
+              if (census.starved_ids.length < 12) census.starved_ids.push(id);
+              this.audit("system:proxy-watch", "park_starved_chain_released", id, { head: chain.head, head_status: chain.headStatus, chain: chain.chain, receipts });
+              this.boostStarvedHead(chain.head, id, now);
+              continue;
+            }
+            census.resume_refused++;
+            if (census.refused_ids.length < 12) census.refused_ids.push({
+              id, why: `starved-chain release refused: ${resume.kind === "duty_fallback" ? `${resume.reason}: ${resume.detail}` : "consumption guards"}`.slice(0, 160),
+            });
+            continue;
+          }
         }
         // indeterminate: needs credentials the hub does not hold — make the
         // starvation visible instead of silent
@@ -4032,11 +4129,17 @@ export class KnowledgeHub {
     | { kind: "expired_coordination"; ask_id: string }
     | { kind: "auto_resume"; receipts: string[] }
     | { kind: "dead_leg"; receipts: string[] }
+    | { kind: "starved_chain"; receipts: string[]; head: string }
     | { kind: "closed_delivery" }, opts?: { nested?: boolean }): boolean {
     const expiredAsk = continuation.kind === "expired_coordination" ? continuation.ask_id : undefined;
     const autoResume = continuation.kind === "auto_resume";
     const closedDelivery = continuation.kind === "closed_delivery";
     const deadLeg = continuation.kind === "dead_leg";
+    // BR#23808 Leg 2 — a starved chain is not a dead atom: the wait target is
+    // alive but its head has sat todo-unclaimed/blocked past the starvation
+    // window with no work in flight. Same release mechanics + guard set as
+    // the dead leg, its own verdict vocabulary.
+    const starvedChain = continuation.kind === "starved_chain";
     const expected = validateAwaitEvent(evaluated.blocked?.await_event);
     if ((!expected && !closedDelivery) || ("receipts" in continuation && !continuation.receipts.length)
       || (expiredAsk && (expected?.event !== "ask" || expected.ask_id !== expiredAsk))) return false;
@@ -4066,13 +4169,15 @@ export class KnowledgeHub {
     delete meta.blocked; delete meta.awaiting_ask; delete meta.last_unblock_spawn;
     delete meta.consumed_wait_fallback; // BR#14544: the fallback round is consumed with the wait
     if (continuation.kind === "satisfied" || autoResume) meta.proxy_check = { at: now, verdict: "true", receipts: continuation.receipts };
-    else if (deadLeg) {
+    else if (deadLeg || starvedChain) {
       // Park liveness (BR-park-hygiene): the typed wait is conclusively dead
       // (conclusive-negative receipts — closed-unmerged PR, dependency
-      // retired without a successor). Release honestly: the annotation
-      // survives the transition-shaped consumption and tells the pool why.
-      meta.proxy_check = { at: now, verdict: "dead_leg", receipts: continuation.receipts };
-      meta.blocked_drained = { ts: now, klass: "dead-atom", why: continuation.receipts.join("; ").slice(0, 400) };
+      // retired without a successor) or STARVED (BR#23808 — the chain head
+      // sat with no live work past the starvation window). Release honestly:
+      // the annotation survives the transition-shaped consumption and tells
+      // the pool why.
+      meta.proxy_check = { at: now, verdict: starvedChain ? "starved_chain" : "dead_leg", receipts: continuation.receipts };
+      meta.blocked_drained = { ts: now, klass: starvedChain ? "starved-chain" : "dead-atom", why: continuation.receipts.join("; ").slice(0, 400) };
     }
     else delete meta.proxy_check;
     if (autoResume) {
@@ -4122,7 +4227,7 @@ export class KnowledgeHub {
       if (current.status !== row.status || current.meta !== row.meta || current.owner !== row.owner) throw new Error("wait continuation changed before commit");
       if (expiredAsk) this.cancelRequest(expiredAsk, "The recovery coordination request expired. Bridge will retry the same recovery duty.", "system:coordination");
       this.state.storage.sql.exec(`UPDATE artefacts SET status='todo',owner='',meta=?,status_ts=?,updated_ts=? WHERE id=?`, JSON.stringify(meta), now, now, id);
-      if (autoResume || closedDelivery || deadLeg) {
+      if (autoResume || closedDelivery || deadLeg || starvedChain) {
         // the machine's resume effect, mirrored for this direct-SQL edge
         // (machine.ts on blocked → in_progress): the stale park-time round
         // must not outlive the wait it was issued for. conserveDelivery
@@ -4139,10 +4244,10 @@ export class KnowledgeHub {
             continue;
           }
           const vm = JSON.parse(String(v.meta ?? "{}"));
-          vm.superseded_reason = `${id} resumed from blocked (${deadLeg ? "typed wait conclusively dead — park liveness backstop" : closedDelivery ? "delivery PR closed unmerged" : "BR#14544 consumed-wait auto-resume"}) — unblock round superseded`;
+          vm.superseded_reason = `${id} resumed from blocked (${starvedChain ? "starved chain — no-languish law (BR#23808)" : deadLeg ? "typed wait conclusively dead — park liveness backstop" : closedDelivery ? "delivery PR closed unmerged" : "BR#14544 consumed-wait auto-resume"}) — unblock round superseded`;
           // The closed-PR repair cannot retire another live executor. Only
           // its obsolete unowned park-time round belongs to this edge.
-          if ((closedDelivery || deadLeg) && (v.owner || v.status !== "todo" || this.staleReviewHasExecutionHold(String(v.id), vm))) continue;
+          if ((closedDelivery || deadLeg || starvedChain) && (v.owner || v.status !== "todo" || this.staleReviewHasExecutionHold(String(v.id), vm))) continue;
           this.state.storage.sql.exec(`UPDATE artefacts SET status = 'superseded', meta = ?, status_ts = ?, updated_ts = ? WHERE id = ?`, JSON.stringify(vm), now, now, String(v.id));
           this.audit("system:proxy-watch", "transition", String(v.id), { from: v.status, to: "superseded", note: vm.superseded_reason });
           this.version(String(v.id), "system:proxy-watch", "transition", vm.superseded_reason, { from: v.status, to: "superseded" });
@@ -4175,6 +4280,11 @@ export class KnowledgeHub {
         const note = `blocked → todo — typed wait conclusively dead (park liveness backstop): ${receipts.join("; ").slice(0, 300)}. Released to the pool for re-delivery or repair; the dead-leg receipt is on the card.`;
         this.version(id, "system:proxy-watch", "dead_leg_released", note, { from: "blocked", to: "todo", receipts });
         this.audit("system:proxy-watch", "dead_leg_released", id, { await_event: expected, receipts });
+      } else if (starvedChain) {
+        const { receipts, head } = continuation;
+        const note = `blocked → todo — starved chain (BR#23808 no-languish law): the wait chain head ${head} carried no live work past the starvation window. Released to the pool; the head is boosted out of the starvation.`;
+        this.version(id, "system:proxy-watch", "starved_chain_released", note, { from: "blocked", to: "todo", receipts, head });
+        this.audit("system:proxy-watch", "starved_chain_released", id, { await_event: expected, receipts, head });
       } else {
         const { receipts } = continuation;
         this.version(id, "system:proxy-watch", "transition", "blocked → todo — verified prerequisite consumed; actual work resumed, not completed", { from: "blocked", to: "todo" });
