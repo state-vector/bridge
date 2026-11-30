@@ -9939,8 +9939,33 @@ export class KnowledgeHub {
     const stillOpen = this.one(`SELECT incident_key FROM scheduler_provider_incidents WHERE ask_id=? AND resolved_at IS NULL LIMIT 1`, askId);
     if (stillOpen) return;
     const alias = `${rows[0].backend}${rows[0].model ? `/${rows[0].model}` : ""}`;
+    this.resolveProviderAccountAsk(askId, alias, now);
+  }
+
+  /** BR#8821 — the account ask's closure receipt. An OPEN ask cancels through
+   *  the normal ask lifecycle (cancelRequest: status→done + resolution). An
+   *  ANSWERED ask keeps its answer (the report of what Ray did) and gains the
+   *  resolution receipt ON TOP: durable evidence the episode closed by
+   *  OBSERVED ROUTE SUCCESS, never by the answer — cancelRequest alone
+   *  early-returns on answered asks and would lose this receipt. Idempotent:
+   *  a receipt that already stands is never rewritten. */
+  private resolveProviderAccountAsk(askId: string, alias: string, now: number): void {
+    const reason = `Resolved: a real dispatch on ${alias} succeeded — the account action is verified complete. This resolution is the observed route success, not the answer.`;
     try {
-      this.cancelRequest(askId, `Resolved: a real dispatch on ${alias} succeeded — the account action is verified complete. This resolution is the observed route success, not the answer.`, "system:scheduler");
+      const row = this.one(`SELECT type, status, meta FROM artefacts WHERE id = ?`, askId);
+      if (!row || row.type !== "question") return;
+      const meta = JSON.parse(String(row.meta ?? "{}"));
+      const ask = meta.ask ?? {};
+      if (ask.answer) {
+        if (ask.resolution) return;
+        ask.resolution = { kind: "cancelled", reason, by: "system:scheduler", ts: now };
+        meta.ask = ask;
+        this.state.storage.sql.exec(`UPDATE artefacts SET meta=?, updated_ts=? WHERE id=?`, JSON.stringify(meta), now, askId);
+        this.version(askId, "system:scheduler", "update", `provider-account incident resolved by an observed route success on ${alias} — the answer stands as Ray's report, this receipt is the closure`, { resolution: ask.resolution });
+        this.audit("system:scheduler", "provider_account_ask_resolved", "watchdog", { ask: askId, alias });
+        return;
+      }
+      this.cancelRequest(askId, reason, "system:scheduler");
     } catch (e) {
       this.audit("system:scheduler", "provider_account_ask_cancel_error", "watchdog", { ask: askId, error: String((e as Error).message ?? e).slice(0, 160) });
     }
@@ -10050,9 +10075,14 @@ export class KnowledgeHub {
           const newestEvidence = Math.max(...group.map(r => Number(r.last_seen ?? 0)));
           if (answeredTs && newestEvidence <= answeredTs + 60_000) continue;
         }
+        // provider_account: the ask is BOUND to the alias group at creation —
+        // typed dedupe identity from birth, so the title-fallback adoption
+        // guard (meta.ask.provider_account NULL-or-equal) is sound the moment
+        // the ask exists, not only after a later update rewrites its meta.
         const created = await this.askCreate({
           to: "human", route: { kind: "human_decision" }, question: askTitle,
           decision, details: brief.details, artefact_id: foundingTask, urgency: "time-sensitive",
+          provider_account: groupKey,
         }, "system:scheduler");
         for (const r of group) {
           this.state.storage.sql.exec(`UPDATE scheduler_provider_incidents SET ask_id=?, updated_ts=? WHERE incident_key=?`, String(created.id), now, String(r.incident_key));
@@ -15007,7 +15037,7 @@ export class KnowledgeHub {
         // the why, never just the bare question.
         body_md: details || (reason ? `${question}\n\nWHY ESCALATED: ${reason}` : question),
         owner: "",
-        meta: { ask: { route, decision, to, urgency, options, from: actor, reason: reason || undefined, artefact_id: artefactId || undefined, ...(askSla ? { sla: askSla } : {}), ...(askTemplate ? { template: askTemplate } : {}), ...(body.review_leg ? { review_leg: true } : {}) } },
+        meta: { ask: { route, decision, to, urgency, options, from: actor, reason: reason || undefined, artefact_id: artefactId || undefined, ...(askSla ? { sla: askSla } : {}), ...(askTemplate ? { template: askTemplate } : {}), ...(body.review_leg ? { review_leg: true } : {}), ...(body.provider_account ? { provider_account: String(body.provider_account).slice(0, 200) } : {}) } },
       },
       actor,
       undefined,

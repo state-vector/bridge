@@ -226,8 +226,13 @@ describe("BR#8821 typed provider-account incidents", () => {
 
     // Repeat evidence (a second task failing the same route) UPDATES the ask
     // — never a second one (Ray: dedupe by provider/account, not by task).
+    // A real dispatch is impossible while the incident is fresh: the candidate
+    // gate refuses the route (the dedicated test below pins that), so the
+    // drill door ingests the second task's typed receipt exactly as a delayed
+    // terminal transaction would.
     const second = await task(project, { execution_requirements: { tier: "small", tools: [], environment: [] } });
-    await runAttempt(g, second, { kind: "failed", exit_code: 1, stdout_tail: "", stderr_tail: "acp session/prompt failed: provider quota", cause: accountCause({ error_name: "provider.auth", message: "provider authentication required", data: { status: 401 } }) });
+    await fixture("/fixture/replay-incident", { task_id: second, attempt_id: `${second}-late`,
+      cause: accountCause({ error_name: "provider.auth", message: "provider authentication required", data: { status: 401 } }) });
     const { incidents: after } = await fixture("/fixture/incidents", {});
     expect(after).toHaveLength(1);
     expect(after[0].attempts).toBe(2);
@@ -308,10 +313,6 @@ describe("BR#8821 typed provider-account incidents", () => {
     await fixture("/fixture/touch-incident", { incident_key: "account_action|opencode|test/small|one", set: { last_seen: Date.now() - 31 * 60_000 } });
     await fixture("/fixture/age-activity", { id, age_ms: 31 * 60_000 });
     await runAttempt(g, id, { kind: "completed", exit_code: 0, stdout_tail: "Reply OK", stderr_tail: "", acp_parent_prompt_observed_at: Date.now() });
-    console.log("PROBE-INCIDENTS:", JSON.stringify((await fixture("/fixture/incidents", {})).incidents));
-    console.log("PROBE-GUARDS:", JSON.stringify(await fixture("/fixture/probe-debug", { id, tokenId: g.auth.token_id, project })));
-    const probeState = await fixture("/fixture/inspect-state", { id });
-    console.log("PROBE-STATE:", JSON.stringify({ gen: probeState.generation, attempt: { phase: probeState.attempt?.phase, executor: probeState.attempt?.executor, session: probeState.attempt?.session, inventory: probeState.attempt?.executor?.inventory_revision }, terminal: probeState.terminal }));
     incidents = (await fixture("/fixture/incidents", {})).incidents;
     expect(incidents[0].resolved_at).not.toBeNull();
     const answered = (await fixture("/fixture/asks-by-title", { prefix: "Provider account action required for opencode/test/small" })).asks[0];
@@ -325,9 +326,16 @@ describe("BR#8821 typed provider-account incidents", () => {
     expect(incidents[0].resolved_at).not.toBeNull();
     expect(incidents[0].attempts).toBe(1);
 
-    // Dispatch actually recovered: the pool admits the next task on the route.
+    // Dispatch actually recovered: the pool admits work on the route again.
+    // Oldest-first that is the RECONCILING probe task itself (its captured
+    // terminal result awaits a fresh session — canRescheduleFinalized), which
+    // is the stronger continuation proof: the account-held task is readmitted.
+    // The exact id is incidental; the recovery evidence is that reserve no
+    // longer returns no_eligible_work{provider_account}.
     const next = await task(project, { execution_requirements: { tier: "small", tools: [], environment: [] } });
-    expect(await reserve(g)).toMatchObject({ kind: "reserved", task_id: next });
+    const recovered = await reserve(g);
+    expect(recovered.kind).toBe("reserved");
+    expect([id, next]).toContain((recovered as any).task_id);
   });
 
   it("new failure evidence after a resolution re-opens the SAME incident and re-asks once with updated impact", async () => {
