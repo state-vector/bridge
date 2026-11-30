@@ -2750,6 +2750,79 @@ export class KnowledgeHub {
     }
   }
 
+  /** BR#23902 — does the hub hold ANY ledger observation row for this repo?
+   *  The train ledger (train_events), the lane table, the provenance ledger
+   *  and the reconcile observations (delivery_pr_outcomes /
+   *  reconcile_open_since) are the hubs-only facts the pr_merged atom can
+   *  ever read (BR#3516 ledger-only conservatism). Zero rows across ALL of
+   *  them is the proof the hub cannot watch the repo: the binding never
+   *  fires by construction. */
+  private repoObservable(repo: string): boolean {
+    return !!(
+      this.one(`SELECT 1 FROM train_events WHERE repo = ? LIMIT 1`, repo) ||
+      this.one(`SELECT 1 FROM lane_state WHERE repo = ? LIMIT 1`, repo) ||
+      this.one(`SELECT 1 FROM provenance WHERE repo = ? LIMIT 1`, repo) ||
+      this.one(`SELECT 1 FROM delivery_pr_outcomes WHERE repo = ? LIMIT 1`, repo) ||
+      this.one(`SELECT 1 FROM reconcile_open_since WHERE repo = ? LIMIT 1`, repo)
+    );
+  }
+
+  /** BR#23902 — does a worker-executor probe hold a verified-TRUE verdict for
+   *  this pr_merged await? A verified atom owns the exit (the standard flip
+   *  fires it this pass or the next); the bounded-observability TTL must
+   *  never steal a satisfiable binding. */
+  private verifiedMergeProbe(aw: { event: "pr_merged"; repo: string; n: number }): boolean {
+    const atom = awaitEventToAtom(aw);
+    const key = atom ? proxyProbeKey(atom) : null;
+    if (!key) return false;
+    const v = this.one(`SELECT ok FROM proxy_probes WHERE key = ? AND state = 'verified'`, key);
+    return !!v && Number(v.ok ?? 0) === 1;
+  }
+
+  /** BR#23902 — the bounded-observability release leg. Runs ONLY for a typed
+   *  pr_merged park past `unobservable_wait_hours` whose repo carries zero
+   *  hub observation rows: consume the standing wait (the machine's
+   *  release-holds-typed-await law, BR#4067, fences any release that leaves
+   *  the wait in place — consumption IS what makes the release legal), stamp
+   *  the exit honestly (proxy_check unobservable_wait), return the card to
+   *  the dispatch pool, and audit the release + one per-episode alarm. A
+   *  gate refusal restores the park unchanged — a failed release never
+   *  leaves a blocked card without its wait. */
+  private async releaseUnobservableWait(
+    r: any, meta: any, bmeta: any, aw: { event: "pr_merged"; repo: string; n: number }, now: number,
+    prev: { verdict?: string } | undefined, cond: string,
+  ): Promise<boolean> {
+    const id = String(r.id);
+    const repo = String(aw.repo ?? "");
+    if (!repo) return false;
+    const pr = Number(aw.n ?? 0);
+    const hours = Math.max(6, Math.min(720, parseInt(this.settingValue("unobservable_wait_hours", "72"), 10) || 72));
+    const parkedAt = Number(bmeta.ts ?? 0);
+    if (!parkedAt || now - parkedAt < hours * 3_600_000) return false; // inside the TTL: lawful pacing
+    if (this.repoObservable(repo)) return false; // the hub CAN observe it — the normal atom path owns the exit
+    const parkedH = Math.max(1, Math.round((now - parkedAt) / 3_600_000));
+    const standing = meta.blocked;
+    delete meta.blocked;
+    meta.unobservable_wait_released = { at: now, repo, pr, parked_h: parkedH, ttl_h: hours, condition: cond.slice(0, 160) };
+    this.stampProxyCheck(id, meta, now, "unobservable_wait",
+      `the hub holds zero observation rows for ${repo} — the binding never fires by construction (BR#3516 ledger-only conservatism); past the ${hours}h bounded-observability TTL the wait is consumed and the card returns to the pool (BR#23902)`, prev);
+    try {
+      await this.transition({ id, to: "todo", session: "",
+        note: `BR#23902: the pr_merged binding on ${repo}#${pr} can never fire — the hub holds zero observation rows for that repo and the park passed the ${hours}h bounded-observability TTL. Released to the pool; re-bind ONLY with a typed await on a repo the hub observes.` },
+        "system:proxy-watch");
+    } catch (e) {
+      // release refused at a gate — the park stands exactly as it stood
+      meta.blocked = standing;
+      delete meta.unobservable_wait_released;
+      this.state.storage.sql.exec(`UPDATE artefacts SET meta = ? WHERE id = ?`, JSON.stringify(meta), id);
+      this.audit("hub:proxy-watch", "unobservable_wait_release_refused", id, { repo, pr, error: String((e as Error).message ?? e).slice(0, 200) });
+      return false;
+    }
+    this.audit("hub:proxy-watch", "unobservable_wait_released", id, { repo, pr, parked_h: parkedH, ttl_h: hours });
+    this.audit("hub:proxy-watch", "unobservable_wait_alarm", id, { repo, pr, parked_h: parkedH, ttl_h: hours, detail: "never-firing external binding released to the pool (BR#23902)" });
+    return true;
+  }
+
   // ---- worker-executor verification probes (BR#4658) ----
   // The hub holds no GitHub credentials (BR#3516); run_success /
   // pr_checks_green parks had NO machine closer (specimen BR#3621: the run
@@ -3092,6 +3165,21 @@ export class KnowledgeHub {
         if (!cond) continue;
         const prev = meta.proxy_check;
         if (prev?.at && now - Number(prev.at) < periodMin * 60_000) continue; // per-card pacing
+
+        // BR#23902 — the bounded-observability TTL for never-firing external
+        // bindings (the BR#21136 class). A typed pr_merged park on a repo the
+        // hub holds ZERO observation rows for (no train ledger, lane,
+        // provenance or reconcile observation — the ledger-only conservatism
+        // law makes the atom never-firing by construction) is paced, not
+        // eternal: past `unobservable_wait_hours` (default 72, clamped 6–720)
+        // the wait is consumed and the card returns to the pool with an audit
+        // trail + one per-episode alarm — never a silent park. A card carrying
+        // its own train legs keeps the train-owned park (BR#22657), and a
+        // verified-true probe still owns the exit — the TTL releases only what
+        // the hub demonstrably cannot observe.
+        if (aw?.event === "pr_merged" && !trainLegs(meta).length
+          && !this.verifiedMergeProbe(aw)
+          && await this.releaseUnobservableWait(r, meta, bmeta, aw, now, prev, cond)) continue;
 
         // typed legs: ask/time are first-class — an answered ask or an
         // elapsed timer flips exactly like a machine atom (spawn the duty;
@@ -6954,6 +7042,7 @@ export class KnowledgeHub {
         case "admin.settings_get":
         case "admin.settings_set":
         case "admin.unblock_proxy_sweep":
+        case "admin.merged_park_sweep":
         case "admin.park_liveness_sweep":
         case "admin.hold_ttl_sweep":
         case "admin.stall_sweep":
@@ -6987,6 +7076,16 @@ export class KnowledgeHub {
             await this.unblockProxySweep(Number(body.now ?? Date.now()));
             const last = this.one(`SELECT value FROM settings WHERE key = 'unblock_proxy_last_ts'`);
             return this.json({ ok: true, last_sweep_ts: Number(last?.value ?? 0) });
+          }
+          if (op === "admin.merged_park_sweep") {
+            // drill/liveness path for the BR#6330/BR#6332 merged-park heal —
+            // which since BR#23902 also terminal-processes the expired train
+            // epochs (reviewObservedMerge's train_wait_epoch_expired leg).
+            // pass now=<epoch ms> to drive the BR#22592 settle window and the
+            // expired-epoch predicate deterministically instead of on the
+            // real clock.
+            const closed = await this.sweepMergedParks(Number(body.now ?? Date.now()));
+            return this.json({ ok: true, closed });
           }
           if (op === "admin.park_liveness_sweep") {
             // drill/liveness path for the park liveness backstop
@@ -19369,7 +19468,7 @@ export class KnowledgeHub {
    *  Multi-leg cards re-queue to their next unlanded leg (closeBurstParks
    *  mechanics) instead of closing. Runs on the alarm cadence (the
    *  strand-sweep family); one bad card audits and skips, never throws. */
-  private async reviewObservedMerge(id: string, repo: string, pr: number, mergeSha: string, actor: string): Promise<
+  private async reviewObservedMerge(id: string, repo: string, pr: number, mergeSha: string, actor: string, now: number = Date.now()): Promise<
     { kind: "submitted"; review_id: string } | { kind: "settled" } | { kind: "retained"; reason: string } | { kind: "carried"; review_id: string }
   > {
     if (!isValidGitHubRepo(repo) || !/^[0-9a-f]{40}$/i.test(mergeSha)) return { kind: "retained", reason: "An exact repository and full merge SHA are required." };
@@ -19418,8 +19517,23 @@ export class KnowledgeHub {
     const carried = await this.carryMergedAdmission(id, repo, pr, meta, actor);
     if (carried) return { kind: "carried", review_id: carried };
     if (row.status === "in_review") return { kind: "retained", reason: "Independent review already owns this delivery." };
-    if (row.status === "in_progress" && meta.merge_train?.state === "awaiting-ci")
-      return { kind: "retained", reason: "The train owns this merge; closeout requires the existing admission." };
+    if (row.status === "in_progress" && meta.merge_train?.state === "awaiting-ci") {
+      // BR#23902 — the closed-union extension of the typed wait lifecycle:
+      // the wait owns the exit only while the train EPOCH it references
+      // exists. trainWaitEpochExpired is true exactly when every leg is
+      // resolved (landed / dead / receipt-settled past the BR#22592 settle
+      // window) — the train merged or buried the work and can NEVER act on
+      // this wait again, so "the train owns this merge" retains a card whose
+      // every documented resolution path is exhausted (specimen BR#19051:
+      // PR merged ebcfdc7cd 2026-11-23, the train dozens of merges past the
+      // epoch). The epoch expiry terminal-processes the wait HERE: the
+      // observed merge falls through to the independent-review submission
+      // (the delivery closeout still rides review admission, never a todo
+      // bypass), audited train_wait_epoch_expired — never a silent park.
+      if (!trainWaitEpochExpired(meta, now))
+        return { kind: "retained", reason: "The train owns this merge; closeout requires the existing admission." };
+      this.audit(actor, "train_wait_epoch_expired", id, { repo, pr, merge_sha: mergeSha });
+    }
     const wait = validateAwaitEvent(meta.blocked?.await_event);
     if (row.status === "blocked" && wait && !(wait.event === "pr_merged" && wait.repo === repo && wait.n === pr)
       && !String(meta.blocked?.reason ?? "").startsWith(MERGE_TRAIN_REASON_PREFIX)) return { kind: "retained", reason: "An independent wait owns this exit." };
@@ -19583,7 +19697,7 @@ export class KnowledgeHub {
     return { ok: true, deduped: true, task: taskId, receipt_reused: true };
   }
 
-  private async sweepMergedParks(_now0: number): Promise<number> {
+  private async sweepMergedParks(now0: number): Promise<number> {
     await this.resumeMergedPrerequisites();
     const rows = this.state.storage.sql.exec(
       `SELECT id, status, meta FROM artefacts
@@ -19641,7 +19755,7 @@ export class KnowledgeHub {
         const legRepo = String(mergedLeg.repo ?? repoDefault);
         const legN = Number(mergedLeg.number) || 0;
         const rec = prov.get(`${legRepo}#${legN}`)!;
-        const reviewed = await this.reviewObservedMerge(String(r.id), legRepo, legN, rec.merge_sha, "system:train");
+        const reviewed = await this.reviewObservedMerge(String(r.id), legRepo, legN, rec.merge_sha, "system:train", now0);
         if (reviewed.kind === "settled" || reviewed.kind === "carried") closed += 1;
         if (reviewed.kind !== "submitted") continue;
         this.audit("system:train", "merged_park_review_submitted", r.id, { lane: `${legRepo}@${String(mergedLeg.base ?? "main")}`, pr: legN, merge_sha: rec.merge_sha, review: reviewed.review_id });
