@@ -42,6 +42,10 @@ export type SchedulingOutcome = z.infer<typeof SchedulingOutcomeSchema>;
 export const SchedulingHealthSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("clear") }),
   z.object({ kind: z.literal("waiting"), since: z.number() }),
-  z.object({ kind: z.literal("starved"), since: z.number(), reason: z.literal("eligible_work_not_reserved") }),
+  /** BR#23913 — `resource_held`: the starve episode is a gateway parked on
+   * its own resource fence (workspace disk admission), not an executor-side
+   * admission defect. The board names the class instead of reading the
+   * parked fleet as silently idle. */
+  z.object({ kind: z.literal("starved"), since: z.number(), reason: z.enum(["eligible_work_not_reserved", "resource_held"]) }),
 ]);
 export type SchedulingHealth = z.infer<typeof SchedulingHealthSchema>;

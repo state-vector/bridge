@@ -1092,13 +1092,16 @@ impl Controller {
                         // configured budget was bypassed (bounded, provably
                         // stalled, floor-gated, self-reverting) — that must
                         // never happen silently. One ALARM line per grant or
-                        // bump, naming both bounds.
+                        // bump, naming both bounds. BR#23913: a servo bump
+                        // (maintenance of an absorbed relief) changes the
+                        // pair and fires here exactly like a fresh grant.
                         if let Some(e) = &status.escalation {
                             let pair = (e.from_bytes, e.to_bytes);
                             if self.last_escalation_seen != Some(pair) {
                                 self.last_escalation_seen = Some(pair);
+                                let servo = if e.bumps > 0 { format!(" (servo bump #{}, BR#23913: the drain re-absorbed the relief and the full pass re-established it)", e.bumps) } else { String::new() };
                                 dlog("workspace", &format!(
-                                    "ALARM workspace budget ESCALATED: {} -> {} bytes after {} stalled full passes (BR#6992 absorbing-deadlock relief; self-reverts below {} while {} bytes stay free; dispatch resumes on the escalated budget)",
+                                    "ALARM workspace budget ESCALATED: {} -> {} bytes after {} stalled full passes (BR#6992 absorbing-deadlock relief{servo}; self-reverts below {} while {} bytes stay free; dispatch resumes on the escalated budget)",
                                     e.from_bytes, e.to_bytes, e.passes, e.from_bytes, status.available_bytes));
                             }
                         } else if self.last_escalation_seen.is_some() {

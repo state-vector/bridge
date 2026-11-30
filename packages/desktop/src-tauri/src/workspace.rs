@@ -34,11 +34,28 @@ const STALL_PASSES: u32 = 8;
 /// total: enough for a burst of dispatch (the 2026-11-27 burst grew
 /// managed ~10 GiB in 8 minutes), not a licence to fill the volume.
 const ESCALATION_SLACK: u64 = 8 * GIB;
-/// BR#6992 — free bytes that must remain BESIDE the floor before any
-/// escalation is granted. The floor itself stays the unbypassable hard
-/// safety; the margin is the budget leg's own safety for journal reserves
-/// and cache churn.
-const ESCALATION_MARGIN: u64 = 32 * GIB;
+/// BR#6992 / BR#23913 — free bytes that must remain BESIDE the floor before
+/// any escalation is granted or servo-bumped. The floor itself stays the
+/// unbypassable hard safety; the margin is the budget leg's own safety: an
+/// escalation admits up to `ESCALATION_SLACK` of NEW growth, so the margin
+/// keeps one further slack of headroom (journal reserves, cache churn) on
+/// top of the floor — a granted escalation can never drive the volume to
+/// the floor by its own growth. The 2026-11-30 razor edge forced the
+/// re-derivation: 32 GiB + the 5 GiB floor demanded 37 GiB free while the
+/// host had 37.63 — one log-write from the relief becoming permanently
+/// illegal while the deadlock persisted. Default `floor + 2×slack` ≈ 21 GiB
+/// total required headroom; operators can pin it with
+/// `BRIDGE_WORKSPACE_ESCALATION_MARGIN_GIB`.
+const ESCALATION_MARGIN: u64 = 2 * ESCALATION_SLACK;
+/// BR#23913 — an admissible fall below which the stall proof does NOT
+/// reset. The Nov-30 recurrence: any fall — du-refresh noise, a partial
+/// trash unlink mid-drain — reset the 8-pass climb during exactly the
+/// states the relief exists for, so the proof had to restart inside the
+/// drain it was proving. A fall resets the proof only when MATERIAL: the
+/// admissible total dropped below the EFFECTIVE (escalated) budget — the
+/// hold actually cleared — or fell by at least this much (a substantive
+/// reclaim is ladder progress and honestly resets the proof).
+const MATERIAL_FALL: u64 = ESCALATION_SLACK / 2;
 /// BR#14525 (owner ruling 2026-11-13) — NO git-pushed checkpoints: the
 /// WORKTREE is the durability boundary for WIP. An interrupted generation's
 /// worktree therefore stays adoptable (affinity) and reclaim-protected
@@ -248,16 +265,40 @@ pub struct Status {
 /// bump is loud: the status carries it, the gateway alarm names it, and
 /// the advertised inventory fences the hub with `resource_hold` while the
 /// budget leg still holds.
+///
+/// BR#23913 — the SERVO: a point-in-time grant is ABSORBED in hours during
+/// an active drain (Nov-30: task-liveness reclassification moved preserved
+/// → admissible one-for-one, +13.3 GiB in ~4h, while managed and available
+/// stayed flat — bookkeeping, not physical frees), so while the budget leg
+/// still holds at the ESCALATED budget every full pass MAINTAINS the grant
+/// (bumps to `admissible + ESCALATION_SLACK`). The 8-pass proof stays the
+/// ENTRY condition for the first grant; the servo only prevents
+/// re-absorption of an already-granted relief. `bumps` counts the servo
+/// maintenance bumps so the live status names the servo's activity
+/// first-hand.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetEscalation {
     /// configured budget at grant — a later config change invalidates the escalation
     pub from_bytes: u64,
     /// effective budget while active
     pub to_bytes: u64,
-    /// granted at (epoch ms)
+    /// granted at (epoch ms); re-stamped on every servo bump
     pub at: u64,
     /// stall passes proven at grant
     pub passes: u32,
+    /// BR#23913 — servo maintenance bumps since the entry grant
+    #[serde(default)]
+    pub bumps: u32,
+}
+impl BudgetEscalation {
+    /// The Held-reason note fragment shared by the full pass and the
+    /// bounded sampler, so the two writers can never disagree about what
+    /// an active escalation means.
+    fn note(&self) -> String {
+        format!(", budget escalated to {} (BR#6992 absorbing-deadlock relief, BR#23913 servo-maintained while the budget leg holds, reverts below {}{})",
+            self.to_bytes, self.from_bytes,
+            if self.bumps > 0 { format!(", {} servo bump(s)", self.bumps) } else { String::new() })
+    }
 }
 
 #[derive(Clone)]
@@ -1067,7 +1108,14 @@ impl Owner {
         self.measure_with_limits(budget, floor)
     }
     fn measure_with_limits(&self, budget_bytes: u64, floor: u64) -> Result<Status, String> {
-        self.measure_with_limits_bounded(budget_bytes, floor, ESCALATION_MARGIN)
+        self.measure_with_limits_bounded(budget_bytes, floor, Self::escalation_margin(), MATERIAL_FALL)
+    }
+    /// BR#23913 — the escalation margin half of the safety legs. See
+    /// `ESCALATION_MARGIN` for the derivation; operators can pin it with
+    /// `BRIDGE_WORKSPACE_ESCALATION_MARGIN_GIB` (GiB).
+    fn escalation_margin() -> u64 {
+        std::env::var("BRIDGE_WORKSPACE_ESCALATION_MARGIN_GIB").ok().and_then(|v| v.parse::<u64>().ok())
+            .map(|gib| gib.saturating_mul(GIB)).unwrap_or(ESCALATION_MARGIN)
     }
     fn reader_authority(&self,record:&Resource)->Result<legacy::ReaderAuthority,String> {
         match &record.location {
@@ -1153,11 +1201,14 @@ impl Owner {
             .then(|| format!("workspace disk budget: {} admissible bytes at/above the {}-byte budget ({} preserved outside it); {} bytes free; reclamation continues",
                 admissible, budget, status.preserved_bytes, status.available_bytes))
     }
-    /// The real measurement body. Tests drive the escalation margin
-    /// explicitly (0 grants, u64::MAX blocks) so the proof is deterministic
-    /// on any host's real free space; production always resolves the
-    /// `ESCALATION_MARGIN` const via the `measure_with_limits` wrapper.
-    fn measure_with_limits_bounded(&self, budget_bytes: u64, floor: u64, margin: u64) -> Result<Status, String> {
+    /// The real measurement body. Tests drive the escalation margin and the
+    /// material-fall threshold explicitly (margin 0 grants, u64::MAX blocks;
+    /// material_fall 0 is the pre-BR#23913 any-fall law, u64::MAX never
+    /// resets on magnitude alone) so the proof is deterministic on any
+    /// host's real free space; production always resolves the
+    /// `ESCALATION_MARGIN`/`MATERIAL_FALL` consts via the
+    /// `measure_with_limits` wrapper.
+    fn measure_with_limits_bounded(&self, budget_bytes: u64, floor: u64, margin: u64, material_fall: u64) -> Result<Status, String> {
         let records = self.records()?;
         let mut measured = HashMap::new();
         let mut positions = Vec::new();
@@ -1245,10 +1296,24 @@ impl Owner {
         let previous = self.status().ok();
         let pending = records.iter().filter(|r| !matches!(r.phase, Phase::InUse { .. } | Phase::Removed { .. } | Phase::Cached { .. })).count();
         let retained = records.iter().filter(|r| r.error.is_some()).count();
+        // BR#23913 — MATERIAL-FALL: a fall resets the proof only when it
+        // repays the budget leg for real — the admissible total dropped
+        // below the EFFECTIVE (escalated) budget (the hold actually
+        // cleared) or fell by ≥ the material threshold (a substantive
+        // reclaim is ladder progress). du-refresh noise and partial trash
+        // unlinks mid-drain (the Nov-30 reset storm: any fall restarted
+        // the 8-pass climb inside exactly the states the relief exists
+        // for) must NOT reset the proof: the hold is not being repaid.
+        let carried = previous.as_ref().and_then(|p| p.escalation.clone())
+            .filter(|e| e.from_bytes == budget_bytes && e.to_bytes > budget_bytes);
+        let effective_before = carried.as_ref().map(|e| e.to_bytes).unwrap_or(budget_bytes);
+        let material_fell = previous.as_ref().and_then(|p| p.admissible_bytes).is_some_and(|prev|
+            prev > admissible_bytes
+            && (admissible_bytes < effective_before || prev - admissible_bytes >= material_fall));
         let stalled = previous.as_ref().is_some_and(|p|
             p.admissible_bytes.is_some_and(|a| a >= budget_bytes)
             && admissible_bytes >= budget_bytes
-            && p.admissible_bytes.is_some_and(|a| a <= admissible_bytes));
+            && !material_fell);
         let stall_passes = match (&previous, stalled) { (Some(p), true) => p.stall_passes.saturating_add(1), _ => 0 };
         // BR#6992 — the self-reverting budget escalation (see BudgetEscalation):
         // carry a still-valid one, drop it when the config changed or the
@@ -1256,19 +1321,44 @@ impl Owner {
         // with real headroom — the floor is never relaxed, the margin stays
         // free, and every grant is loud (status + gateway alarm + hub-visible
         // resource fence while the budget leg holds).
-        let mut escalation = previous.as_ref().and_then(|p| p.escalation.clone())
-            .filter(|e| e.from_bytes == budget_bytes && e.to_bytes > budget_bytes);
+        let mut escalation = carried;
         if escalation.is_some() && admissible_bytes < budget_bytes { escalation = None; }
-        if admissible_bytes >= budget_bytes && stall_passes >= STALL_PASSES
-            && available_bytes >= floor.saturating_add(margin) {
-            let to_bytes = admissible_bytes.saturating_add(ESCALATION_SLACK);
-            if escalation.as_ref().is_none_or(|e| e.to_bytes < to_bytes) {
-                escalation = Some(BudgetEscalation { from_bytes: budget_bytes, to_bytes, at: now_ms(), passes: stall_passes });
+        let safety_headroom = available_bytes >= floor.saturating_add(margin);
+        if admissible_bytes >= budget_bytes && safety_headroom {
+            if stall_passes >= STALL_PASSES {
+                // the ENTRY grant/bump: proven stall (the relief is never
+                // granted without the 8-pass absorbing-deadlock proof).
+                let to_bytes = admissible_bytes.saturating_add(ESCALATION_SLACK);
+                if escalation.as_ref().is_none_or(|e| e.to_bytes < to_bytes) {
+                    let bumps = escalation.as_ref().map(|e| e.bumps).unwrap_or(0);
+                    escalation = Some(BudgetEscalation { from_bytes: budget_bytes, to_bytes, at: now_ms(), passes: stall_passes, bumps });
+                }
+            } else if let Some(active) = &escalation {
+                // BR#23913 — the escalation SERVO. The Nov-30 recurrence: a
+                // point-in-time grant was absorbed within hours by
+                // preserved→admissible reclassification (which raises
+                // admissible one-for-one while managed/available stay flat —
+                // bookkeeping, not physical frees), re-parking dispatch
+                // behind a relief that had already been granted. While the
+                // budget leg still holds at the ESCALATED budget (admissible
+                // ≥ effective), MAINTAIN the relief: bump to
+                // admissible + ESCALATION_SLACK. The 8-pass proof is the
+                // ENTRY condition only — the servo prevents re-absorption of
+                // an already-granted relief, it never grants a fresh one.
+                // Reversion semantics are unchanged (below-base-budget or
+                // config change drops it), and the floor/margin safety legs
+                // gate the bump exactly as they gate the entry grant.
+                if admissible_bytes >= active.to_bytes {
+                    let to_bytes = admissible_bytes.saturating_add(ESCALATION_SLACK);
+                    if active.to_bytes < to_bytes {
+                        escalation = Some(BudgetEscalation { from_bytes: budget_bytes, to_bytes, at: now_ms(), passes: active.passes, bumps: active.bumps.saturating_add(1) });
+                    }
+                }
             }
         }
         let effective_budget = escalation.as_ref().map(|e| e.to_bytes).unwrap_or(budget_bytes);
         let admission = if admissible_bytes >= effective_budget || available_bytes < floor {
-            let note = escalation.as_ref().map(|e| format!(", budget escalated to {} (BR#6992 absorbing-deadlock relief, reverts below {})", e.to_bytes, e.from_bytes)).unwrap_or_default();
+            let note = escalation.as_ref().map(|e| e.note()).unwrap_or_default();
             Admission::Held { reason: format!("workspace disk budget: {} bytes owned ({} preserved in errored/retained resources, {} admissible), {} cache, {} retained evidence, {} budget{}, {} available; reclamation continues", managed_bytes, preserved_bytes, managed_bytes.saturating_sub(preserved_bytes), cache_bytes, evidence_bytes, effective_budget, note, available_bytes) }
         } else { Admission::Ready };
         // BR#14716 — the silent wedge: `retained == resources` (EVERY record
@@ -1354,7 +1444,7 @@ impl Owner {
         let effective_budget = escalation.as_ref().map(|e| e.to_bytes).unwrap_or(budget_bytes);
         status.escalation = escalation;
         status.admission = if admissible_bytes >= effective_budget || status.available_bytes < floor {
-            let note = status.escalation.as_ref().map(|e| format!(", budget escalated to {} (BR#6992 absorbing-deadlock relief, reverts below {})", e.to_bytes, e.from_bytes)).unwrap_or_default();
+            let note = status.escalation.as_ref().map(|e| e.note()).unwrap_or_default();
             Admission::Held { reason: format!("workspace disk budget: {} bytes owned ({} preserved in errored/retained resources, {} admissible), {} cache, {} retained evidence, {} budget{}, {} available; reclamation continues", status.managed_bytes, status.preserved_bytes, admissible_bytes.saturating_sub(status.cache_bytes).saturating_sub(status.evidence_bytes), status.cache_bytes, status.evidence_bytes, effective_budget, note, status.available_bytes) }
         } else { Admission::Ready };
         // The record counters are re-derived cheaply from the journalled

@@ -6,13 +6,17 @@ import { executorRequest } from "./executor-fixture";
 /** BR#6992 — a full workspace volume must fence the gateway LOUDLY: the
  *  runner advertises `resource_hold` (plus masked model availability so
  *  older hubs fail closed), the hub answers readiness `resource_held` with
- *  the named reason, and the scheduling health for that host reads clear
- *  (a named hold) instead of "starved / eligible_work_not_reserved" — the
- *  2026-11-25 incident class, where a 100% volume presented as an
- *  unexplained starvation while the gateway kept answering pings. The
- *  stored row must persist the honest held state (keepReady exists to
- *  protect a corrected runner from an obsolete producer, not to bury the
- *  running runner's own fence), and a clean re-advertise resumes ready. */
+ *  the named reason, and the scheduling health for that host is a NAMED
+ *  episode (BR#23913 supersedes the old "reads clear": a fenced host with
+ *  demand keeps its starve window — reason `resource_held` — and pages
+ *  once the 120s window elapses; the 2026-11-30 whole-fleet park read
+ *  idle exactly because the watch cleared the row) — never the
+ *  unexplained "starved / eligible_work_not_reserved" misread of the
+ *  2026-11-25 incident, where a 100% volume presented as a bare
+ *  starvation while the gateway kept answering pings. The stored row must
+ *  persist the honest held state (keepReady exists to protect a corrected
+ *  runner from an obsolete producer, not to bury the running runner's own
+ *  fence), and a clean re-advertise resumes ready. */
 
 let mf: Miniflare;
 let stub: { fetch(url: string, init: RequestInit): Promise<Response> };
@@ -46,7 +50,7 @@ beforeEach(async () => {
 afterEach(async () => { await mf?.dispose(); });
 
 describe("BR#6992 disk-headroom resource fence", () => {
-  it("names the hold, never reads as starved, and resumes when the volume recovers", async () => {
+  it("names the hold — starve-accounted, never the unexplained starve — and resumes when the volume recovers", async () => {
     const host = `gw-br6992-${++serial}`;
     const token = await post("admin.mint", { label: host, tags: ["gateway"] });
     const identity = await post("auth.identify", { bearer: token.secret });
@@ -77,12 +81,18 @@ describe("BR#6992 disk-headroom resource fence", () => {
     expect((await mine()).live).toBe(true);
 
     // Eligible work exists while the host is resource-held: the scheduling
-    // health reads CLEAR (a named hold), never "starved /
-    // eligible_work_not_reserved" — the misread of the live incident.
+    // health opens a NAMED episode (BR#23913 supersedes the old "reads
+    // clear" — the park must be starve-accounted so a fenced fleet pages,
+    // never reads idle). One sweep after the fence: the window is open
+    // (waiting), and once it ages past 120s it is starved with reason
+    // resource_held — never "eligible_work_not_reserved", the misread of
+    // the live 2026-11-25 incident.
     const task = await post("create", { actor: "author", type: "task", title: "BR#6992 fence specimen", body_md: "fixture", project: "bridge", qualified: true, roles: ["impl"] });
     expect(task.error).toBeUndefined();
     await stub.fetch("https://kb/fixture/br6992-sweep", { method: "POST" });
-    expect((await mine()).health).toMatchObject({ kind: "clear" });
+    const health = (await mine()).health as Record<string, any>;
+    expect(health.kind, "the park opens a named starve-accounted window (never clear, never idle)").toBe("waiting");
+    if (health.kind === "starved") expect(health.reason, "the only starve reason for a park is resource_held").toBe("resource_held");
 
     // The volume recovers: the next clean advertise is ready again, and the
     // board follows without any operator action.

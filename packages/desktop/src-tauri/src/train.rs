@@ -749,7 +749,7 @@ impl Ctx {
             "--repo",
             repo,
             "--json",
-            "number,headRefOid,mergeable,mergeStateStatus,state,mergeCommit,mergedAt,baseRefName,isDraft,reviewDecision",
+            "number,headRefOid,headRefName,mergeable,mergeStateStatus,state,mergeCommit,mergedAt,baseRefName,isDraft,reviewDecision",
         ])?;
         let norm_mergeable = normalize_gh_mergeable(raw.get("mergeable").unwrap_or(&Value::Null));
         let norm_state = normalize_gh_merge_state(raw.get("mergeStateStatus").unwrap_or(&Value::Null));
@@ -978,15 +978,61 @@ impl Ctx {
     /// GitHub serves `refs/pull/<n>/head` to anyone who can read the repo;
     /// head_sha itself always comes from live pr_facts (headRefOid).
     fn fetch_pr_head(&self, n: i64) -> Result<(), String> {
-        self.sh("git", &["fetch", "--quiet", "origin", &format!("+refs/pull/{n}/head")]).map(|_| ())
+        self.fetch_pr_head_verified(n, None, None)
+    }
+
+    /// BR#23913 — `fetch_pr_head` with the sha-pinned head-BRANCH fallback.
+    /// Live 2026-11-30 (PR #4208, state-vector/superpositional, held 129+
+    /// minutes): GitHub GENUINELY lacks `refs/pull/<n>/head` while
+    /// `refs/pull/<n>/merge` AND the head branch `refs/heads/<headRef>` both
+    /// exist — verified from two independent accounts, the branch tip equal
+    /// to the PR's headRefOid. BR#3935's fail-closed exclusion is correct
+    /// for an unreadable head, but with no fallback the PR was excluded from
+    /// the batch FOREVER: every tick fetched the same missing ref, every
+    /// tick skipped the member as not-known-clean. The fallback fetches the
+    /// head branch instead and admits it ONLY when the branch's resolved
+    /// commit equals the PR's live headRefOid — sha-pinned and therefore
+    /// content-identical to what `refs/pull/<n>/head` would have served. A
+    /// moved branch (mismatch), a cross-repo PR whose head branch is absent
+    /// from origin, or a missing pin still fails closed exactly as before.
+    fn fetch_pr_head_verified(&self, n: i64, head_ref: Option<&str>, expected_head: Option<&str>) -> Result<(), String> {
+        let pull_ref = format!("+refs/pull/{n}/head");
+        match self.sh("git", &["fetch", "--quiet", "origin", &pull_ref]) {
+            Ok(_) => Ok(()),
+            Err(pull_error) => {
+                let (head_ref, expected_head) = match (head_ref, expected_head) {
+                    (Some(r), Some(h)) if !r.is_empty() && !h.is_empty() => (r, h),
+                    _ => return Err(pull_error), // no pin to verify against — the old fail-closed law
+                };
+                // keep a hostile/odd head ref name from reaching git as an argument
+                self.sh("git", &["check-ref-format", &format!("refs/heads/{head_ref}")])
+                    .map_err(|e| format!("PR #{n}: pull ref missing and head ref {head_ref} is not a valid branch name — {e}"))?;
+                self.sh("git", &["fetch", "--quiet", "origin", &format!("refs/heads/{head_ref}")])
+                    .map_err(|e| format!("PR #{n}: refs/pull/{n}/head missing ({}) and the head branch {head_ref} is unreadable — {e}", trunc(&pull_error, 120)))?;
+                let resolved = self.sh("git", &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])
+                    .map_err(|e| format!("PR #{n}: the head branch {head_ref} fetched but its commit is unreadable — {e}"))?;
+                if !resolved.trim().eq_ignore_ascii_case(expected_head) {
+                    return Err(format!(
+                        "PR #{n}: refs/pull/{n}/head missing and the head branch {head_ref} resolved {}, not the PR's live head {expected_head} — refusing the fallback (fail-closed: the branch moved or is not this PR's head)",
+                        resolved.trim()));
+                }
+                Ok(())
+            },
+        }
     }
 
     /// BR#4996 batch plumbing: a candidate head's changed-file set — `git
     /// diff --name-only merge-base(origin/base, head)..head`. The PR head is
     /// fetched EXPLICITLY first (BR#3935); a git failure is an Err, never a
     /// silently-empty set (the caller excludes the member as not-known-clean).
-    fn pr_file_set(&self, base: &str, n: i64, head_sha: &str) -> Result<crate::train_gate::FileSet, String> {
-        self.fetch_pr_head(n)?;
+    /// BR#23913: the fetch carries the sha-pinned head-branch fallback —
+    /// `head_ref` is the PR's live headRefName, `head_sha` its headRefOid
+    /// (the pin); a PR whose pull ref GitHub genuinely lacks is admitted
+    /// through its head branch only when the branch resolves to the exact
+    /// pinned head. Callers without the PR facts pass None and keep the old
+    /// fail-closed law.
+    fn pr_file_set(&self, base: &str, n: i64, head_sha: &str, head_ref: Option<&str>) -> Result<crate::train_gate::FileSet, String> {
+        self.fetch_pr_head_verified(n, head_ref, Some(head_sha))?;
         let mb = self.sh("git", &["merge-base", &format!("origin/{base}"), head_sha])?;
         let out = self.sh("git", &["diff", "--name-only", &mb, head_sha])?;
         Ok(out.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
@@ -2064,6 +2110,12 @@ struct BatchCandidate {
     /// BR#4694: rides phase A → phase C so the merged ledger event is
     /// stamped canary=true (throughput metrics exclude canary rows).
     canary: bool,
+    /// BR#23913: the PR's live headRefName, carried phase A → phase C so
+    /// every explicit head fetch (file sets, trial merges) can use the
+    /// sha-pinned head-branch fallback when GitHub genuinely lacks
+    /// refs/pull/<n>/head. None when the facts carried no branch name —
+    /// the fetch then keeps the plain fail-closed pull-ref law.
+    head_ref: Option<String>,
 }
 
 enum MergeCommandResult {
@@ -4139,7 +4191,10 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 let trial = if bounce_kind == crate::train_gate::BounceKind::Conflict {
                     // BR#3935: fetch the head explicitly — merge-tree cannot be
                     // trusted to distinguish a conflict from a bad object.
-                    ctx.fetch_pr_head(pr)?;
+                    // BR#23913: the sha-pinned head-branch fallback rides here
+                    // too (a pull-ref-less PR must be trial-mergeable, not
+                    // excluded forever).
+                    ctx.fetch_pr_head_verified(pr, vstr(&facts, "headRefName"), Some(&head_sha))?;
                     Some(ctx.trial_merge(base, &head_sha)?)
                 } else {
                     None
@@ -4188,6 +4243,7 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                     head_sha: head_sha.clone(),
                     root_fix,
                     canary,
+                    head_ref: vstr(&facts, "headRefName").map(|s| s.to_string()),
                 });
                 return Ok(());
             }
@@ -4249,7 +4305,7 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
         let mut file_sets: Vec<crate::train_gate::FileSet> = Vec::with_capacity(candidates.len());
         for (i, c) in candidates.iter().enumerate() {
             if ctx.operation_budget(SCAN_BUDGET).is_ok() { last_file_check = Some(c.head_id.clone()); }
-            match ctx.pr_file_set(base, c.pr, &c.head_sha) {
+            match ctx.pr_file_set(base, c.pr, &c.head_sha, c.head_ref.as_deref()) {
                 Ok(set) => file_sets.push(set),
                 Err(e) => {
                     log(Some(key), &format!("batch: PR #{} file set unreadable ({}) — excluded from the batch as not-known-clean (BR#3935 fail-closed)", c.pr, trunc(&e, 160)));
@@ -4586,7 +4642,10 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 // never the gh text, and the bounce rides the BR#4066
                 // refinement so a lying file-less "conflict" can never fire.
                 ctx.sh("git", &["fetch", "--quiet", "origin", base])?;
-                ctx.fetch_pr_head(pr)?;
+                // BR#23913: the sha-pinned head-branch fallback rides the
+                // strict-refusal repair fetch too (the candidate carries the
+                // PR's live headRefName from gate time).
+                ctx.fetch_pr_head_verified(pr, cand.head_ref.as_deref(), Some(head_sha))?;
                 // BR#3935: ancestry is three-valued — a cannot-read fails the
                 // tick closed (retry next tick), never a silent `behind`
                 // (the lying-bounce ingredient).
@@ -4888,7 +4947,12 @@ fn prepare_next_batch(ctx: &mut Ctx, key: &str, repo: &str, base: &str, lane: &V
             continue;
         }
         // behind: base tip is NOT an ancestor of the head
-        if let Err(error) = ctx.fetch_pr_head(pr) {
+        // BR#23913: the sha-pinned head-branch fallback — the Nov-30 PR
+        // #4208 shape (refs/pull/<n>/head genuinely absent, the head branch
+        // present at exactly the PR's headRefOid) parked here FOREVER:
+        // every probe failed the pull-ref fetch and skipped. The fallback
+        // admits the branch only at the exact pinned head.
+        if let Err(error) = ctx.fetch_pr_head_verified(pr, vstr(&facts, "headRefName"), Some(&head_sha)) {
             log(Some(key), &format!("Could not fetch PR #{pr}: {}", trunc(&error, 120)));
             continue;
         }
@@ -9310,7 +9374,7 @@ mod tests {
             if args.first() == Some(&"pr") { return Some(Ok(json!({"state":"OPEN","baseRefName":"main","headRefOid":if branch_updated.load(Ordering::SeqCst) { &new_head } else { &prior_head },"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED"}).to_string())); }
             panic!("unexpected command {args:?}");
         }));
-        let candidate = BatchCandidate { qi: 0, head_id: "BR#7".into(), pr: 7, head_sha: old.clone(), root_fix: false, canary: false };
+        let candidate = BatchCandidate { qi: 0, head_id: "BR#7".into(), pr: 7, head_sha: old.clone(), root_fix: false, canary: false, head_ref: None };
         assert_eq!(integrate_after_strict_refusal(&mut ctx, "o/r", "main", &candidate, base.clone()).unwrap(),
             StrictBranchRepair::AwaitingCi { base_sha: base, head_sha: integrated });
         let events = calls.lock().unwrap();
@@ -9437,6 +9501,76 @@ mod tests {
         assert!(ctx.is_ancestor("main", &pr_head).is_err(), "an unfetched head must fail closed, not read as behind");
         ctx.fetch_pr_head(7).unwrap();
         assert_eq!(ctx.is_ancestor("main", &pr_head).unwrap(), true, "the fetched head must be a readable object");
+    }
+
+    #[test]
+    fn pull_ref_less_prs_fetch_through_the_pinned_head_branch_br23913() {
+        // BR#23913: the Nov-30 PR #4208 shape. GitHub GENUINELY lacks
+        // refs/pull/<n>/head while refs/heads/<headRef> exists AT the PR's
+        // headRefOid (the ref is missing; the object is reachable behind the
+        // branch). The pull-ref fetch fails "couldn't find remote ref"; the
+        // old law excluded the PR from the batch FOREVER. The fallback
+        // fetches the head branch and admits it ONLY when it resolves to
+        // the exact pinned head — content-identical, fail-closed preserved.
+        let repo = Repo::new("fallback");
+        let head_sha = repo.side_commit("test/br-23698-head", "pr line");
+        // publish ONLY the head branch (the pull ref does not exist)
+        repo.git(&["push", "-q", "origin", "test/br-23698-head"]);
+        // fresh clone via transport (--no-local: no hardlinked object store)
+        let origin = repo.base_dir.join("origin.git");
+        let fresh = repo.base_dir.join("fresh");
+        let out = Command::new("git")
+            .args(["clone", "-q", "--no-local", "--single-branch", "--branch", "main", origin.to_str().unwrap(), fresh.to_str().unwrap()])
+            .current_dir(&repo.base_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let mut ctx = repo.ctx();
+        ctx.workdir = fresh.to_string_lossy().to_string();
+        // the head is a bad object in the fresh clone (fenced branch)
+        assert!(ctx.is_ancestor("main", &head_sha).is_err(), "the unfetched head is a bad object in the fresh clone");
+        // plain fetch (no pin): the pull ref is missing — the old fail-closed law
+        let plain = ctx.fetch_pr_head(4208);
+        assert!(plain.is_err(), "the missing pull ref still fails closed without a pin");
+        // pinned fallback: the head branch resolves to the exact head — admitted
+        ctx.fetch_pr_head_verified(4208, Some("test/br-23698-head"), Some(&head_sha)).unwrap();
+        assert_eq!(ctx.is_ancestor("main", &head_sha).unwrap(), true, "the branch-fetched head is a readable object");
+        // file sets (the batch fetch path) work through the fallback
+        let files = ctx.pr_file_set("main", 4208, &head_sha, Some("test/br-23698-head")).unwrap();
+        assert!(files.contains("f.txt") && files.len() == 1, "the batch file set is computable through the fallback: {files:?}");
+    }
+
+    #[test]
+    fn a_moved_head_branch_is_refused_by_the_pinned_fallback_br23913() {
+        // BR#23913 fail-closed preservation: the fallback admits the head
+        // branch ONLY at the PR's exact live headRefOid. A branch that has
+        // MOVED past the pin (or a branch that is not this PR's head) is
+        // refused — content-identity is the whole authority of the fallback.
+        let repo = Repo::new("moved");
+        let pinned = repo.side_commit("test/pr-head", "pr line");
+        repo.git(&["push", "-q", "origin", "test/pr-head"]);
+        // the branch moves AFTER the PR facts were read (the pin is stale) —
+        // HEAD is still on the branch; an empty commit advances it
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "branch advanced after the facts"]);
+        let moved = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["push", "-q", "origin", "test/pr-head"]);
+        assert_ne!(pinned, moved, "the fixture must genuinely move the branch");
+        let origin = repo.base_dir.join("origin.git");
+        let fresh = repo.base_dir.join("fresh");
+        let out = Command::new("git")
+            .args(["clone", "-q", "--no-local", origin.to_str().unwrap(), "-b", "main", fresh.to_str().unwrap()])
+            .current_dir(&repo.base_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let mut ctx = repo.ctx();
+        ctx.workdir = fresh.to_string_lossy().to_string();
+        let refused = ctx.fetch_pr_head_verified(9, Some("test/pr-head"), Some(&pinned));
+        let message = refused.expect_err("a branch that no longer resolves to the pinned head must be refused");
+        assert!(message.contains("not the PR's live head"), "the refusal names the pin mismatch: {message}");
+        // a cross-repo-style absent branch keeps the plain missing-ref failure.
+        let absent = ctx.fetch_pr_head_verified(9, Some("test/absent-branch"), Some(&pinned));
+        assert!(absent.is_err(), "an absent head branch fails closed");
     }
 
     // ---- BR#4658: the probe verdict law (pure classifiers + report map) ----

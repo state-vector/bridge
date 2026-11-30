@@ -1016,7 +1016,7 @@ fn absorbing_budget_stall_escalates_bounded_and_reverts_when_the_overage_clears(
     let t=ticket("parked");let a=owner.allocate(&t,None).unwrap();
     fs::write(a.work.join("wip"),vec![0u8;64*1024]).unwrap();
     let budget=1u64;
-    let measure=|owner:&Owner| owner.measure_with_limits_bounded(budget,0,0).unwrap();
+    let measure=|owner:&Owner| owner.measure_with_limits_bounded(budget,0,0,0).unwrap();
     // The settling pass: the byte state is in place. The clock's START is
     // host-dependent and deliberately unasserted: on a warm HOME the
     // ready() status already carries the shared gateway lifecycle root's
@@ -1067,7 +1067,7 @@ fn proven_stall_without_margin_headroom_wedges_loudly_instead_of_escalating() {
     // generalized BR#14716 verdict) instead of a grant.
     let mut wedged=false;
     for _ in 0..(STALL_PASSES+4) {
-        let status=owner.measure_with_limits_bounded(1,0,u64::MAX).unwrap();
+        let status=owner.measure_with_limits_bounded(1,0,u64::MAX,0).unwrap();
         assert!(matches!(status.admission,Admission::Held {..}));
         assert!(status.escalation.is_none(),"no escalation without margin headroom");
         if status.wedge.is_some() { wedged=true; break; }
@@ -1079,22 +1079,44 @@ fn proven_stall_without_margin_headroom_wedges_loudly_instead_of_escalating() {
 fn the_stall_proof_is_repaid_only_by_admissible_bytes_falling() {
     let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
     let t=ticket("draining");let a=owner.allocate(&t,None).unwrap();
-    fs::write(a.work.join("wip"),vec![0u8;128*1024]).unwrap();
+    fs::write(a.work.join("wip"),vec![0u8;640*1024]).unwrap();
     // Settle the byte state (the rise pass may start the clock — irrelevant
-    // here), then prove: real repayment — the admissible total FALLING, a
-    // pending worktree actually reclaimed — resets the proof clock: a
-    // draining ladder is progress, never an absorbing deadlock. Growth and
+    // here), then prove: real repayment — a MATERIAL admissible fall (≥ the
+    // threshold, or clearing the effective budget) — resets the proof clock:
+    // a draining ladder is progress, never an absorbing deadlock. Growth and
     // reclassification do not reset it (not repayment — proven in the churn
-    // test). (8 KiB steps: smaller deltas vanish inside filesystem block
-    // granularity.)
-    let _settled=owner.measure_with_limits_bounded(1,0,0).unwrap();
-    let mut size=120*1024usize;
+    // test). (32 KiB steps over a 16 KiB material threshold: smaller deltas
+    // vanish inside filesystem block granularity, and the noise-fall leg
+    // below drives 8 KiB falls — reliably registered, reliably immaterial.)
+    let material=16*1024u64;
+    let measure=|owner:&Owner| owner.measure_with_limits_bounded(1,0,0,material).unwrap();
+    let _settled=measure(&owner);
+    let mut size=608*1024usize;
     for i in 0..(STALL_PASSES*2) {
         fs::write(a.work.join("wip"),vec![0u8;size]).unwrap();
-        let status=owner.measure_with_limits_bounded(1,0,0).unwrap();
-        assert_eq!(status.stall_passes,0,"pass {i}: falling admissible repays the hold and resets the stall");
+        let status=measure(&owner);
+        assert_eq!(status.stall_passes,0,"pass {i}: a material fall repays the hold and resets the stall");
         assert!(status.escalation.is_none());
-        size=size.saturating_sub(8*1024).max(1024);
+        size=size.saturating_sub(32*1024);
+    }
+    // BR#23913 — the NOISE fall: 8 KiB steps under the 16 KiB threshold,
+    // admissible still comfortably above the (base) effective budget — the
+    // hold is NOT being repaid, so the proof must climb through it. This is
+    // the Nov-30 du-refresh/trash-unlink reset storm pinned: noise must
+    // never restart the 8-pass climb inside the states the relief exists
+    // for. (Re-settle with a rise first: a rise is not repayment either.)
+    fs::write(a.work.join("wip"),vec![0u8;120*1024]).unwrap();
+    let _noise_settled=measure(&owner);
+    let mut prev=measure(&owner).stall_passes;
+    let mut noise_size=112*1024usize;
+    for i in 0..3 {
+        fs::write(a.work.join("wip"),vec![0u8;noise_size]).unwrap();
+        let status=measure(&owner);
+        assert!(status.admissible_bytes.unwrap()>1,"the noise-fall sequence keeps the hold in force");
+        assert_eq!(status.stall_passes,prev+1,"pass {i}: a noise fall below the material threshold is not repayment — the proof climbs");
+        assert!(status.escalation.is_none(),"no relief without the completed proof");
+        prev=status.stall_passes;
+        noise_size=noise_size.saturating_sub(8*1024);
     }
     // An overage under a floor hold is a real disk problem, not a budget
     // deadlock: the passes still count as zero repayment (the wedge verdict
@@ -1102,7 +1124,7 @@ fn the_stall_proof_is_repaid_only_by_admissible_bytes_falling() {
     // of it — the margin gate cannot be satisfied below the floor.
     let mut wedged=false;
     for _ in 0..(STALL_PASSES+4) {
-        let status=owner.measure_with_limits_bounded(1,u64::MAX,0).unwrap();
+        let status=owner.measure_with_limits_bounded(1,u64::MAX,0,0).unwrap();
         assert!(matches!(status.admission,Admission::Held {..}));
         assert!(status.escalation.is_none(),"no escalation can grant below the floor");
         if status.wedge.is_some() { wedged=true; break; }
@@ -1132,7 +1154,7 @@ fn preserved_churn_never_resets_the_budget_stall_proof() {
         owner.save(&record).unwrap();
     };
     errored(&owner,Some("task liveness unavailable; worktree retained"));
-    let measure=|owner:&Owner| owner.measure_with_limits_bounded(1,0,0).unwrap();
+    let measure=|owner:&Owner| owner.measure_with_limits_bounded(1,0,0,0).unwrap();
     // Climb the proof clock under the frozen admissible total.
     let mut held=measure(&owner);
     while held.stall_passes<3 { held=measure(&owner); }
@@ -1174,9 +1196,9 @@ fn the_escalation_self_reverts_when_the_overage_clears_below_the_configured_budg
     let t=ticket("relieved");let a=owner.allocate(&t,None).unwrap();
     fs::write(a.work.join("wip"),vec![0u8;64*1024]).unwrap();
     // A budget inside the overage: the shrunk state must land below it.
-    let probe=owner.measure_with_limits_bounded(u64::MAX,0,0).unwrap();
+    let probe=owner.measure_with_limits_bounded(u64::MAX,0,0,0).unwrap();
     let budget=probe.admissible_bytes.unwrap().saturating_sub(32*1024);
-    let measure=|owner:&Owner| owner.measure_with_limits_bounded(budget,0,0).unwrap();
+    let measure=|owner:&Owner| owner.measure_with_limits_bounded(budget,0,0,0).unwrap();
     let mut grant=None;
     for i in 1..=STALL_PASSES {
         let status=measure(&owner);
@@ -1196,6 +1218,112 @@ fn the_escalation_self_reverts_when_the_overage_clears_below_the_configured_budg
     assert!(reverted.escalation.is_none(),"the escalation self-reverts once admissible drops below the configured budget");
     assert!(matches!(reverted.admission,Admission::Ready),"the cleared overage opens the gate outright");
     assert_eq!(reverted.stall_passes,0,"falling admissible resets the proof clock");
+}
+
+#[test]
+fn an_absorbed_escalation_is_servo_maintained_while_the_budget_leg_holds() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let t=ticket("br23913-servo");let a=owner.allocate(&t,None).unwrap();
+    fs::write(a.work.join("wip"),vec![0u8;64*1024]).unwrap();
+    // BR#23913 — the Nov-30 recurrence, pinned: a relief was granted, then
+    // ABSORBED (task-liveness reclassification moved preserved bytes into
+    // admissible one-for-one — admissible rose past the granted to_bytes
+    // while managed/available stayed flat) and a material fall had reset the
+    // 8-pass proof mid-drain. The old law re-parked dispatch for hours
+    // behind a relief it had already granted: no completed proof to re-grant,
+    // no maintenance of the active one. The servo maintains it.
+    let measure=|owner:&Owner| owner.measure_with_limits_bounded(1,0,0,0).unwrap();
+    // Seed the post-grant-absorbed shape directly (the grant's 8 GiB slack
+    // is the production scale — the seeded escalation is exactly the state
+    // the full pass persists, so the splice is honest): an active, valid
+    // escalation whose to_bytes has been absorbed (admissible ≥ to), with
+    // the proof reset to zero by the material fall that preceded it.
+    let mut seeded=measure(&owner);
+    let absorbed_at=seeded.admissible_bytes.unwrap();
+    seeded.escalation=Some(BudgetEscalation { from_bytes:1, to_bytes:absorbed_at, at:seeded.observed_at, passes:3, bumps:0 });
+    seeded.stall_passes=0;
+    owner.write_status(&seeded).unwrap();
+    // The proof is INCOMPLETE (0 passes) and the relief is absorbed — the
+    // exact state that parked the Nov-30 fleet. The servo bumps.
+    let serviced=measure(&owner);
+    let escalation=serviced.escalation.as_ref().expect("the servo maintains an absorbed relief");
+    assert_eq!(escalation.to_bytes,absorbed_at.saturating_add(ESCALATION_SLACK),"the servo re-establishes a slack of headroom above the absorbed total");
+    assert_eq!(escalation.bumps,1,"the maintenance bump is counted");
+    assert_eq!(escalation.passes,3,"the entry proof is preserved across servo bumps");
+    assert_eq!(escalation.from_bytes,1);
+    assert!(matches!(serviced.admission,Admission::Ready),"the maintained relief re-opens dispatch");
+    assert_eq!(serviced.stall_passes,1,"the proof clock keeps climbing independently of the servo");
+    // The sampler honours (never grants) the servo-maintained escalation.
+    let sampled=owner.refresh_admission_with(1,0).unwrap();
+    assert_eq!(sampled.escalation,serviced.escalation,"the sampler honours the maintained relief");
+    // No escalation, incomplete proof: the servo never GRANTS — the 8-pass
+    // proof stays the only entry condition (fail-closed preserved).
+    let mut ungranted=sampled;
+    ungranted.escalation=None;
+    ungranted.stall_passes=0;
+    owner.write_status(&ungranted).unwrap();
+    let refused=measure(&owner);
+    assert!(refused.escalation.is_none(),"no relief without the completed absorbing proof");
+    assert!(matches!(refused.admission,Admission::Held {..}));
+    // The safety legs gate the servo exactly as they gate the entry grant:
+    // an absorbed relief under an unreachable margin is CARRIED unchanged
+    // (never dropped — the relief is still valid — but never advanced into
+    // a volume without headroom for the growth it admits).
+    let mut tight=refused;
+    tight.escalation=Some(BudgetEscalation { from_bytes:1, to_bytes:absorbed_at, at:tight.observed_at, passes:3, bumps:0 });
+    tight.stall_passes=0;
+    owner.write_status(&tight).unwrap();
+    let held=owner.measure_with_limits_bounded(1,0,u64::MAX,0).unwrap();
+    let carried=held.escalation.as_ref().expect("the valid relief is carried under a tight margin");
+    assert_eq!((carried.to_bytes,carried.bumps),(absorbed_at,0),"no servo bump without margin headroom");
+    assert!(matches!(held.admission,Admission::Held {..}),"the absorbed budget leg holds without headroom to advance");
+}
+
+#[test]
+fn escalation_margin_legality_brackets_the_floor_edge() {
+    // BR#23913 — the near-floor legality edge. The Nov-30 razor: floor 5 GiB
+    // + margin 32 GiB demanded 37 GiB free against 37.63 GiB — the bump was
+    // one log-write from permanently illegal while the deadlock persisted.
+    // The margin is re-derived (floor + 2×slack ≈ 21 GiB total by default);
+    // the LAW is `available >= floor + margin`. Bracket the live edge with
+    // a per-pass re-derived edge with a 1 GiB tolerance. The margin cannot
+    // be pinned once before the loop: every pass itself refills the journal
+    // reserves (BR#22634) AFTER the escalation decision, and the suite's
+    // concurrent sandboxes move the shared volume — a pre-pinned margin
+    // drifts outside the law mid-proof and the "inside" case silently
+    // becomes the refusal case (observed: 10 passes, Held, never granted).
+    // Re-deriving from the live free bytes each pass keeps each call's own
+    // decision on the intended side, and 1 GiB absorbs the intra-call drift
+    // while staying far off any rival law (a 2×margin law is 16+ GiB away).
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let t=ticket("razor-inside");let a=owner.allocate(&t,None).unwrap();
+    fs::write(a.work.join("wip"),vec![0u8;64*1024]).unwrap();
+    let tolerance:u64=1024*1024*1024;
+    // INSIDE the line (margin one tolerance under the live free bytes):
+    // the proven stall escalates.
+    let mut granted=None;
+    for _ in 0..(STALL_PASSES+2) {
+        let avail=available_bytes(&owner.allocations).unwrap();
+        let margin=avail.saturating_sub(tolerance);
+        let status=owner.measure_with_limits_bounded(1,0,margin,0).unwrap();
+        if status.escalation.is_some() { granted=Some(status); break; }
+        assert!(matches!(status.admission,Admission::Held {..}));
+    }
+    assert!(granted.is_some(),"a stall with headroom inside the margin escalates");
+    // OUTSIDE the line (margin one tolerance over the live free bytes), on
+    // a fresh sandbox: the same stall NEVER escalates — it wedges loudly.
+    let sandbox2=Sandbox::new();let owner2=sandbox2.owner();ready(&owner2);
+    let t2=ticket("razor-outside");let a2=owner2.allocate(&t2,None).unwrap();
+    fs::write(a2.work.join("wip"),vec![0u8;64*1024]).unwrap();
+    let mut wedged=false;
+    for _ in 0..(STALL_PASSES+4) {
+        let avail=available_bytes(&owner2.allocations).unwrap();
+        let margin2=avail.saturating_add(tolerance);
+        let status=owner2.measure_with_limits_bounded(1,0,margin2,0).unwrap();
+        assert!(status.escalation.is_none(),"no escalation one tolerance outside the margin line");
+        if status.wedge.is_some() { wedged=true; break; }
+    }
+    assert!(wedged,"the outside-the-line stall is a wedge verdict, not a silent park");
 }
 
 #[test]

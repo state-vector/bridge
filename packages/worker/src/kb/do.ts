@@ -3604,8 +3604,15 @@ export class KnowledgeHub {
    *  gateway demands work with capacity free is an ALARM. The gateway's own
    *  last dispatch observation (dispatch_observations) carries the demand
    *  signal and the capacity counts; execution_hosts carries liveness. One
-   *  alarm per episode (1h dedup). */
+   *  alarm per episode (1h dedup).
+   *  BR#23913 — the observation leg is structurally blind to a parked
+   *  gateway (it never reaches the schedule call, so it writes no demand
+   *  row); the live advertised resource fence (capabilities.resource_hold)
+   *  IS the same demand-with-capacity-fenced signal — the Nov-30 park (99
+   *  todo, 0 eligible, 0 active, zero alarms for hours) now raises the
+   *  invariant through it. Same alarm, same throttle, same surface. */
   private eligibleZeroWithDemandAlarm(now: number): boolean {
+    const throttled = now - (Number(this.settingValue("scheduler.eligible_zero_alarm_ts", "0")) || 0) < 3_600_000;
     const rows = this.state.storage.sql.exec(
       `SELECT o.token_id AS tid, o.outcome AS outcome, h.observed_ts AS observed, t.label AS host
        FROM dispatch_observations o
@@ -3613,6 +3620,7 @@ export class KnowledgeHub {
        LEFT JOIN auth_tokens t ON t.id = o.token_id`,
     ).toArray() as any[];
     for (const r of rows) {
+      if (throttled) return false;
       try {
         const outcome = SchedulingOutcomeSchema.parse(JSON.parse(String(r.outcome)));
         if (outcome.kind !== "no_eligible_work") continue;
@@ -3620,8 +3628,6 @@ export class KnowledgeHub {
         if (heldTotal <= 0) continue; // an empty board is not a violation
         if (outcome.active + outcome.reserved >= (outcome.admission_cap || outcome.capacity)) continue; // capacity busy, not idle
         if (now - Number(r.observed ?? 0) > 24 * 3_600_000) continue; // the demanding host is not live
-        const alarmLast = Number(this.settingValue("scheduler.eligible_zero_alarm_ts", "0")) || 0;
-        if (now - alarmLast < 3_600_000) return false; // one alarm per episode
         this.audit("system:scheduler", "eligible_zero_with_demand", "watchdog", {
           host: String(r.host ?? r.tid), reasons: outcome.reasons, eligible: 0,
           active: outcome.active, reserved: outcome.reserved, capacity: outcome.capacity,
@@ -3633,6 +3639,39 @@ export class KnowledgeHub {
         );
         return true;
       } catch { /* one bad observation never blocks the invariant */ }
+    }
+    // BR#23913 — the resource-held park: a live gateway advertising its own
+    // resource fence with a todo backlog and free capacity violates the
+    // same invariant (demand exists; capacity is held by a fence, not used
+    // and not released to work).
+    if (throttled) return false;
+    const todo = Number(this.one(`SELECT COUNT(*) AS n FROM artefacts WHERE type='task' AND status='todo'`)?.n ?? 0);
+    if (todo > 0) {
+      const held = this.state.storage.sql.exec(
+        `SELECT h.token_id AS tid, h.capabilities AS caps, t.label AS host FROM execution_hosts h
+         JOIN auth_tokens t ON t.id = h.token_id
+         WHERE t.revoked_ts IS NULL AND h.observed_ts > ?`, now - 120_000,
+      ).toArray() as any[];
+      for (const r of held) {
+        try {
+          const capabilities = ExecutorCapabilitiesSchema.parse(JSON.parse(String(r.caps)));
+          if (!capabilities.resource_hold) continue;
+          const occupancy = gatewayOccupancy(this.state.storage.sql, String(r.tid), String(r.host ?? r.tid));
+          const capacity = gatewayCapacity(capabilities);
+          const admissionCap = dispatchAdmissionCapacity(capabilities);
+          if (occupancy.active + occupancy.reserved >= admissionCap) continue; // capacity busy, not parked
+          this.audit("system:scheduler", "eligible_zero_with_demand", "watchdog", {
+            host: String(r.host ?? r.tid), resource_held: true, reason: capabilities.resource_hold.reason,
+            eligible: 0, todo, active: occupancy.active, reserved: occupancy.reserved,
+            capacity, admission_cap: admissionCap,
+            law: "capacity is either actively used or released, never held for work not in flight (BR#23808); a resource-fenced park with demand is the same violation (BR#23913)",
+          });
+          this.state.storage.sql.exec(
+            `INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler.eligible_zero_alarm_ts', ?)`, String(now),
+          );
+          return true;
+        } catch { /* one bad capabilities row never blocks the invariant */ }
+      }
     }
     return false;
   }
@@ -8854,8 +8893,14 @@ export class KnowledgeHub {
         const readiness = this.executorReadiness(tokenId, label, capabilities, now);
         const selection = this.dispatchCandidates(tokenId, label, capabilities, undefined, retryRoute);
         const pending = this.one(`SELECT since,attention_at FROM dispatch_health WHERE token_id=?`, tokenId);
+        // BR#23913 — a starve window held by a resource-held gateway names
+        // the resource_held class: the starve watch (below) keeps the window
+        // for a live gateway fenced on its own resource hold, and the
+        // board must read WHICH starvation it is looking at.
         const health: SchedulingHealth = !pending ? { kind: "clear" } : now - Number(pending.since) < 120_000 ? { kind: "waiting", since: Number(pending.since) }
-          : { kind: "starved", since: Number(pending.since), reason: "eligible_work_not_reserved" };
+          : readiness.kind === "resource_held"
+            ? { kind: "starved", since: Number(pending.since), reason: "resource_held" }
+            : { kind: "starved", since: Number(pending.since), reason: "eligible_work_not_reserved" };
         const observed = this.one(`SELECT outcome FROM dispatch_observations WHERE token_id=?`, tokenId);
         return { token_id: tokenId, host: label, ...gatewayOccupancy(this.state.storage.sql, tokenId, label), capacity: gatewayCapacity(capabilities), admission_cap: dispatchAdmissionCapacity(capabilities), eligible: selection.eligible.length,
           reasons: selection.reasons, held: selection.held, hold_oldest_ts: selection.holdOldest, routeCandidates: selection.routeCandidates, candidates: selection.eligible.slice(0, 10).map(t => String(t.id)), readiness, observed_at: Number(row.observed_ts),
@@ -8931,6 +8976,11 @@ export class KnowledgeHub {
   }
   private reconcileSchedulingHealth(now: number) {
     this.rootFixDispatchStarvationSweep(now);
+    // BR#23913 — the todo-pool demand count for the resource-held starve
+    // leg below: a gateway parked on its own resource fence with ANY todo
+    // backlog is a parked fleet, never an idle board (Nov-30: 99 todo
+    // cards, eligible 0, active 0, starved_since NULL, starve_1h 0).
+    const todoDemand = Number(this.one(`SELECT COUNT(*) AS n FROM artefacts WHERE type='task' AND status='todo'`)?.n ?? 0);
     // Deadlines are not stopped-writer proof. An earlier throughput patch
     // incorrectly relabelled expired stopping attempts as quiesced. Keep the
     // slot charged and name the missing proof; only the existing originating-
@@ -8954,6 +9004,33 @@ export class KnowledgeHub {
     }
     const statuses = this.schedulingStatus(undefined, now);
     for (const status of statuses) {
+      // BR#23913 — the resource-held park: a live gateway whose readiness is
+      // `resource_held` (workspace disk admission — BR#6992's loud resource
+      // fence) is a PARKED FLEET, not a dead scheduler: the starve window
+      // must survive (Nov-30: 99 todo cards, eligible 0, active 0, the row
+      // deleted, starved_since NULL, starve_1h 0 — the watch was structurally
+      // blind to the class). Keep the health row AND raise the throttled
+      // dispatch_starved signal with the resource_held reason so starved_1h
+      // and the board census see the parked fleet exactly as they see a
+      // starved loop. Composes with BR#23808's eligible_zero_with_demand
+      // invariant (the gateway's own observations), never replacing it.
+      const resourceHeld = status.live && status.readiness.kind === "resource_held"
+        && (status.eligible > 0 || todoDemand > 0);
+      if (resourceHeld) {
+        this.state.storage.sql.exec(`INSERT OR IGNORE INTO dispatch_health(token_id,since) VALUES(?,?)`, status.token_id, now);
+        const pending = this.one(`SELECT since,attention_at FROM dispatch_health WHERE token_id=?`, status.token_id);
+        if (now - Number(pending.since) >= 120_000 && !this.one(
+          `SELECT seq FROM ledger WHERE kind='signal' AND action='dispatch_starved' AND json_extract(data,'$.host')=? AND ts>? LIMIT 1`,
+          status.host, now - 1_800_000,
+        )) {
+          this.state.storage.transactionSync(() => {
+            this.state.storage.sql.exec(`UPDATE dispatch_health SET attention_at=? WHERE token_id=?`, now, status.token_id);
+            const parked_reason = status.readiness.kind === "resource_held" ? status.readiness.reason : String(status.readiness.kind);
+            this.audit("system:scheduler", "dispatch_starved", null, { host: status.host, eligible: status.eligible, active: status.active, reserved: status.reserved, capacity: status.capacity, since: pending.since, reason: "resource_held", parked_reason, todo_demand: todoDemand });
+          });
+        }
+        continue;
+      }
       // BR#14528 — a host at its ADMISSION cap (capacity minus the reserved
       // control-plane slot) with eligible work is a capacity signal, not
       // silence: keep the health window, raise one throttled
@@ -13144,12 +13221,15 @@ export class KnowledgeHub {
     // by hand. Surface the per-host scheduler state (starved-since, held
     // counts by reason) here so the watchdog prose sweep and the operator
     // both see WHY nothing is dispatching from the stats route alone.
-    let scheduler: { host: string; live: boolean; ready: string; eligible: number; active: number; reserved: number; capacity: number; admission_cap: number; starved_since: number | null; held: Record<string, number>; held_oldest_hours: Record<string, number> }[] | undefined;
+    let scheduler: { host: string; live: boolean; ready: string; eligible: number; active: number; reserved: number; capacity: number; admission_cap: number; starved_since: number | null; starve_reason?: string; held: Record<string, number>; held_oldest_hours: Record<string, number> }[] | undefined;
     try {
       scheduler = this.schedulingStatus(undefined, Date.now()).map(s => ({
         host: s.host, live: s.live, ready: s.readiness?.kind ?? "unknown", eligible: s.eligible ?? 0,
         active: s.active ?? 0, reserved: s.reserved ?? 0, capacity: s.capacity ?? 0, admission_cap: s.admission_cap ?? 0,
         starved_since: s.health?.kind === "starved" ? Number(s.health.since) : null,
+        // BR#23913 — which starvation: an executor admission defect or a
+        // resource-held park (the Nov-30 class the old census rendered idle)
+        starve_reason: s.health?.kind === "starved" ? s.health.reason : undefined,
         held: Object.fromEntries(Object.entries(s.reasons ?? {}).map(([k, v]) => [k, Number(v)])),
         // BR-flow-unblock — per-class hold age: a count without an age cannot
         // distinguish lawful pacing from a silently starving pile
