@@ -605,6 +605,48 @@ class RecoveryTests(unittest.TestCase):
         self.u.step()
         self.assertNotIn("restart",self.machine.actions,"an operation in flight owns stop/start exclusively")
 
+    # BR#24029 — the stale-receipt wedge class: a full volume freezes the
+    # receipt channel ITSELF (the controller's 1s snapshot tick cannot write
+    # dispatch-health.json), so the last snapshot ages in place while the
+    # controller stays alive and parked. The Nov-30 relapse sat 3.5h in this
+    # class with starve-restarts count 0: the live gate saw in_flight > 0
+    # (18 frozen zombie runners) and never recognized the park. Silence past
+    # 10 snapshot minutes is wedge evidence; the same bounded restart fires
+    # on the 30min mute.
+
+    def test_stale_parked_receipt_restarts_after_the_mute_bound_even_with_in_flight_zombies(self):
+        self.idle_with_future_attempt_budget()
+        self.park_receipt(observed_at=int((self.machine.clock-11*60)*1000),
+                          starved_since=int((self.machine.clock-41*60)*1000), in_flight=18)
+        self.u.step()
+        self.assertNotIn("restart",self.machine.actions,"below the 30min mute the wedge stays evidence-only")
+        self.machine.clock+=19*60  # 30 minutes past the frozen snapshot
+        self.u.step()
+        self.assertIn("restart",self.machine.actions,"the silent-wedge park earns the bounded restart despite zombie in_flight")
+        self.assertTrue(any("receipt silent" in alarm for alarm in self.machine.alarms),"the alarm names the silence")
+        self.assertEqual(m.read(self.u.root/"starve-restarts.json",{})["count"],1,"the restart is journalled in the starve era")
+
+    def test_stale_silent_receipt_restarts_even_when_the_frozen_snapshot_was_healthy(self):
+        self.idle_with_future_attempt_budget()
+        m.atomic(self.u.root/"dispatch-health.json", {"pid":self.machine.current.pid,"commit":OLD,
+            "observed_at":int((self.machine.clock-11*60)*1000),"parked":False,"in_flight":0})
+        self.machine.clock+=30*60
+        self.u.step()
+        self.assertIn("restart",self.machine.actions,"a live controller silent for the mute bound is the wedge class — the frozen snapshot's health bit is residue")
+
+    def test_stale_receipt_of_another_pid_is_residue_not_wedge_evidence(self):
+        self.idle_with_future_attempt_budget()
+        self.park_receipt(pid=999, observed_at=int((self.machine.clock-2*60*60)*1000))
+        self.u.step()
+        self.assertNotIn("restart",self.machine.actions,"only the RUNNING controller's stale silence is authority")
+
+    def test_fresh_receipt_keeps_the_live_park_bounds(self):
+        self.idle_with_future_attempt_budget()
+        self.park_receipt(starved_since=int((self.machine.clock-10*60)*1000))
+        self.u.step()
+        self.assertNotIn("restart",self.machine.actions,"a fresh receipt follows the live-park bound, never the wedge mute")
+        self.assertEqual(m.read(self.u.root/"starve-restarts.json",{}).get("count",0),0)
+
 
 class RealProcessRecoveryTests(unittest.TestCase):
     def test_real_archive_install_survives_coordinator_crash_and_preserves_live_worker_output(self):

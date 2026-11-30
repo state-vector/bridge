@@ -44,6 +44,12 @@ enum State {
 
 const REATTACH_GRACE_MS: u64 = 45_000;
 
+/// Test seam for the BR#24029 lock ENOSPC path: when armed with a path, the
+/// next `Lock::acquire` targeting exactly that path fails its first open with
+/// a real ENOSPC message (path-scoped so parallel tests never cross-fire).
+#[cfg(test)]
+pub(super) static FAIL_FIRST_OPEN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 fn reattach_expired(spec: &Spec, state: Option<&State>, now: u64) -> bool {
     let last_seen = match state {
         Some(State::Running { protocol, owner, observed_at, .. })
@@ -58,7 +64,26 @@ impl Lock {
     pub(super) fn acquire(path: &Path) -> Result<Option<Self>, String> {
         let mut options = fs::OpenOptions::new(); options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-        let file = options.open(path).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        let opened = {
+            let armed = { let mut armed = FAIL_FIRST_OPEN.lock().unwrap(); let hit = armed.as_deref() == Some(path); if hit { *armed = None; } hit };
+            if armed { Err("No space left on device (os error 28)".into()) } else { options.open(path).map_err(|e| e.to_string()) }
+        };
+        #[cfg(not(test))]
+        let opened = options.open(path).map_err(|e| e.to_string());
+        // BR#24029 — the lock file is part of the journal family: on a truly
+        // 0-byte volume its creation is the FIRST block write of every
+        // reconcile visit and every adoption, so even a per-record demoted
+        // pass could never lock (and never delete) anything. Draw the
+        // nearest journal reserve on a storage-full open and retry once —
+        // exactly the recoverable shape `journal::write_file` already has.
+        let file = match opened {
+            Err(error) if journal::is_storage_full(&error) => {
+                if !journal::draw_from_reserve(path) { return Err(error); }
+                options.open(path).map_err(|e| e.to_string())?
+            },
+            other => other?,
+        };
         #[cfg(unix)] {
             use std::os::fd::AsRawFd;
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {

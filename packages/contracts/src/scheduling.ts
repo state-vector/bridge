@@ -46,6 +46,12 @@ export const SchedulingHealthSchema = z.discriminatedUnion("kind", [
    * its own resource fence (workspace disk admission), not an executor-side
    * admission defect. The board names the class instead of reading the
    * parked fleet as silently idle. */
-  z.object({ kind: z.literal("starved"), since: z.number(), reason: z.enum(["eligible_work_not_reserved", "resource_held"]) }),
+  z.object({ kind: z.literal("starved"), since: z.number(), reason: z.enum(["eligible_work_not_reserved", "resource_held"]),
+    /** BR#24029 — the gateway's VERBATIM parked reason (the ExecutorReadiness
+     * `resource_held` reason, e.g. "dispatch parked on workspace disk: … (os
+     * error 28)") rides beside the closed enum class instead of being
+     * laundered away: the class stays machine-readable, the operator sees
+     * the actual fence. */
+    detail: z.string().optional() }),
 ]);
 export type SchedulingHealth = z.infer<typeof SchedulingHealthSchema>;

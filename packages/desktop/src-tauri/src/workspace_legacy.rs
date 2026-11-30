@@ -59,10 +59,21 @@ pub(super) fn adopt(owner: &Owner) -> Result<(), String> {
             adopt_nested_caches(owner, &path)?;
         }
         let id = allocation_id("legacy",&path)?;
-        let Some(_lock) = owner.lock(&id)? else { continue; };
+        // BR#24029 — a storage-full lock/save skips THIS candidate, never
+        // the whole adoption (and with it reconcile's first act): the
+        // candidate simply re-imports on a later pass once the ladder has
+        // freed the blocks it is starving for.
+        let locked = match owner.lock(&id) {
+            Ok(lock) => lock,
+            Err(error) if journal::is_storage_full(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(_lock) = locked else { continue; };
         if owner.file(&id).exists() { continue; }
-        owner.save(&Resource { version: 1, id, location: Location::Legacy { root: path, task },
-            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None })?;
+        if let Err(error) = owner.save(&Resource { version: 1, id, location: Location::Legacy { root: path, task },
+            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None }) {
+            if !journal::is_storage_full(&error) { return Err(error); }
+        }
     }
     // Shared clones are explicit cache resources in the same ledger. Their
     // external worktrees/branches/readers must be clear before eviction.
@@ -71,10 +82,19 @@ pub(super) fn adopt(owner: &Owner) -> Result<(), String> {
             let path = entry.map_err(|e| e.to_string())?.path();
             if !path.join(".git").is_dir() { continue; }
             let id = format!("cache-{}", journal::stable_key(&[&path.to_string_lossy()]));
-            let Some(_lock) = owner.lock(&id)? else { continue; };
+            // BR#24029 — per-candidate storage-full demotion (see the
+            // legacy loop above): adoption survives the wedge.
+            let locked = match owner.lock(&id) {
+                Ok(lock) => lock,
+                Err(error) if journal::is_storage_full(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let Some(_lock) = locked else { continue; };
             if !owner.file(&id).exists() {
-                owner.save(&Resource { version: 1, id, location: Location::RepositoryCache { root: path, authority:CacheAuthority::LegacyDiscovery },
-                    phase: Phase::Cached { last_used_at: 0 }, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None })?;
+                if let Err(error) = owner.save(&Resource { version: 1, id, location: Location::RepositoryCache { root: path, authority:CacheAuthority::LegacyDiscovery },
+                    phase: Phase::Cached { last_used_at: 0 }, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None }) {
+                    if !journal::is_storage_full(&error) { return Err(error); }
+                }
             }
         }
     }
@@ -91,10 +111,19 @@ pub(super) fn adopt(owner: &Owner) -> Result<(), String> {
 
 fn adopt_cache(owner: &Owner, root: PathBuf, legacy_scope: Option<PathBuf>) -> Result<(), String> {
     let id = allocation_id("generated", &root)?;
-    let Some(_lock) = owner.lock(&id)? else { return Ok(()); };
+    // BR#24029 — best-effort like the whole cache adoption: a storage-full
+    // lock/save re-attempts on a later pass instead of aborting adoption.
+    let locked = match owner.lock(&id) {
+        Ok(lock) => lock,
+        Err(error) if journal::is_storage_full(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(_lock) = locked else { return Ok(()); };
     if !owner.file(&id).exists() {
-        owner.save(&Resource { version: 1, id, location: Location::GeneratedCache { root, legacy_scope },
-            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None })?;
+        if let Err(error) = owner.save(&Resource { version: 1, id, location: Location::GeneratedCache { root, legacy_scope },
+            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None }) {
+            if !journal::is_storage_full(&error) { return Err(error); }
+        }
     }
     Ok(())
 }

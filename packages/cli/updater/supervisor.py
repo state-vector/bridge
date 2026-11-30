@@ -41,6 +41,17 @@ OBSERVE_SECONDS = 2
 STARVE_PARK_SECONDS = 30 * 60
 STARVE_RESTART_COOLDOWN = 2 * 60 * 60
 STARVE_RESTART_MAX = 3
+# BR#24029 — the ENOSPC wedge freezes the receipt channel ITSELF: on a full
+# volume the controller's 1s snapshot tick cannot write dispatch-health.json
+# (Nov-30: log appends frozen at 09:52:18Z), so the last receipt ages in
+# place while the controller stays alive and parked — and the live-receipt
+# gate below was also blind to in-flight zombie work (the park held frozen
+# runners, in_flight > 0, starve-restarts count stayed 0 for 3.5h). A
+# receipt naming the RUNNING pid but stale past this bound is first-hand
+# wedge evidence (600 missed 1s ticks); the restart mute matches the
+# live-park bound.
+STARVE_RECEIPT_STALE_SECONDS = 10 * 60
+STARVE_STALE_MUTE_SECONDS = 30 * 60
 
 
 def fetch(url, timeout):
@@ -488,23 +499,38 @@ class Supervisor:
             return
         now = int(time.time() * 1000)
         history = read(self.root / "starve-restarts.json", {})
-        if receipt.get("parked") is not True or receipt.get("in_flight", 0) != 0:
-            # A healthy interval past the cooldown closes the starve era: the
-            # restart budget resets, so a future episode starts fresh.
-            if history.get("count", 0) and now >= history.get("at", 0) + STARVE_RESTART_COOLDOWN * 1000:
-                atomic(self.root / "starve-restarts.json", {"at": history.get("at", 0), "count": 0})
-            return
-        since = receipt.get("starved_since") or 0
-        if not since or now < since + STARVE_PARK_SECONDS * 1000:
+        # BR#24029 — stale-receipt wedge class first: a receipt naming the
+        # running pid but silent past STARVE_RECEIPT_STALE_SECONDS proves
+        # the controller cannot write (the ENOSPC wedge's own signature),
+        # so the live snapshot fields (parked/in_flight) are residue, not
+        # truth, and the bounded restart runs on the mute bound alone.
+        observed_at = receipt.get("observed_at") or 0
+        if observed_at and now - observed_at >= STARVE_RECEIPT_STALE_SECONDS * 1000:
+            since = observed_at
+            park_seconds = STARVE_STALE_MUTE_SECONDS
+            reason = str(receipt.get("parked_reason") or "dispatch-health receipt channel silent (controller wedged)")[:300]
+            stale_seconds = (now - observed_at) // 1000
+        else:
+            if receipt.get("parked") is not True or receipt.get("in_flight", 0) != 0:
+                # A healthy interval past the cooldown closes the starve era: the
+                # restart budget resets, so a future episode starts fresh.
+                if history.get("count", 0) and now >= history.get("at", 0) + STARVE_RESTART_COOLDOWN * 1000:
+                    atomic(self.root / "starve-restarts.json", {"at": history.get("at", 0), "count": 0})
+                return
+            since = receipt.get("starved_since") or 0
+            park_seconds = STARVE_PARK_SECONDS
+            reason = str(receipt.get("parked_reason") or "dispatch parked")[:300]
+            stale_seconds = None
+        if not since or now < since + park_seconds * 1000:
             return
         if now < history.get("at", 0) + STARVE_RESTART_COOLDOWN * 1000 or history.get("count", 0) >= STARVE_RESTART_MAX:
             return
-        reason = str(receipt.get("parked_reason") or "dispatch parked")[:300]
         self.service("restart")
         atomic(self.root / "starve-restarts.json",
                {"at": now, "count": history.get("count", 0) + 1, "since": since, "reason": reason})
+        silence = f" — receipt silent for {stale_seconds}s (last snapshot frozen)" if stale_seconds is not None else ""
         self.run([str(self.binary), "alarm", "--kind", "ops",
-                  f"Bridge update supervisor restarted a starve-parked controller on {os.uname().nodename}: parked since {since} with no active work: {reason}"])
+                  f"Bridge update supervisor restarted a starve-parked controller on {os.uname().nodename}: parked since {since} with no active work: {reason}{silence}"])
 
     def migrate(self, state):
         old = state.receipt

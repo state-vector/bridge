@@ -36,7 +36,10 @@ and logs the dispatch park, instead of starving silently behind an
 cards, eligible 0, active 0, zero alarms for hours): a live resource-held
 gateway with todo demand keeps its starve episode and raises
 `dispatch_starved` with reason `resource_held`, the `/stats` census carries
-`starve_reason`, and the BR#23808 `eligible_zero_with_demand` invariant fires
+`starve_reason` (with the gateway's verbatim park reason beside it as
+`starve_detail` — BR#24029: the class without the fence text laundered a
+frozen `os error 28` park into an opaque `resource_held` for 3.5h), and the
+BR#23808 `eligible_zero_with_demand` invariant fires
 through the advertised fence itself — a parked gateway never reaches the
 schedule call, so the fence is the demand signal; same alarm, same throttle,
 composed, never forked.
@@ -71,7 +74,13 @@ The workspace journal also survives its own disk filling up (BR#22634): owner
 writes draw from a preallocated recovery reserve beside the ledger when they
 hit ENOSPC and retry once, and a record whose save still fails no longer
 blocks the status proof from being refreshed — reclamation and admission keep
-running on a full volume. When retention ends, an expired unpublished tree's
+running on a full volume. The whole pass survives the wedge too (BR#24029):
+adoption and per-record lock/save ENOSPC failures demote to skips instead of
+killing the pass, lock creation draws the reserve itself, a removal whose
+trash is already gone completes receipt-less (delete-first — the receipt is
+accounting, the completion save rides the freed blocks), and the reserve
+refills mid-pass after every visited record and whenever the fill can
+actually succeed, not only while the volume is comfortably healthy. When retention ends, an expired unpublished tree's
 disposition is decided by task liveness (BR#22672): a task that is still open
 and routable back to this host keeps the tree adoptable (the affinity clock is
 refreshed, so a future claim here adopts the same worktree); a closed task or

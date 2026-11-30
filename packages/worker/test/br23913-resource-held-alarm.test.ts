@@ -179,6 +179,10 @@ describe("BR#23913 — a resource-held park pages, never reads idle", () => {
     expect(row, "the census carries the parked host").toBeTruthy();
     expect(row).toMatchObject({ live: true, ready: "resource_held", starve_reason: "resource_held", active: 0, reserved: 0 });
     expect(row.starved_since).toEqual(expect.any(Number));
+    // BR#24029 — the class without the fence text laundered the ENOSPC
+    // wedge into an opaque resource_held; the census must carry the
+    // gateway's verbatim parked reason beside the closed enum.
+    expect(row.starve_detail).toBe(fence);
     expect(Number(stats.body?.starved_1h ?? 0)).toBeGreaterThanOrEqual(1);
 
     // the throttle: a repeat pass inside the 30m window does not re-page

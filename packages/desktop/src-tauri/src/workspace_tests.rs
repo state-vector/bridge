@@ -1452,3 +1452,108 @@ fn budget_hold_reason_fences_only_a_fresh_budget_leg_hold() {
     assert!(Owner::budget_hold_reason(&cfg).is_none(),"a floor hold is the floor leg's advertisement");
     let _=fs::remove_dir_all(gateway_pipeline::root(&cfg).unwrap());
 }
+
+// BR#24029 — the ENOSPC wedge: the reconcile pass must survive a full
+// volume long enough to free bytes, the reserve must come back the moment
+// any leg frees reserve-room, and a completed removal must never wedge on
+// its own accounting receipt.
+
+#[test]
+fn lock_creation_on_a_full_volume_draws_the_journal_reserve() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();
+    // The reserve sits beside the ledger: the draw walks up from the lock
+    // path and finds it on the first level (exactly the shape of a real
+    // ledger under its owner root).
+    super::super::attempt_journal::ensure_reserve_sized(&owner.ledger,64*1024);
+    let id="br24029-lock-draw";
+    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=Some(owner.ledger.join(format!("{id}.lock")));
+    let guard=owner.lock(id).unwrap().expect("the storage-full open drew the reserve and retried");
+    drop(guard);
+    assert_eq!(fs::metadata(owner.ledger.join(".journal-reserve.bin")).unwrap().len(),0,"the draw emptied the reserve");
+    // With the reserve REMOVED (a drained 0-byte file is still drawable —
+    // the draw never makes a write worse than a plain ENOSPC) the same open
+    // fails exactly as before.
+    fs::remove_file(owner.ledger.join(".journal-reserve.bin")).unwrap();
+    let other="br24029-lock-dry";
+    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=Some(owner.ledger.join(format!("{other}.lock")));
+    assert!(owner.lock(other).is_err(),"an empty reserve is not a licence to invent blocks");
+    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=None;
+}
+
+#[test]
+fn a_storage_full_record_lock_skips_the_record_not_the_pass() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    for id in ["br24029-locked-out","br24029-proceeds"] {
+        owner.save(&Resource{version:1,id:id.into(),location:Location::Managed{root:owner.allocations.join(id)},
+            phase:Phase::InUse{owner:attempt(&ticket(id))},observed_bytes:0,checked_at:0,retry_at:0,error:None,
+            last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+    }
+    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=Some(owner.ledger.join("br24029-locked-out.lock"));
+    owner.reconcile(&[]).unwrap();
+    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=None;
+    assert_eq!(owner.read("br24029-locked-out").unwrap().checked_at,0,"the record that could not be locked was skipped");
+    assert!(owner.read("br24029-proceeds").unwrap().checked_at>0,"its sibling was still visited — the pass survived");
+}
+
+fn deleting_fixture(sandbox:&Sandbox,owner:&Owner,id:&str,create_trash:bool) -> (String,PathBuf,u64) {
+    let t=ticket(id);let a=owner.allocate(&t,None).unwrap();
+    let real_id=a.id.clone();let root=a.root.clone();drop(a);
+    let trash=root.parent().unwrap().join(format!(".bridge-reclaim-{real_id}"));
+    fs::write(root.join("tmp/large"),vec![1u8;512*1024]).unwrap();
+    let bytes=disk_bytes(&root).unwrap();
+    if create_trash { fs::rename(&root,&trash).unwrap(); } else { fs::remove_dir_all(&root).unwrap(); }
+    let mut record=owner.read(&real_id).unwrap();
+    record.phase=Phase::Deleting{operation_id:real_id.clone(),bytes_before:bytes,repositories:vec![],trash:trash.clone()};
+    record.checked_at=0;record.retry_at=0;record.error=None;owner.save(&record).unwrap();
+    (real_id,trash,bytes)
+}
+
+#[test]
+fn delete_first_completion_survives_a_full_volume_receipt_write() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let (id,trash,bytes)=deleting_fixture(&sandbox,&owner,"br24029-delete-first",true);
+    // The receipt write is the wedge: armed storage-full, no reserve anywhere.
+    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=Some(owner.ledger.join("removals").join(format!("{id}.json")));
+    owner.reconcile(&[]).unwrap();
+    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=None;
+    assert!(!trash.exists(),"the physical removal completed");
+    assert!(!owner.ledger.join("removals").join(format!("{id}.json")).exists(),"a wedged receipt stays unwritten — never torn");
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Removed{..}),"the completed removal is not error-looped on its own accounting");
+    assert_eq!(record.observed_bytes,0);
+    let _=bytes;
+}
+
+#[test]
+fn a_vanished_trash_completes_the_removal_without_refencing() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let (id,trash,_)=deleting_fixture(&sandbox,&owner,"br24029-vanished",false);
+    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=Some(owner.ledger.join("removals").join(format!("{id}.json")));
+    owner.reconcile(&[]).unwrap();
+    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=None;
+    assert!(!trash.exists());
+    assert!(matches!(owner.read(&id).unwrap().phase,Phase::Removed{..}),"nothing is left to fence: the mid-removal record completes (the generalized 28d8b0505 mechanism)");
+}
+
+#[test]
+fn measure_refills_the_reserve_whenever_the_fill_can_succeed() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let workdir_reserve=PathBuf::from(&owner.cfg.workdir).join(".journal-reserve.bin");
+    assert!(workdir_reserve.exists(),"ready() filled the workdir reserve");
+    { let f=fs::OpenOptions::new().write(true).open(&workdir_reserve).unwrap(); f.set_len(0).unwrap(); }
+    // A floor the volume can never satisfy pins the OLD gate closed
+    // (available > floor + reserve is false) — the relaxed gate refills
+    // anyway, because a fill below the reserve size cannot wedge anything.
+    let floor=u64::MAX/2;
+    owner.measure_with_limits(1,floor).unwrap();
+    assert!(fs::metadata(&workdir_reserve).unwrap().len()>=super::super::attempt_journal::reserve_bytes(),"the drawn reserve came back while the volume is still held");
+}
+
+#[test]
+fn the_mid_pass_refill_restores_a_drawn_reserve() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let workdir_reserve=PathBuf::from(&owner.cfg.workdir).join(".journal-reserve.bin");
+    { let f=fs::OpenOptions::new().write(true).open(&workdir_reserve).unwrap(); f.set_len(0).unwrap(); }
+    owner.refill_reserve();
+    assert!(fs::metadata(&workdir_reserve).unwrap().len()>=super::super::attempt_journal::reserve_bytes(),"freed bytes return the reserve within the same pass");
+}

@@ -9101,7 +9101,11 @@ export class KnowledgeHub {
         // board must read WHICH starvation it is looking at.
         const health: SchedulingHealth = !pending ? { kind: "clear" } : now - Number(pending.since) < 120_000 ? { kind: "waiting", since: Number(pending.since) }
           : readiness.kind === "resource_held"
-            ? { kind: "starved", since: Number(pending.since), reason: "resource_held" }
+            // BR#24029 — carry the gateway's verbatim parked reason: the
+            // closed `reason` enum names the class, `detail` names the
+            // actual fence ("workspace disk budget: … (os error 28)") —
+            // the census must not launder the operator-facing text.
+            ? { kind: "starved", since: Number(pending.since), reason: "resource_held", detail: readiness.reason }
             : { kind: "starved", since: Number(pending.since), reason: "eligible_work_not_reserved" };
         const observed = this.one(`SELECT outcome FROM dispatch_observations WHERE token_id=?`, tokenId);
         return { token_id: tokenId, host: label, ...gatewayOccupancy(this.state.storage.sql, tokenId, label), capacity: gatewayCapacity(capabilities), admission_cap: dispatchAdmissionCapacity(capabilities), eligible: selection.eligible.length,
@@ -13678,7 +13682,7 @@ export class KnowledgeHub {
     // by hand. Surface the per-host scheduler state (starved-since, held
     // counts by reason) here so the watchdog prose sweep and the operator
     // both see WHY nothing is dispatching from the stats route alone.
-    let scheduler: { host: string; live: boolean; ready: string; eligible: number; active: number; reserved: number; capacity: number; admission_cap: number; starved_since: number | null; starve_reason?: string; held: Record<string, number>; held_oldest_hours: Record<string, number> }[] | undefined;
+    let scheduler: { host: string; live: boolean; ready: string; eligible: number; active: number; reserved: number; capacity: number; admission_cap: number; starved_since: number | null; starve_reason?: string; starve_detail?: string; held: Record<string, number>; held_oldest_hours: Record<string, number> }[] | undefined;
     try {
       scheduler = this.schedulingStatus(undefined, Date.now()).map(s => ({
         host: s.host, live: s.live, ready: s.readiness?.kind ?? "unknown", eligible: s.eligible ?? 0,
@@ -13687,6 +13691,10 @@ export class KnowledgeHub {
         // BR#23913 — which starvation: an executor admission defect or a
         // resource-held park (the Nov-30 class the old census rendered idle)
         starve_reason: s.health?.kind === "starved" ? s.health.reason : undefined,
+        // BR#24029 — the park's verbatim reason ("workspace disk budget: …
+        // (os error 28)"): the class without the fence text laundered the
+        // ENOSPC wedge into an opaque resource_held for 3.5h.
+        starve_detail: s.health?.kind === "starved" ? s.health.detail : undefined,
         held: Object.fromEntries(Object.entries(s.reasons ?? {}).map(([k, v]) => [k, Number(v)])),
         // BR-flow-unblock — per-class hold age: a count without an age cannot
         // distinguish lawful pacing from a silently starving pile

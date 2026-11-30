@@ -613,7 +613,16 @@ impl Owner {
     /// One bounded fair pass; busy/held tickets only exclude their own paths.
     /// This is called by the gateway during both normal work and update drain.
     pub fn reconcile(&self, protected: &[Ticket]) -> Result<Status, String> {
-        legacy::adopt(self)?;
+        // BR#24029 — a full volume must never kill the pass BEFORE the
+        // ladder: legacy adoption's lock/save writes ENOSPC exactly when
+        // reclamation is most urgent, and the `?` here is what left the
+        // Nov-30 wedge with a dead loop (status.json frozen at 09:51Z, the
+        // 16MiB reserve undrawn for 3.4h). Adoption is idempotent and
+        // re-runs on the next pass; the ladder below is the thing that
+        // frees the bytes adoption is starving for.
+        if let Err(error) = legacy::adopt(self) {
+            if !journal::is_storage_full(&error) { return Err(error); }
+        }
         let mut records = self.records()?;
         // BR#22634 — the fair LRU keys on CHECKED age, and a never-visited
         // record has no age: checked_at=0 sorted FIRST, so live dispatch's
@@ -666,7 +675,16 @@ impl Owner {
             let ticket = match &old.phase { Phase::InUse { owner } | Phase::Released { owner } | Phase::Preserving { owner, .. } => Some(owner.ticket()), _ => None };
             if ticket.is_some_and(|t| protected.contains(t)) { continue; }
             if visited >= batch { break; }
-            let Some(_lock) = self.lock(&old.id)? else { continue; };
+            // BR#24029 — a storage-full lock creation skips THIS record,
+            // never the pass: acquire already drew the reserve; a record
+            // that cannot be locked stays untouched for the next pass
+            // while the rest of the batch proceeds toward the ladder.
+            let locked = match self.lock(&old.id) {
+                Ok(lock) => lock,
+                Err(error) if journal::is_storage_full(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let Some(_lock) = locked else { continue; };
             let mut record = self.read(&old.id)?;
             visited += 1;
             record.checked_at = now_ms();
@@ -679,6 +697,13 @@ impl Owner {
                 save_failures += 1;
                 if first_save_error.is_none() { first_save_error = Some(error) }
             }
+            // BR#24029 — refill opportunistically mid-pass: the reserve is
+            // one draw per full-volume write, so a batch that frees bytes
+            // on record 1 must hand the reserve back before record 2's
+            // lock/save, or one deletion per pass is all a wedged volume
+            // ever gets (the draw path never tears a write — a failed draw
+            // just errors exactly as before).
+            self.refill_reserve();
         }
         let status = self.measure()?;
         if let Some(error) = first_save_error {
@@ -886,19 +911,36 @@ impl Owner {
         if let Phase::Deleting { operation_id, bytes_before, repositories, trash } = record.phase.clone() {
             // A newly created directory at the original path is never touched.
             // Only the journalled atomic-rename destination is ours to delete.
-            legacy::no_readers(&trash,self.reader_authority(record)?)?;
-            if matches!(record.location, Location::GeneratedCache { legacy_scope: Some(_), .. }) {
-                legacy::no_nested_mounts(&trash)?;
+            // The fences guard the trash; a trash that no longer exists has
+            // no target to fence (no_readers already treats a missing root
+            // as clear — BR#24029 just skips the whole dead arm).
+            if trash.exists() {
+                legacy::no_readers(&trash,self.reader_authority(record)?)?;
+                if matches!(record.location, Location::GeneratedCache { legacy_scope: Some(_), .. }) {
+                    legacy::no_nested_mounts(&trash)?;
+                }
+                remove_tree(&trash)?;
+                if trash.exists() { return Err("workspace removal incomplete; retry retained".into()); }
             }
-            remove_tree(&trash)?;
-            if trash.exists() { return Err("workspace removal incomplete; retry retained".into()); }
             for repository in repositories { let _ = git(&repository, &["worktree", "prune"]); }
             let receipt = self.ledger.join("removals").join(format!("{operation_id}.json"));
             if receipt.exists() {
                 let old:Removal=serde_json::from_slice(&fs::read(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
                 if old.resource_id!=record.id || old.bytes!=bytes_before {return Err("workspace removal receipt changed; retained for reconciliation".into());}
-            } else {
-                journal::write_file(&receipt,&serde_json::to_vec(&Removal {resource_id:record.id.clone(),bytes:bytes_before,at:now_ms()}).map_err(|e| e.to_string())?)?;
+            } else if let Err(error) = journal::write_file(&receipt,&serde_json::to_vec(&Removal {resource_id:record.id.clone(),bytes:bytes_before,at:now_ms()}).map_err(|e| e.to_string())?) {
+                // BR#24029 — delete-first completion (the generalized
+                // 28d8b0505 vanished-root mechanism): the trash is gone, so
+                // the removal is PHYSICALLY complete and the bytes are
+                // already freed. The receipt is pure accounting — on a full
+                // volume, error-looping a completed removal in 30s cycles
+                // while its freed blocks sit unbanked is the wedge itself
+                // (delete-requires-journal-first had no exit). Complete
+                // receipt-less: journal writes never tear, so a MISSING
+                // receipt is not a torn one, and the reclaimed-ledger total
+                // merely under-counts (display/accounting only — the du
+                // measure stays the authority). The completion save below
+                // rides the freed blocks.
+                if !journal::is_storage_full(&error) { return Err(error); }
             }
             record.observed_bytes = 0;
             record.phase = Phase::Removed { reclaimed_bytes: bytes_before, at: now_ms() };
@@ -1427,7 +1469,14 @@ impl Owner {
         // is healthy (comfortably above the floor): a drained reserve is
         // what carried the journal writes through the last full-volume
         // wedge. Best effort by contract.
-        if available_bytes > floor.saturating_add(journal::reserve_bytes()) {
+        // BR#24029 — refill whenever the fill can actually succeed
+        // (available >= reserve), not only while the volume is comfortably
+        // healthy: on a re-filling volume the drawn reserve must come back
+        // the moment any leg frees reserve-room, or the next full-volume
+        // spiral re-kills the journal. A fill below the reserve size fails
+        // harmlessly (best-effort temp write), so the relaxed gate cannot
+        // wedge anything. The floor still gates admission above.
+        if available_bytes >= journal::reserve_bytes() {
             journal::ensure_reserve(&gateway_pipeline::root(&self.cfg)?);
             journal::ensure_reserve(Path::new(&self.cfg.workdir));
         }
@@ -1446,6 +1495,20 @@ impl Owner {
             std::thread::sleep(Duration::from_millis(50));
         }
         journal::write_file(&self.ledger.join("status.json"), &bytes)
+    }
+    /// BR#24029 — opportunistic reserve refill whenever the fill can
+    /// actually succeed (`available >= reserve`). measure() refills at the
+    /// END of a pass; this runs after every visited record so a mid-pass
+    /// deletion makes its freed blocks usable by the rest of the SAME pass.
+    /// Best effort by contract: ensure_reserve never fails its caller, and
+    /// a statvfs miss just skips the attempt.
+    fn refill_reserve(&self) {
+        if journal::reserve_bytes() == 0 { return; }
+        let Ok(available) = available_bytes(&self.ledger) else { return };
+        if available >= journal::reserve_bytes() {
+            if let Ok(root) = gateway_pipeline::root(&self.cfg) { journal::ensure_reserve(&root); }
+            journal::ensure_reserve(Path::new(&self.cfg.workdir));
+        }
     }
     /// BR#19525 — bounded admission sampling, decoupled from the slow reclaim
     /// ladder. A full `reconcile` pass can run for minutes on a crowded

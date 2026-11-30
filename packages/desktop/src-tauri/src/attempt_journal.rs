@@ -144,13 +144,13 @@ pub fn reserve_bytes() -> u64 {
             .saturating_mul(1024 * 1024)
     }
 }
-fn is_storage_full(error: &str) -> bool {
+pub(crate) fn is_storage_full(error: &str) -> bool {
     // ENOSPC stringifies identically on the gateway's Linux and on macOS
     // dev/test hosts: "No space left on device (os error 28)". A false
     // positive costs one harmless (possibly empty) reserve draw.
     error.contains("os error 28") || error.contains("No space left on device")
 }
-fn draw_from_reserve(path: &Path) -> bool {
+pub(crate) fn draw_from_reserve(path: &Path) -> bool {
     // Walk up from the target journal to find the owning reserve (the
     // workspace owner keeps one at its lifecycle root and one at its
     // workdir root, so every journal family under either tree is covered).
