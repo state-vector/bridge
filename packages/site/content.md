@@ -531,7 +531,20 @@ instead of charging the retry budget: the blip's consecutive counter owns the
 cadence with an exponential backoff (30s doubling, 10m cap) surfaced as the
 `startup_interrupt` scheduling reason, each blip is audited with its cadence
 state, and a pile over 5 raises one `startup_interrupt_pile` alarm per 30
-minutes. A stale stopping attempt keeps
+minutes. A provider account that blocks dispatch is a typed incident
+(BR#8821): only the adapter's typed discriminators classify (a generic 429
+or no-deployment text never becomes "buy credits" advice), the failure never
+charges the task's retry budget, and the route is held under the distinct
+`provider_account` reason for a bounded 30-minute window — after which the
+next exact-configured dispatch is itself the verification probe, and only its
+observed success resolves the incident. Blocked dispatch surfaces as one
+time-sensitive ask in your For Me inbox per provider/account — never per
+task — with the account alias, sanitized evidence, impact counts, the
+provider's own billing page when the error carried one, and the one action
+for the typed cause: top up confirmed insufficient credit, let an exhausted
+fixed-window quota reset (or raise the plan), or restore a rejected
+credential. Answering records what you did; Bridge verifies the exact route
+and observes a real dispatch succeed before the incident closes. A stale stopping attempt keeps
 its slot charged with a `stopping_writer_proof_pending` audit until the
 original host proves the writer absent — through a writer receipt, the
 original-worker stop proof or the fence-scoped same-UID `/proc` census — and

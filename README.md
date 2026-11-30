@@ -827,6 +827,43 @@ treated as expired when no deadline was ever granted, the maintenance poller's
 `permits_renewal` refusal, or the gateway handoff path — surfaces as exactly
 this stderr on the writer's next prompt call.
 
+A provider account that refuses dispatch (insufficient credit, exhausted
+quota, rejected credential) is a typed incident, never prose guessing
+(BR#8821). Only the adapter's typed discriminators classify — opencode's
+`provider.auth` (ACP −32000 AuthRequiredError) and `provider.quota`
+(−32603, `errorName` `provider.*` on `service:"session"`) become
+`account_action` causes; unrecognized session errors and generic
+`provider.rate-limit`/no-deployment text stay task evidence or
+`provider_route` — a generic 429 is never presented as proof that buying
+credit helps. Evidence is sanitized key-aware at the adapter before it
+journeys. Each typed cause ingests ONE route-scoped incident
+(class|backend|model|config revision) idempotently per attempt: a replayed
+stopped→finalize receipt, or a delayed finalize racing a probe, cannot
+reopen a resolved incident or refresh its evidence time. The failure never
+charges `budget_exhaustions` — a blocked account is not the task's failure,
+so retry budgets and tier escalation are never burned on it — and dispatch
+on the route is held with the distinct `provider_account` reason (a task
+whose configuration moved off the failed route is not held by the stale
+cause; new work on the route is candidate-gated; `begin` rechecks so a
+fresh incident between reserve and begin reconciles charge-free). The hold
+is bounded: after the 30-minute account window lapses quietly, the next
+exact-configured dispatch IS the verification probe — the full request
+class, not a `--version` ping or a shrunken max-token probe — and its
+observed success (managed task, begin-embedded hub clock, same
+backend/model/config) is the ONLY resolution. A human answer never resolves
+it: the ask's buttons record what you did, and Bridge verifies the exact
+route and observes real dispatch recovery before closing the incident.
+Blocked dispatch surfaces as ONE time-sensitive For Me ask per
+provider/account (never per task): the alias, sanitized evidence, impact
+counts, the provider's own billing/quota URL when its error payload carried
+one (never synthesized), and the one account action for the typed sub-kind —
+top-up for confirmed insufficient credit, reset-or-plan for an exhausted
+fixed-window quota, credential restore for auth. Two routes of one account
+share the ask; repeat evidence updates impact; an answered ask is not
+re-asked on unchanged evidence. The row is the outbox: ask creation
+retries every scheduler tick, and the ask id persists on every incident row
+across workers and restarts.
+
 A stopping-phase attempt never frees its slot on time alone: an expired lease
 and action deadline keep it capacity-charged, and the hub only names the
 missing proof (`stopping_writer_proof_pending`). The original host's recovery
