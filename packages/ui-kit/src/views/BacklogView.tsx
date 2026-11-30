@@ -30,7 +30,9 @@ function rankOf(t: any, parentIdOf: Map<string, string>, inReviewIds?: Set<strin
   return { rank: 4, why: "todo" };
 }
 
-const gatewayHoldLabels: Record<SchedulingReason, string> = {
+// Exported for the BR#8821 label test — the map is the dispatch-hold
+// vocabulary's human surface; a missing/rotted label is a UI defect.
+export const gatewayHoldLabels: Record<SchedulingReason, string> = {
   qualification: "Needs qualification",
   operator_gate: "Waiting for an operator decision",
   question: "Waiting for an answer",
