@@ -274,7 +274,7 @@ import { decideTakeover, type TakenOverStamp } from "./takeover.ts";
 import { CompletionContractSchema, ExecutionResultSchema, DispositionRequestSchema, ReviewSubjectSchema, HumanDeliveryApprovalSchema, completionContract, mergeCompletesTask, planTaskRecovery, HumanDecisionSchema, resolveChoice, legacyOptionAction, dutyOutcome, AcceptanceCriteriaSchema, AcceptanceCriterionSchema, type AcceptanceCriterion, type AcceptanceCriteria, type CriterionVerdict, type RecoveryReason, type CurrentTaskReview } from "@bridge/contracts";
 import { DeployCoverageStateSchema, DeployObservationSchema, TrainBranchPreparationSchema, TrainExecutionHoldSchema, TrainBranchUpdateFenceSchema, TrainQueueScanSchema, TrainCarReadinessSchema, TrainLineFactsSchema, projectTrainLine, trainBaseObservedAt, repairProgressText, taskRemediation, RecoveryOwnerMergeSchema, RecoveryMergeGateSchema, recoveryRepairScope, type RecoveryRepairScope, ReviewResultSchema, parseReviewResult, askRoute, askLifecycle, isHumanDecisionAsk, requireHumanDecision, AskTemplateSchema, composeTemplateAsk, deployCoverageReceipt, type TrainLineProjection, type ReviewResult, type IndependentReviewReceipt } from "@bridge/contracts";
 import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, recoveryEpisodeKey, recoveryIsOpen, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
-import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause } from "@bridge/contracts";
+import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause } from "@bridge/contracts";
 import { continueRecoveryLineage, recoveryCauseKey } from "@bridge/contracts";
 import { StartupWaitSchema, startupWaitReason, startupProofChanged, startupPrerequisiteFingerprint, executorStartupFingerprint, type StartupWait } from "@bridge/contracts";
 import { HandoffCheckpointSchema } from "@bridge/contracts";
@@ -3642,15 +3642,23 @@ export class KnowledgeHub {
           const state = this.executionState(id);
           if (state) {
             const hold = executionAdmissionHold(state, String(meta.work_revision ?? "legacy"), now);
-            if (hold === "provider_route" || hold === "unknown_operations" || hold === "startup_interrupt") klass = hold;
+            if (hold === "provider_route" || hold === "provider_account" || hold === "unknown_operations" || hold === "startup_interrupt") klass = hold;
             else if (hold === null) {
               // BR#23808 quiet-decayed classes: the raw shape without the
               // decay window — the starvation the sweep must make visible
               const quiet = now - lastExecutionActivity(state);
+              const terminalMatches = !!state.attempt && !!state.terminal
+                && state.terminal.generation === state.attempt.generation && state.terminal.attempt_id === state.attempt.attempt_id;
               if (state.attempt && state.terminal
                 && state.terminal.generation === state.attempt.generation && state.terminal.attempt_id === state.attempt.attempt_id
                 && providerRecoveryDiagnosis(state.terminal.outcome) === "provider_route_unavailable"
                 && quiet >= EXECUTION_PROVIDER_ROUTE_DECAY_MS) klass = "provider_route";
+              // BR#8821 — a typed account_action terminal quiet past its own
+              // window: the task is probe-eligible but nothing dispatched it.
+              // Census + audit visibility for the no-languish law; the probe
+              // window itself stays the pacing authority (no TTL release).
+              else if (terminalMatches && isAccountActionCause(state.terminal.outcome.cause)
+                && quiet >= EXECUTION_PROVIDER_ACCOUNT_DECAY_MS) klass = "provider_account";
               else if (state.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown")
                 && quiet >= EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS) klass = "unknown_operations";
             }
@@ -7096,6 +7104,7 @@ export class KnowledgeHub {
         case "admin.verify_verdict_sweep":
         case "admin.ask_escalation_sweep":
         case "admin.question_claim_sweep":
+        case "admin.provider_account_ask_sync":
         case "admin.alarm_sweep":
         case "admin.strand_disposition_sweep":
         case "admin.roster_reap":
@@ -7187,6 +7196,14 @@ export class KnowledgeHub {
             // later clock without waiting the TTL in real time.
             const escalated = await this.escalateStaleAsks(Number(body.now ?? Date.now()));
             return this.json({ ok: true, escalated });
+          }
+          if (op === "admin.provider_account_ask_sync") {
+            // drill/liveness path for the BR#8821 provider-account ask sync:
+            // the watchdog alarm() runs it every tick; this door runs ONLY
+            // that pass with an injectable clock so the dedupe/update/
+            // resolution surface is testable without the whole sweep.
+            await this.syncProviderAccountIncidentAsks(Number(body.now ?? Date.now()));
+            return this.json({ ok: true });
           }
           if (op === "admin.alarm_sweep") {
             // drill/liveness path for the FULL alarm sweep (BR#4562): the
@@ -8608,6 +8625,21 @@ export class KnowledgeHub {
     for (const r of this.state.storage.sql.exec(
       `SELECT task_id AS tid, host AS host, fingerprint AS fp FROM executor_start_rejections WHERE task_id IN (SELECT value FROM json_each(?))`, idList,
     ).toArray()) startupRejections.add(`${String(r.tid)}\u0000${String(r.host)}\u0000${String(r.fp)}`);
+    // BR#8821 — fresh open provider-account incidents by route identity
+    // (backend\0model\0config_revision), one set-based query per sweep: the
+    // candidate gate below refuses dispatch INTO a route whose account is
+    // freshly failing, including tasks with no prior execution. Mixed-version
+    // hubs without the table gate nothing (the terminal-cause hold still
+    // owns the per-task window).
+    const freshAccountRoutes = new Set<string>();
+    try {
+      for (const r of this.state.storage.sql.exec(
+        `SELECT backend, model, config_revision FROM scheduler_provider_incidents
+         WHERE resolved_at IS NULL AND last_seen > ?`, Date.now() - EXECUTION_PROVIDER_ACCOUNT_DECAY_MS,
+      ).toArray()) {
+        freshAccountRoutes.add(`${String(r.backend)}\u0000${String(r.model ?? "")}\u0000${String(r.config_revision)}`);
+      }
+    } catch { /* table not migrated yet */ }
     // BR#6992 (recurring starve episodes) — lifecycle-gate rejection receipts.
     // A machine claim the card's lifecycle gates refused is NOT eligible work,
     // no matter how eligible the card's shape looks to the reason cascade:
@@ -8615,8 +8647,7 @@ export class KnowledgeHub {
     // verify duty whose claim is deterministically rejected) counted eligible
     // every poll, rejected every poll, feeding the starve alarm forever.
     // Bulk-prefetch per sweep; the row loop holds the card while the receipt
-    // is fresh and deletes receipts whose updated_ts no longer matches (any
-    // real edit to the card may be the fix for the gate condition itself).
+    // is fresh and deletes receipts whose updated_ts no longer matches (any    // real edit to the card may be the fix for the gate condition itself).
     const gateRejections = new Map<string, { strikes: number; at: number; updatedTs: number; reason: string }>();
     for (const r of this.state.storage.sql.exec(
       `SELECT task_id AS tid, strikes AS strikes, last_rejected_at AS at, updated_ts AS updated_ts, reason AS reason
@@ -8671,7 +8702,23 @@ export class KnowledgeHub {
         || this.todoLifecycleHold(id, meta) || openAskIds.has(id)) reason = "independent_wait";
       else {
         const revision = String(meta.work_revision ?? "legacy");
-        const hold = executionAdmissionHold(state ?? undefined, revision);
+        let hold = executionAdmissionHold(state ?? undefined, revision);
+        // BR#8821 (hub review) — the provider_account hold belongs to the
+        // task's FAILED route: if the task's current configuration no longer
+        // selects that route (re-tiered, moved to a healthy route), the hold
+        // is stale for this task. Its fresh dispatch is the task's own
+        // recovery; the incident keeps its route-scoped owners (the ask and
+        // the candidate gate below). A cause-less legacy terminal never
+        // arms this hold, so the refinement only runs for typed causes.
+        if (hold === "provider_account" && capabilities && state?.attempt?.executor && state.terminal?.outcome.cause) {
+          const cause = state.terminal.outcome.cause;
+          const failedConfigRevision = state.attempt.executor.config_revision ?? "";
+          const stillOnFailedRoute = [capabilities, ...capabilities.alternatives].some(c =>
+            usableFor(schedulingRequirements(), c, host, String(row.project ?? ""))
+            && c.backend === cause.backend && (c.model ?? "") === (cause.model ?? "")
+            && (c.config_revision ?? "") === failedConfigRevision);
+          if (!stillOnFailedRoute) hold = null;
+        }
         const permit = scheduledProofCurrent && (hold === "retry_budget" || hold === "provider_route") && state && capabilities && [capabilities, ...capabilities.alternatives].some(c =>
           usableFor(schedulingRequirements(), c, host, String(row.project ?? ""))
           && recoveryPermitMatches(state, c, host, revision, Date.now()));
@@ -8693,10 +8740,20 @@ export class KnowledgeHub {
       if ((!reason || automatic) && capabilities) {
         let prerequisites: SchedulingReason | null = null;
         const requirements = schedulingRequirements();
+        const viable = [capabilities, ...capabilities.alternatives].filter(c =>
+          usableFor(requirements, c, host, String(row.project ?? "")));
         if (requirements.host && requirements.host !== host && affinityHoldApplies(requirements.host, Date.now())) prerequisites = "host_affinity";
         else if (meta.execution_resume?.kind === "coordination_checkpoint"
           && !capabilities.tools.includes("coordination-checkpoint-v1")) prerequisites = "capability";
-        else if (![capabilities, ...capabilities.alternatives].some(c => usableFor(requirements, c, host, String(row.project ?? "")))) prerequisites = "capability";
+        else if (!viable.length) prerequisites = "capability";
+        // BR#8821 (hub review) — the candidate-route account gate: a task
+        // with NO prior execution (or one whose last failure was elsewhere)
+        // must not dispatch into a route whose account incident is FRESH.
+        // Every viable candidate blocked → provider_account hold; a healthy
+        // alternative stays dispatchable. Past the account window the gate
+        // lifts by itself — the next exact-configured dispatch IS the probe
+        // whose observed success resolves the incident.
+        else if (viable.every(c => freshAccountRoutes.has(`${c.backend}\u0000${String(c.model ?? "")}\u0000${String(c.config_revision ?? "")}`))) prerequisites = "provider_account";
         else {
           readiness ??= this.executorReadiness(tokenId, host, capabilities, Date.now());
           // BR#14767 — startupRejected inline (bulk rejections + the row's own
@@ -9822,10 +9879,13 @@ export class KnowledgeHub {
   /** BR#8821 — immutable account-incident ingest. The identity is the typed
    *  providerIncidentRouteKey (class|backend|model|config_revision): the
    *  reviewer's "typed dedupe identity, not substring matching". First
-   *  evidence stamps the incident; repeats update impact and sanitized
-   *  evidence only, and a resolved incident RE-OPENS on new failure
-   *  evidence (lifetime history stays in first_seen/first_attempt_id). The
-   *  per-attempt guard makes a replayed terminal receipt a no-op. */
+   *  evidence stamps the incident; a DIFFERENT attempt updates impact and
+   *  sanitized evidence (and re-opens a resolved incident — lifetime history
+   *  stays in first_seen/first_attempt_id). A REPLAYED receipt for an
+   *  attempt that is already the row's last_attempt_id is a complete no-op
+   *  (the WHERE guard): the same attempt's stopped→finalize sequence, or a
+   *  delayed finalize racing a successful probe, cannot re-open a resolved
+   *  incident or refresh observed_at (BR#8821 durable review). */
   private recordProviderAccountIncident(taskId: string, attemptId: string, scope: SchedulerRouteScope, cause: ProviderCause, now: number): void {
     const key = providerIncidentRouteKey(cause, scope.config_revision);
     const existing = this.one(`SELECT last_attempt_id, resolved_at FROM scheduler_provider_incidents WHERE incident_key=?`, key);
@@ -9837,8 +9897,11 @@ export class KnowledgeHub {
         last_task_id=excluded.last_task_id, last_attempt_id=excluded.last_attempt_id,
         last_seen=excluded.last_seen, evidence=excluded.evidence, updated_ts=excluded.updated_ts,
         resolved_at=NULL, resolved_route_key=NULL, answered_ts=NULL,
-        attempts=scheduler_provider_incidents.attempts
-          + (CASE WHEN scheduler_provider_incidents.last_attempt_id=excluded.last_attempt_id THEN 0 ELSE 1 END)`,
+        attempts=scheduler_provider_incidents.attempts + 1
+      -- idempotent per attempt: a replayed terminal receipt for the attempt
+      -- already ingested updates nothing — not the evidence, not the
+      -- attempts counter, and never a resolved_at reset (reopen guard).
+      WHERE scheduler_provider_incidents.last_attempt_id <> excluded.last_attempt_id`,
       key, scope.host, cause.class, cause.backend, cause.model ?? null, scope.config_revision,
       taskId, attemptId, now, taskId, attemptId, now, evidence, now);
     if (!existing) {
@@ -9864,15 +9927,22 @@ export class KnowledgeHub {
         now, routeKey, now, incidentKey,
       );
       const alias = `${row.backend}${row.model ? `/${row.model}` : ""}`;
-      const askId = row.ask_id ? String(row.ask_id) : null;
-      if (askId) {
-        try {
-          this.cancelRequest(askId, `Resolved: a real dispatch on ${alias} succeeded — the account action is verified complete. This resolution is the observed route success, not the answer.`, "system:scheduler");
-        } catch (e) {
-          this.audit("system:scheduler", "provider_account_ask_cancel_error", "watchdog", { ask: askId, error: String((e as Error).message ?? e).slice(0, 160) });
-        }
-      }
       this.audit("system:scheduler", "provider_account_incident_resolved", "watchdog", { incident_key: incidentKey, route_key: routeKey, alias });
+    }
+    if (!rows.length) return;
+    // The account ask is the ALIAS's surface: it cancels only when NO open
+    // incident of the account (any row carrying this ask) remains. One route
+    // recovering does not cancel the ask while a sibling route of the same
+    // account is still blocked — Ray still needs to act for that route.
+    const askId = rows.map(r => (r.ask_id ? String(r.ask_id) : null)).find(Boolean) ?? null;
+    if (!askId) return;
+    const stillOpen = this.one(`SELECT incident_key FROM scheduler_provider_incidents WHERE ask_id=? AND resolved_at IS NULL LIMIT 1`, askId);
+    if (stillOpen) return;
+    const alias = `${rows[0].backend}${rows[0].model ? `/${rows[0].model}` : ""}`;
+    try {
+      this.cancelRequest(askId, `Resolved: a real dispatch on ${alias} succeeded — the account action is verified complete. This resolution is the observed route success, not the answer.`, "system:scheduler");
+    } catch (e) {
+      this.audit("system:scheduler", "provider_account_ask_cancel_error", "watchdog", { ask: askId, error: String((e as Error).message ?? e).slice(0, 160) });
     }
   }
 
@@ -9887,23 +9957,51 @@ export class KnowledgeHub {
     let rows: any[] = [];
     try {
       rows = this.state.storage.sql.exec(
-        `SELECT * FROM scheduler_provider_incidents WHERE resolved_at IS NULL ORDER BY last_seen DESC`,
+        `SELECT * FROM scheduler_provider_incidents WHERE resolved_at IS NULL ORDER BY last_seen ASC`,
       ).toArray() as any[];
     } catch { /* table not migrated yet */ return; }
+    // BR#8821 — the ask is the ACCOUNT episode surface: exactly ONE per
+    // alias (backend|model), Ray's "deduplicate by affected provider/account,
+    // not by task". The ask body is a pure function of the alias's OPEN
+    // incidents (freshest sanitized evidence, summed impact) — two routes
+    // sharing one account UPDATE the same ask instead of rewriting each
+    // other's brief every sweep (the gen16 title ping-pong), and two
+    // genuinely different accounts (different backend/model) get their own
+    // ask. The per-row ask_id persists the binding across restarts and
+    // workers; the answer only records what Ray did — resolution stays
+    // route-verified inside the terminal transaction. Scheduler-tick sync
+    // (hub-plane rows only; no external effects), retried every tick: a
+    // failed askCreate is audited, never swallowed — the row is the outbox.
+    const groups = new Map<string, any[]>();
     for (const row of rows) {
-      const incidentKey = String(row.incident_key);
+      const groupKey = `${String(row.backend)}|${String(row.model ?? "")}`;
+      const list = groups.get(groupKey) ?? [];
+      list.push(row);
+      groups.set(groupKey, list);
+    }
+    for (const [groupKey, group] of groups) {
+      const firstIncidentKey = String(group[0].incident_key);
       try {
-        const evidence = JSON.parse(String(row.evidence ?? "{}")) as ProviderCause;
-        const alias = `${row.backend}${row.model ? `/${row.model}` : ""}`;
+        // Freshest evidence owns the shown line (deterministic tie-break on
+        // incident_key); the founding task is the earliest first_seen.
+        const freshest = group.reduce((a, b) => {
+          const al = Number(a.last_seen ?? 0), bl = Number(b.last_seen ?? 0);
+          return bl > al || (bl === al && String(b.incident_key) < String(a.incident_key)) ? b : a;
+        });
+        const founding = group.reduce((a, b) =>
+          Number(b.first_seen ?? 0) < Number(a.first_seen ?? 0) ? b : a);
+        const evidence = JSON.parse(String(freshest.evidence ?? "{}")) as ProviderCause;
+        const alias = `${freshest.backend}${freshest.model ? `/${freshest.model}` : ""}`;
         const subkind = providerAccountSubkind(evidence);
         const askTitle = providerAccountAskTitle(alias);
         const brief = providerAccountAskBrief({
           alias, subkind,
           evidenceLine: evidence.evidence_line ?? (evidence.error_name ? `${evidence.error_name} — ${evidence.message}`.trim() : evidence.message ?? null),
           url: providerAccountUrl(evidence.data),
-          attempts: Number(row.attempts ?? 1), firstSeenMs: Number(row.first_seen ?? now), lastSeenMs: Number(row.last_seen ?? now),
+          attempts: group.reduce((n, r) => n + Number(r.attempts ?? 1), 0),
+          firstSeenMs: Number(founding.first_seen ?? now), lastSeenMs: Number(freshest.last_seen ?? now),
         });
-        const foundingTask = String(row.first_task_id ?? "");
+        const foundingTask = String(founding.first_task_id ?? "");
         if (!/^BR#\d+$/.test(foundingTask)) continue;
         const decision = HumanDecisionSchema.parse({
           kind: "authority", task_id: foundingTask,
@@ -9914,41 +10012,54 @@ export class KnowledgeHub {
             { label: "Not yet — keep dispatch held", executor: "human", consequence: "The route stays on its bounded backoff; the ask re-surfaces with updated impact when new failures arrive. No dispatches attempt the route in between.", action: "hold" },
           ],
         });
-        const existingAskId = row.ask_id ? String(row.ask_id) : null;
-        const openAsk = (existingAskId
-          ? this.one(`SELECT id, body_md, meta, status FROM artefacts WHERE id=? AND type='question' AND status IN ('todo','in_progress','blocked')`, existingAskId)
+        const groupAskId = group.map(r => (r.ask_id ? String(r.ask_id) : null)).find(Boolean) ?? null;
+        // The title fallback adopts ONLY an ask already bound to this alias
+        // group (meta.ask.provider_account unset = legacy pre-incident ask).
+        // A title-matched ask of another alias is never adopted — the title
+        // is per-alias so this is a belt-and-braces guard.
+        const openAsk = (groupAskId
+          ? this.one(`SELECT id, body_md, meta, status FROM artefacts WHERE id=? AND type='question' AND status IN ('todo','in_progress','blocked')`, groupAskId)
           : null)
-          ?? this.one(`SELECT id, body_md, meta, status FROM artefacts WHERE type='question' AND status IN ('todo','in_progress','blocked') AND title=? LIMIT 1`, askTitle);
+          ?? this.one(`SELECT id, body_md, meta, status FROM artefacts WHERE type='question' AND status IN ('todo','in_progress','blocked') AND title=?
+            AND (json_extract(meta,'$.ask.provider_account') IS NULL OR json_extract(meta,'$.ask.provider_account')=?) LIMIT 1`, askTitle, groupKey);
         if (openAsk) {
           const em = JSON.parse(String(openAsk.meta ?? "{}"));
-          const nextAskMeta = { ...(em.ask ?? {}), route: { kind: "human_decision" }, decision, to: "human", artefact_id: foundingTask, reason: decision.why_human, options: decision.choices.map(c => c.label), provider_account_incident: incidentKey };
+          const nextAskMeta = { ...(em.ask ?? {}), route: { kind: "human_decision" }, decision, to: "human", artefact_id: foundingTask, reason: decision.why_human, options: decision.choices.map(c => c.label), provider_account: groupKey };
           const unchanged = String(openAsk.body_md ?? "") === brief.details && JSON.stringify(em.ask?.decision) === JSON.stringify(decision);
           if (!unchanged) {
             this.state.storage.sql.exec(`UPDATE artefacts SET body_md=?, meta=?, updated_ts=? WHERE id=?`,
               brief.details, JSON.stringify({ ...em, ask: nextAskMeta }), now, String(openAsk.id));
-            this.version(String(openAsk.id), "system:scheduler", "update", "Updated the provider-account incident impact and evidence.", { incident: incidentKey, alias });
+            this.version(String(openAsk.id), "system:scheduler", "update", "Updated the provider-account incident impact and evidence.", { incident: firstIncidentKey, alias });
           }
-          if (existingAskId !== String(openAsk.id)) {
-            this.state.storage.sql.exec(`UPDATE scheduler_provider_incidents SET ask_id=?, updated_ts=? WHERE incident_key=?`, String(openAsk.id), now, incidentKey);
+          // Every open row of the account carries the ask id: any of them can
+          // re-adopt it after a restore, and resolution cancels only when the
+          // whole account is clear.
+          for (const r of group) {
+            if (String(r.ask_id ?? "") !== String(openAsk.id)) {
+              this.state.storage.sql.exec(`UPDATE scheduler_provider_incidents SET ask_id=?, updated_ts=? WHERE incident_key=?`, String(openAsk.id), now, String(r.incident_key));
+            }
           }
           continue;
         }
         // An answered ask is a report of what Ray did — never a resolution.
         // A fresh ask is minted only when NEW failure evidence arrived after
         // that answer; unchanged evidence never re-asks (answer churn guard).
-        if (existingAskId) {
-          const answered = this.one(`SELECT meta FROM artefacts WHERE id=? AND status='done'`, existingAskId);
+        if (groupAskId) {
+          const answered = this.one(`SELECT meta FROM artefacts WHERE id=? AND status='done'`, groupAskId);
           const answeredTs = answered ? Number((JSON.parse(String(answered.meta ?? "{}")).ask ?? {}).answered_ts ?? 0) : 0;
-          if (answeredTs && Number(row.last_seen ?? 0) <= answeredTs + 60_000) continue;
+          const newestEvidence = Math.max(...group.map(r => Number(r.last_seen ?? 0)));
+          if (answeredTs && newestEvidence <= answeredTs + 60_000) continue;
         }
         const created = await this.askCreate({
           to: "human", route: { kind: "human_decision" }, question: askTitle,
           decision, details: brief.details, artefact_id: foundingTask, urgency: "time-sensitive",
         }, "system:scheduler");
-        this.state.storage.sql.exec(`UPDATE scheduler_provider_incidents SET ask_id=?, updated_ts=? WHERE incident_key=?`, String(created.id), now, incidentKey);
-        this.audit("system:scheduler", "provider_account_ask_opened", "watchdog", { incident_key: incidentKey, ask: String(created.id), alias, subkind });
+        for (const r of group) {
+          this.state.storage.sql.exec(`UPDATE scheduler_provider_incidents SET ask_id=?, updated_ts=? WHERE incident_key=?`, String(created.id), now, String(r.incident_key));
+        }
+        this.audit("system:scheduler", "provider_account_ask_opened", "watchdog", { incident: firstIncidentKey, ask: String(created.id), alias, subkind, routes: group.length });
       } catch (e) {
-        this.audit("system:scheduler", "provider_account_ask_sync_error", "watchdog", { incident: incidentKey, error: String((e as Error).message ?? e).slice(0, 300) });
+        this.audit("system:scheduler", "provider_account_ask_sync_error", "watchdog", { incident: firstIncidentKey, group: groupKey, error: String((e as Error).message ?? e).slice(0, 300) });
       }
     }
   }
@@ -10444,6 +10555,25 @@ export class KnowledgeHub {
       const selection = command.selection;
       const selected = selection ? [inventory, ...inventory.alternatives].find(c => c.backend === selection.backend && c.model === selection.model && c.tier === selection.tier) : inventory;
       if (!selected) throw new Error("gate: selected model is not in the gateway's live capability inventory");
+      // BR#8821 — the account-incident recheck at begin: selection may have
+      // raced fresh failure evidence onto the selected route (another task's
+      // probe failed between reserve and begin). Beginning into a freshly
+      // blocked account would burn a writer slot on a failure the incident
+      // table already predicts. The refusal reconciles charge-free on the
+      // runner (same class as the admission-capacity gate); the card waits
+      // for the account window to lapse, then its own exact-configured
+      // dispatch IS the verification probe. Mixed-version hubs without the
+      // table skip the check — the per-task terminal-cause hold still owns
+      // the per-task window.
+      const freshAccountIncident = (() => {
+        try {
+          return this.one(
+            `SELECT backend, model FROM scheduler_provider_incidents
+             WHERE resolved_at IS NULL AND backend=? AND COALESCE(model,'')=? AND COALESCE(config_revision,'')=? AND last_seen>? LIMIT 1`,
+            selected.backend, String(selected.model ?? ""), String(selected.config_revision ?? ""), now - EXECUTION_PROVIDER_ACCOUNT_DECAY_MS) ?? null;
+        } catch { return null; }
+      })();
+      if (freshAccountIncident) throw new Error(`gate: a fresh provider account incident blocks this route (${freshAccountIncident.backend}${freshAccountIncident.model ? `/${freshAccountIncident.model}` : ""}); the card returns to the queue — the post-window exact-configured dispatch verifies the account [rule: provider-account]`);
       if (executionNeedsRecoveryPermit(current,String(meta.work_revision??"legacy")) && !recoveryPermitMatches(current,selected,actor,String(meta.work_revision??"legacy"),now)) throw new Error("gate: retry budget or provider route requires a current one-use recovery permit for the exact selected route");
       const providerProof = current.recovery_permit?.proof;
       if (current.recovery_permit?.phase === "available" && providerProof && "inventory_revision" in providerProof) {
