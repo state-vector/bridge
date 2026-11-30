@@ -4538,11 +4538,35 @@ export class KnowledgeHub {
           this.audit("system:hub", "wait_rebound", waiterId, { retired: id, successor, by: actor });
           continue;
         }
+        // RELEASE edges (done-resume / dead-leg) run the sweep's own guard
+        // set — the inline edge takes ONLY the decideConsumedWaitResume
+        // auto_resume shape. A guard-refused waiter (live executor, verdict
+        // duty, human bound, standing unblock round) and — above all — a
+        // RECOVERY-EPISODE waiter (blocked.repairing.duty === the target:
+        // applyReviewedWaitRepair owns that exit and re-parks on the
+        // reviewed replacement) stays parked for the sweeps, the same
+        // authority the pre-cascade flow used. The cascade is the fast path
+        // for the unguarded shape, never a second owner of guarded exits.
+        if (meta.blocked?.repairing?.duty === id) continue;
+        const depReceipt = status === "done" ? this.dependencyOutcome(id).receipt : "";
+        const receiptLines = status === "done"
+          ? [depReceipt, `${id} reached done — terminal wait-cascade (BR#23808)`]
+          : [`${id} retired without a replacement outcome — terminal wait-cascade (BR#23808)`];
+        const guards = this.consumedWaitResumeGuards({ id: waiterId }, meta, receiptLines, null);
+        if (decideConsumedWaitResume(guards).kind !== "auto_resume") {
+          // audited deferral, never silent: the sweep backstop owns the edge
+          this.audit("system:hub", "wait_cascade_deferred", waiterId, { target: id, status, why: "release guards refused the inline edge — the sweep backstop owns it" });
+          continue;
+        }
         const released = status === "done"
           ? this.continueBlockedWork(waiterId, { blocked: meta.blocked },
-            { kind: "satisfied", receipts: [`${id} reached done — terminal wait-cascade (BR#23808)`] }, { nested: true })
+            // the machine's own satisfied vocabulary (dependencyOutcome's
+            // chain receipt — pinned by closure-sweep) + the cascade's
+            // provenance note; the waiter's proxy_check reads like the
+            // sweep's, only faster.
+            { kind: "auto_resume", receipts: receiptLines }, { nested: true })
           : this.continueBlockedWork(waiterId, { blocked: meta.blocked },
-            { kind: "dead_leg", receipts: [`${id} retired without a replacement outcome`] }, { nested: true });
+            { kind: "dead_leg", receipts: receiptLines }, { nested: true });
         if (released && status === "superseded") {
           // the card's own vocabulary for the orphaned-park release (Ray's
           // no-languish law): the retirement released the waiter whose
