@@ -4022,12 +4022,17 @@ export class KnowledgeHub {
 
   /** Return the same task to dispatch when the existing wait is resolved or
    * disproved. A closed delivery releases work for repair, never completion. */
+  /** `nested: true` — BR#23808: run the commit INSIDE a caller's already-open
+   *  transaction (the terminal wait-cascade holds the lane transaction at the
+   *  liveness-changing write). workerd's transactionSync is not reentrant, so
+   *  the nested edge commits with direct writes; the CAS fence inside covers
+   *  both entry shapes — the row snapshot is read inside this call. */
   private continueBlockedWork(id: string, evaluated: any, continuation:
     | { kind: "satisfied"; receipts: string[] }
     | { kind: "expired_coordination"; ask_id: string }
     | { kind: "auto_resume"; receipts: string[] }
     | { kind: "dead_leg"; receipts: string[] }
-    | { kind: "closed_delivery" }): boolean {
+    | { kind: "closed_delivery" }, opts?: { nested?: boolean }): boolean {
     const expiredAsk = continuation.kind === "expired_coordination" ? continuation.ask_id : undefined;
     const autoResume = continuation.kind === "auto_resume";
     const closedDelivery = continuation.kind === "closed_delivery";
@@ -4112,7 +4117,7 @@ export class KnowledgeHub {
       meta.work_revision = crypto.randomUUID();
       meta.proxy_check = { at: now, verdict: "false", detail: "Delivery PR closed unmerged; return for repair and fresh review.", receipts: closedLegs.map(leg => leg.receipt) };
     }
-    this.state.storage.transactionSync(() => {
+    const commit = () => {
       const current = this.one(`SELECT status,meta,owner FROM artefacts WHERE id=?`, id);
       if (current.status !== row.status || current.meta !== row.meta || current.owner !== row.owner) throw new Error("wait continuation changed before commit");
       if (expiredAsk) this.cancelRequest(expiredAsk, "The recovery coordination request expired. Bridge will retry the same recovery duty.", "system:coordination");
@@ -4176,8 +4181,85 @@ export class KnowledgeHub {
         this.version(id, "system:proxy-watch", "wait_continued", "Satisfied prerequisite recorded; continuation returned to the executable pool", { await_event: expected, receipts });
         this.audit("system:proxy-watch", "wait_continued", id, { await_event: expected, receipts });
       }
-    });
+    };
+    if (opts?.nested) commit();
+    else this.state.storage.transactionSync(commit);
     return true;
+  }
+
+  /** BR#23808 Leg 1 — the terminal wait-cascade. The liveness of a wait
+   *  target changes at exactly ONE place: the terminal write (done, or
+   *  superseded with/without a successor). That write now resolves every
+   *  inbound typed wait naming this card, synchronously, in the SAME
+   *  transaction — done → the BR#14544 satisfied resume (inline, no duty to
+   *  starve in an eligible:0 pool); superseded-with-successor → the waiter's
+   *  atom re-binds to the successor (one write, the wait stays live);
+   *  superseded-without-successor → the wait is conclusively false → the
+   *  dead-leg release + a park_orphaned_by_retirement audit. Invariant: a
+   *  br_done wait's target is live or the wait is resolved — enforced at the
+   *  only write that changes target liveness. Stale atoms become
+   *  unrepresentable. The proxy/liveness sweeps remain as backstops for
+   *  waiters whose guards refused the inline edge (protected execution,
+   *  train-owned, human bounds) — never as the primary resolver.
+   *  MUST be called inside the caller's open transaction (nested commits
+   *  only); every per-waiter failure is audited and skipped, never thrown —
+   *  a cascade defect must not roll back the terminal write itself. */
+  private cascadeTerminalWaits(id: string, status: "done" | "superseded", declaredSuccessor: string | null, ts: number, actor: string): void {
+    let successor: string | null = null;
+    if (status === "superseded") {
+      const target = this.one(`SELECT meta FROM artefacts WHERE id=?`, id);
+      const tm = target ? JSON.parse(String(target.meta ?? "{}")) : {};
+      const disposition = tm.delivery_disposition?.kind === "replace" ? String(tm.delivery_disposition.successor ?? "") : "";
+      successor = declaredSuccessor || disposition || (tm.superseded_by ? String(tm.superseded_by) : "") || null;
+      if (!successor) {
+        // dependencyOutcome's own successor hunt: a supersedes relation
+        // inserted by an earlier edge (e.g. the link API) is a successor.
+        const relation = this.one(`SELECT src_id FROM relations WHERE dst_id=? AND relation='supersedes' ORDER BY created_ts DESC LIMIT 1`, id);
+        successor = relation ? String(relation.src_id) : null;
+      }
+    }
+    const waiters = this.state.storage.sql.exec(
+      `SELECT id, meta FROM artefacts
+       WHERE type='task' AND status='blocked'
+         AND json_extract(meta,'$.blocked.await_event.event')='br_done'
+         AND json_extract(meta,'$.blocked.await_event.id')=?`, id,
+    ).toArray() as any[];
+    for (const w of waiters) {
+      const waiterId = String(w.id);
+      try {
+        const meta = JSON.parse(String(w.meta ?? "{}"));
+        const expected = validateAwaitEvent(meta.blocked?.await_event);
+        if (!expected || expected.event !== "br_done" || expected.id !== id) continue;
+        if (status === "superseded" && successor) {
+          // re-bind the atom to the successor — the wait stays live, now
+          // naming a target that can still fire. One write; the stale
+          // proxy verdict named the retired target and must not survive.
+          const nextMeta = { ...meta, blocked: { ...meta.blocked, await_event: { event: "br_done", id: successor }, ts, rebound_from: id } };
+          delete nextMeta.proxy_check;
+          this.state.storage.sql.exec(`UPDATE artefacts SET meta=?,updated_ts=? WHERE id=?`, JSON.stringify(nextMeta), ts, waiterId);
+          if (laneOfMeta(nextMeta)) this.saveLaneState(waiterId, nextMeta, ts);
+          this.version(waiterId, "system:hub", "wait_rebound",
+            `BR#23808 terminal cascade — ${id} superseded; the parked wait re-bound to successor ${successor} in the same transaction`, { retired: id, successor, await_event: nextMeta.blocked.await_event });
+          this.audit("system:hub", "wait_rebound", waiterId, { retired: id, successor, by: actor });
+          continue;
+        }
+        const released = status === "done"
+          ? this.continueBlockedWork(waiterId, { blocked: meta.blocked },
+            { kind: "satisfied", receipts: [`${id} reached done — terminal wait-cascade (BR#23808)`] }, { nested: true })
+          : this.continueBlockedWork(waiterId, { blocked: meta.blocked },
+            { kind: "dead_leg", receipts: [`${id} retired without a replacement outcome`] }, { nested: true });
+        if (released && status === "superseded") {
+          // the card's own vocabulary for the orphaned-park release (Ray's
+          // no-languish law): the retirement released the waiter whose
+          // target retired with no successor.
+          this.audit("system:hub", "park_orphaned_by_retirement", waiterId, { retired: id, successor: null, by: actor });
+        }
+      } catch (e) {
+        // one bad waiter must never roll back the terminal write — the
+        // sweep backstop still owns the refused edge.
+        this.audit("system:hub", "wait_cascade_skipped", waiterId, { target: id, status, error: String((e as Error).message ?? e).slice(0, 300) });
+      }
+    }
   }
 
 
@@ -10502,6 +10584,12 @@ export class KnowledgeHub {
             replacementId, id, ts,
           );
       }
+      // BR#23808 Leg 1 — the retirement write resolves every inbound br_done
+      // wait that names this card, in the same transaction: with a successor
+      // the waiters re-bind; without one the parked waiters release to the
+      // pool (park_orphaned_by_retirement) instead of waiting on a sweep
+      // that spawns duties an eligible:0 pool can never staff.
+      this.cascadeTerminalWaits(id, "superseded", replacementId || null, ts, actor);
     });
     this.audit(actor, "transition", id, { from: row.status, to: "superseded", note, ...(replacementId ? { replacement_id: replacementId } : {}) });
     this.version(id, actor, "transition", `${row.status} → superseded — ${note}`, { from: row.status, to: "superseded", note });
@@ -11871,6 +11959,14 @@ export class KnowledgeHub {
             this.state.storage.sql.exec(`DELETE FROM dispatch_health WHERE token_id=?`, body.token_id);
           }
         }
+      }
+      // BR#23808 Leg 1 — the terminal wait-cascade rides the liveness-
+      // changing write itself (same transaction): a done/superseded task
+      // resolves every inbound br_done wait that names it. The last
+      // statement of the write so the target's own bookkeeping (executor
+      // claims, reservations) is already consistent when waiters resolve.
+      if (row.type === "task" && (verdict.status === "done" || verdict.status === "superseded")) {
+        this.cascadeTerminalWaits(id, verdict.status, String(body.replacement_id ?? "") || null, ts, actor);
       }
     });
     // post-conditions on the single write path: violations are breaches (a

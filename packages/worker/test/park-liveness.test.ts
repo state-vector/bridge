@@ -181,14 +181,21 @@ describe("park liveness backstop — silenced parks (real DO)", () => {
     });
     expect(sup.status, `supersede failed: ${JSON.stringify(sup.body)}`).toBe(200);
 
-    const sweep = await livenessSweep(T2);
-    expect(sweep.body.census?.dead_released ?? 0, `census: ${JSON.stringify(sweep.body.census)}`).toBeGreaterThanOrEqual(1);
-
+    // BR#23808 Leg 1 — the retirement write IS the release: the terminal
+    // cascade resolves the inbound br_done wait in the same transaction, so
+    // the waiter never waits for the sweep (the sweep stays as backstop for
+    // guards that refuse the inline edge — protected execution, train-owned).
     const after = await taskById(id);
     expect(after.status, "a conclusively dead wait releases to the pool for re-delivery/repair").toBe("todo");
     expect(after.meta?.proxy_check?.verdict).toBe("dead_leg");
     expect(after.meta?.blocked_drained?.klass).toBe("dead-atom");
     expect((after.meta?.proxy_check?.receipts ?? []).join(" ")).toContain("retired without a replacement outcome");
+
+    // the sweep backstay stays idempotent: nothing left to release, and the
+    // already-released card is not double-processed
+    const sweep = await livenessSweep(T2);
+    expect(sweep.status, JSON.stringify(sweep.body)).toBeLessThan(500);
+    expect((await taskById(id)).status).toBe("todo");
   });
 
   it("(3) a satisfied park the TRAIN owns (awaiting-ci) is census-refused — never ripped from its owner", async () => {
