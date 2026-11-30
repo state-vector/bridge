@@ -153,6 +153,11 @@ import {
   trainBaseRedAskTitle,
   trainBaseRedAskBrief,
   trainBaseRedAskWarranted,
+  providerAccountAskTitle,
+  providerAccountAskBrief,
+  providerAccountSubkind,
+  providerAccountUrl,
+  type ProviderAccountSubkind,
   classifyBaseRedEpisodeState,
   resolveLaneOperationalState,
   type BaseRedEpisodeState,
@@ -269,7 +274,7 @@ import { decideTakeover, type TakenOverStamp } from "./takeover.ts";
 import { CompletionContractSchema, ExecutionResultSchema, DispositionRequestSchema, ReviewSubjectSchema, HumanDeliveryApprovalSchema, completionContract, mergeCompletesTask, planTaskRecovery, HumanDecisionSchema, resolveChoice, legacyOptionAction, dutyOutcome, AcceptanceCriteriaSchema, AcceptanceCriterionSchema, type AcceptanceCriterion, type AcceptanceCriteria, type CriterionVerdict, type RecoveryReason, type CurrentTaskReview } from "@bridge/contracts";
 import { DeployCoverageStateSchema, DeployObservationSchema, TrainBranchPreparationSchema, TrainExecutionHoldSchema, TrainBranchUpdateFenceSchema, TrainQueueScanSchema, TrainCarReadinessSchema, TrainLineFactsSchema, projectTrainLine, trainBaseObservedAt, repairProgressText, taskRemediation, RecoveryOwnerMergeSchema, RecoveryMergeGateSchema, recoveryRepairScope, type RecoveryRepairScope, ReviewResultSchema, parseReviewResult, askRoute, askLifecycle, isHumanDecisionAsk, requireHumanDecision, AskTemplateSchema, composeTemplateAsk, deployCoverageReceipt, type TrainLineProjection, type ReviewResult, type IndependentReviewReceipt } from "@bridge/contracts";
 import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, recoveryEpisodeKey, recoveryIsOpen, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
-import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities } from "@bridge/contracts";
+import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause } from "@bridge/contracts";
 import { continueRecoveryLineage, recoveryCauseKey } from "@bridge/contracts";
 import { StartupWaitSchema, startupWaitReason, startupProofChanged, startupPrerequisiteFingerprint, executorStartupFingerprint, type StartupWait } from "@bridge/contracts";
 import { HandoffCheckpointSchema } from "@bridge/contracts";
@@ -1568,6 +1573,16 @@ export class KnowledgeHub {
       holdTtl = await this.holdTtlSweep(now);
     } catch (e) {
       this.audit("system:scheduler", "sweep_error", "hold_ttl_sweep", { error: String((e as Error).message ?? e).slice(0, 300) });
+    }
+
+    // (F1c) BR#8821 — the provider-account incident asks: one time-sensitive
+    // For Me ask per open incident, updated (never duplicated) by repeated
+    // evidence. The ask is the incident's owner surface; resolution stays
+    // route-verified inside the terminal transaction.
+    try {
+      await this.syncProviderAccountIncidentAsks(now);
+    } catch (e) {
+      this.audit("system:scheduler", "sweep_error", "provider_account_ask_sync", { error: String((e as Error).message ?? e).slice(0, 300) });
     }
 
     // (F2) BR#18328 — the durable external-CI wait evaluator: todo cards
@@ -3564,7 +3579,7 @@ export class KnowledgeHub {
   private holdTtlMinutes(): Record<string, number> {
     const defaults: Record<string, number> = {
       startup_interrupt: 30, qualification: 120, independent_wait: 1440,
-      provider_route: 1440, unknown_operations: 2880,
+      provider_route: 1440, provider_account: 1440, unknown_operations: 2880,
     };
     try {
       const raw = JSON.parse(this.settingValue("hold_ttl_minutes", "{}") || "{}");
@@ -5719,6 +5734,35 @@ export class KnowledgeHub {
         success TEXT, trial TEXT
       );
       CREATE INDEX IF NOT EXISTS scheduler_provider_routes_host ON scheduler_provider_routes(host);
+      -- BR#8821 — one row per typed provider-account incident
+      -- (class|backend|model|config_revision: the providerIncidentRouteKey
+      -- identity). Deduplicated per provider/account and incident, NEVER per
+      -- task: every task on the same route updates the same row. Ingested
+      -- inside the terminal receipt transaction (idempotent per attempt);
+      -- resolved_at is set ONLY by an observed success proof on the exact
+      -- route — never by an answer, TTL or stale receipt.
+      CREATE TABLE IF NOT EXISTS scheduler_provider_incidents (
+        incident_key TEXT PRIMARY KEY,
+        host TEXT NOT NULL,
+        class TEXT NOT NULL,
+        backend TEXT NOT NULL,
+        model TEXT,
+        config_revision TEXT NOT NULL,
+        first_task_id TEXT NOT NULL,
+        first_attempt_id TEXT NOT NULL,
+        first_seen INTEGER NOT NULL,
+        last_task_id TEXT NOT NULL,
+        last_attempt_id TEXT NOT NULL,
+        last_seen INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        evidence TEXT NOT NULL,
+        ask_id TEXT,
+        answered_ts INTEGER,
+        resolved_at INTEGER,
+        resolved_route_key TEXT,
+        updated_ts INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS scheduler_provider_incidents_open ON scheduler_provider_incidents(backend, model, config_revision, resolved_at);
       CREATE TABLE IF NOT EXISTS execution_hosts (
         token_id TEXT PRIMARY KEY, capabilities TEXT NOT NULL, observed_ts INTEGER NOT NULL
       );
@@ -9757,11 +9801,155 @@ export class KnowledgeHub {
         ON CONFLICT(route_key) DO UPDATE SET success=excluded.success
         WHERE scheduler_provider_routes.success IS NULL
           OR json_extract(scheduler_provider_routes.success,'$.observed_at') < ?`, key, scope.host, JSON.stringify(proof), observed);
+      // BR#8821 — the ONLY incident resolution: a real dispatch just
+      // succeeded on this exact route, which proves the account works NOW.
+      this.resolveProviderAccountIncidents(scope, key, now);
     } else if (failure || isTrial) {
       this.state.storage.sql.exec(`INSERT INTO scheduler_provider_routes(route_key,host,failed_at,cooldown_until) VALUES(?,?,?,?)
         ON CONFLICT(route_key) DO UPDATE SET failed_at=MAX(scheduler_provider_routes.failed_at,excluded.failed_at),
           cooldown_until=MAX(scheduler_provider_routes.cooldown_until,excluded.cooldown_until)`,
         key, scope.host, failure ? now : 0, isTrial ? now + PROVIDER_TRIAL_BACKOFF_MS : 0);
+      // BR#8821 — a TYPED account_action cause (adapter discriminators,
+      // never prose) ingests an account incident in this same closed
+      // terminal transaction: immutable identity, deduped per
+      // provider/account and incident, idempotent per attempt.
+      if (isAccountActionCause(outcome.cause)) {
+        this.recordProviderAccountIncident(id, attempt.attempt_id, scope, outcome.cause, now);
+      }
+    }
+  }
+
+  /** BR#8821 — immutable account-incident ingest. The identity is the typed
+   *  providerIncidentRouteKey (class|backend|model|config_revision): the
+   *  reviewer's "typed dedupe identity, not substring matching". First
+   *  evidence stamps the incident; repeats update impact and sanitized
+   *  evidence only, and a resolved incident RE-OPENS on new failure
+   *  evidence (lifetime history stays in first_seen/first_attempt_id). The
+   *  per-attempt guard makes a replayed terminal receipt a no-op. */
+  private recordProviderAccountIncident(taskId: string, attemptId: string, scope: SchedulerRouteScope, cause: ProviderCause, now: number): void {
+    const key = providerIncidentRouteKey(cause, scope.config_revision);
+    const existing = this.one(`SELECT last_attempt_id, resolved_at FROM scheduler_provider_incidents WHERE incident_key=?`, key);
+    const evidence = JSON.stringify(cause);
+    this.state.storage.sql.exec(`INSERT INTO scheduler_provider_incidents
+      (incident_key,host,class,backend,model,config_revision,first_task_id,first_attempt_id,first_seen,last_task_id,last_attempt_id,last_seen,attempts,evidence,updated_ts)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+      ON CONFLICT(incident_key) DO UPDATE SET
+        last_task_id=excluded.last_task_id, last_attempt_id=excluded.last_attempt_id,
+        last_seen=excluded.last_seen, evidence=excluded.evidence, updated_ts=excluded.updated_ts,
+        resolved_at=NULL, resolved_route_key=NULL, answered_ts=NULL,
+        attempts=scheduler_provider_incidents.attempts
+          + (CASE WHEN scheduler_provider_incidents.last_attempt_id=excluded.last_attempt_id THEN 0 ELSE 1 END)`,
+      key, scope.host, cause.class, cause.backend, cause.model ?? null, scope.config_revision,
+      taskId, attemptId, now, taskId, attemptId, now, evidence, now);
+    if (!existing) {
+      this.audit("system:scheduler", "provider_account_incident_opened", "watchdog",
+        { incident_key: key, task: taskId, attempt: attemptId, host: scope.host, error_name: cause.error_name ?? null, alias: `${cause.backend}${cause.model ? `/${cause.model}` : ""}` });
+    }
+  }
+
+  /** BR#8821 — an observed managed-task success on the exact route resolves
+   *  every open incident matching the route's account identity. The open
+   *  ask is cancelled with the receipt; the incident row keeps its resolved
+   *  timestamps (immutable history, re-openable only by new evidence). */
+  private resolveProviderAccountIncidents(scope: SchedulerRouteScope, routeKey: string, now: number): void {
+    const rows = this.state.storage.sql.exec(
+      `SELECT incident_key, ask_id, backend, model FROM scheduler_provider_incidents
+       WHERE resolved_at IS NULL AND backend=? AND COALESCE(model,'')=? AND config_revision=?`,
+      scope.backend, scope.model ?? "", scope.config_revision,
+    ).toArray() as any[];
+    for (const row of rows) {
+      const incidentKey = String(row.incident_key);
+      this.state.storage.sql.exec(
+        `UPDATE scheduler_provider_incidents SET resolved_at=?, resolved_route_key=?, updated_ts=? WHERE incident_key=?`,
+        now, routeKey, now, incidentKey,
+      );
+      const alias = `${row.backend}${row.model ? `/${row.model}` : ""}`;
+      const askId = row.ask_id ? String(row.ask_id) : null;
+      if (askId) {
+        try {
+          this.cancelRequest(askId, `Resolved: a real dispatch on ${alias} succeeded — the account action is verified complete. This resolution is the observed route success, not the answer.`, "system:scheduler");
+        } catch (e) {
+          this.audit("system:scheduler", "provider_account_ask_cancel_error", "watchdog", { ask: askId, error: String((e as Error).message ?? e).slice(0, 160) });
+        }
+      }
+      this.audit("system:scheduler", "provider_account_incident_resolved", "watchdog", { incident_key: incidentKey, route_key: routeKey, alias });
+    }
+  }
+
+  /** BR#8821 — one time-sensitive For Me ask per open provider-account
+   *  incident. Dedupe: the incident's own ask_id, then the deterministic
+   *  per-alias title (open asks only) — repeated evidence UPDATES the ask
+   *  (impact, sanitized evidence, step), never mints a second one. The
+   *  decision binds the FOUNDING task (immutable incident identity); the
+   *  answer only records what Ray did — resolution stays route-verified.
+   *  Scheduler-tick sync (hub-plane rows only; no external effects). */
+  private async syncProviderAccountIncidentAsks(now: number): Promise<void> {
+    let rows: any[] = [];
+    try {
+      rows = this.state.storage.sql.exec(
+        `SELECT * FROM scheduler_provider_incidents WHERE resolved_at IS NULL ORDER BY last_seen DESC`,
+      ).toArray() as any[];
+    } catch { /* table not migrated yet */ return; }
+    for (const row of rows) {
+      const incidentKey = String(row.incident_key);
+      try {
+        const evidence = JSON.parse(String(row.evidence ?? "{}")) as ProviderCause;
+        const alias = `${row.backend}${row.model ? `/${row.model}` : ""}`;
+        const subkind = providerAccountSubkind(evidence);
+        const askTitle = providerAccountAskTitle(alias);
+        const brief = providerAccountAskBrief({
+          alias, subkind,
+          evidenceLine: evidence.evidence_line ?? (evidence.error_name ? `${evidence.error_name} — ${evidence.message}`.trim() : evidence.message ?? null),
+          url: providerAccountUrl(evidence.data),
+          attempts: Number(row.attempts ?? 1), firstSeenMs: Number(row.first_seen ?? now), lastSeenMs: Number(row.last_seen ?? now),
+        });
+        const foundingTask = String(row.first_task_id ?? "");
+        if (!/^BR#\d+$/.test(foundingTask)) continue;
+        const decision = HumanDecisionSchema.parse({
+          kind: "authority", task_id: foundingTask,
+          context: `${alias} is blocking dispatch with a typed provider account failure (${subkind.replace(/_/g, " ")}). The ${foundingTask} execution and every task on this route are held with bounded backoff.`,
+          why_human: brief.whyHuman,
+          choices: [
+            { label: brief.doneLabel, executor: "human", consequence: "Records what you did. Bridge does NOT resume dispatch from the answer: it retries the exact configured request after the backoff and resolves this incident only when a real request succeeds on the exact route.", action: "hold" },
+            { label: "Not yet — keep dispatch held", executor: "human", consequence: "The route stays on its bounded backoff; the ask re-surfaces with updated impact when new failures arrive. No dispatches attempt the route in between.", action: "hold" },
+          ],
+        });
+        const existingAskId = row.ask_id ? String(row.ask_id) : null;
+        const openAsk = (existingAskId
+          ? this.one(`SELECT id, body_md, meta, status FROM artefacts WHERE id=? AND type='question' AND status IN ('todo','in_progress','blocked')`, existingAskId)
+          : null)
+          ?? this.one(`SELECT id, body_md, meta, status FROM artefacts WHERE type='question' AND status IN ('todo','in_progress','blocked') AND title=? LIMIT 1`, askTitle);
+        if (openAsk) {
+          const em = JSON.parse(String(openAsk.meta ?? "{}"));
+          const nextAskMeta = { ...(em.ask ?? {}), route: { kind: "human_decision" }, decision, to: "human", artefact_id: foundingTask, reason: decision.why_human, options: decision.choices.map(c => c.label), provider_account_incident: incidentKey };
+          const unchanged = String(openAsk.body_md ?? "") === brief.details && JSON.stringify(em.ask?.decision) === JSON.stringify(decision);
+          if (!unchanged) {
+            this.state.storage.sql.exec(`UPDATE artefacts SET body_md=?, meta=?, updated_ts=? WHERE id=?`,
+              brief.details, JSON.stringify({ ...em, ask: nextAskMeta }), now, String(openAsk.id));
+            this.version(String(openAsk.id), "system:scheduler", "update", "Updated the provider-account incident impact and evidence.", { incident: incidentKey, alias });
+          }
+          if (existingAskId !== String(openAsk.id)) {
+            this.state.storage.sql.exec(`UPDATE scheduler_provider_incidents SET ask_id=?, updated_ts=? WHERE incident_key=?`, String(openAsk.id), now, incidentKey);
+          }
+          continue;
+        }
+        // An answered ask is a report of what Ray did — never a resolution.
+        // A fresh ask is minted only when NEW failure evidence arrived after
+        // that answer; unchanged evidence never re-asks (answer churn guard).
+        if (existingAskId) {
+          const answered = this.one(`SELECT meta FROM artefacts WHERE id=? AND status='done'`, existingAskId);
+          const answeredTs = answered ? Number((JSON.parse(String(answered.meta ?? "{}")).ask ?? {}).answered_ts ?? 0) : 0;
+          if (answeredTs && Number(row.last_seen ?? 0) <= answeredTs + 60_000) continue;
+        }
+        const created = await this.askCreate({
+          to: "human", route: { kind: "human_decision" }, question: askTitle,
+          decision, details: brief.details, artefact_id: foundingTask, urgency: "time-sensitive",
+        }, "system:scheduler");
+        this.state.storage.sql.exec(`UPDATE scheduler_provider_incidents SET ask_id=?, updated_ts=? WHERE incident_key=?`, String(created.id), now, incidentKey);
+        this.audit("system:scheduler", "provider_account_ask_opened", "watchdog", { incident_key: incidentKey, ask: String(created.id), alias, subkind });
+      } catch (e) {
+        this.audit("system:scheduler", "provider_account_ask_sync_error", "watchdog", { incident: incidentKey, error: String((e as Error).message ?? e).slice(0, 300) });
+      }
     }
   }
 
@@ -10351,7 +10539,15 @@ export class KnowledgeHub {
       && ["none", "returned"].includes(next.handoff.phase)
       && !next.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown");
     if (finalizeCurrentClaim && !coordinationStop && command.kind === "finalize" && command.outcome.kind !== "interrupted"
-      && providerRecoveryDiagnosis(command.outcome) !== "provider_route_unavailable") chargeExecutionFailure(next,command.generation);
+      && providerRecoveryDiagnosis(command.outcome) !== "provider_route_unavailable"
+      // BR#8821 budget classification: a TYPED account_action cause (the
+      // adapter's provider.auth/provider.quota discriminators) is a provider
+      // account outage, not the task's failure — charging it would burn the
+      // retry budget and escalate tiers pointlessly (a larger model on the
+      // same blocked account changes nothing). The provider_account
+      // admission hold + the deduplicated For Me incident ask own pacing
+      // instead; lifetime failure history stays immutable (untouched rows).
+      && !isAccountActionCause(command.outcome.cause)) chargeExecutionFailure(next,command.generation);
     if (begunExecutor && next.attempt) {
       const resume = meta.execution_resume;
       if (resume?.kind === "coordination_checkpoint") {
@@ -15127,6 +15323,17 @@ export class KnowledgeHub {
       // stamp the real from→to — a status change with no from/to is a silent
       // mutation as far as the replay fold is concerned (BR#3322)
       this.version(id, actor, "transition", `answered by ${actor}: ${answer.slice(0, 200)}`, { from: node.status, to: "done", answer: answer.slice(0, 200), claim_resolved: hadClaim || undefined });
+      // BR#8821 — a provider-account ask answer REPORTS what the human did;
+      // it never resolves the incident (only an observed success on the
+      // exact route does) and never lifts the route backoff. Stamped on the
+      // incident row for the churn guard: a fresh ask mints only on NEW
+      // failure evidence after this timestamp.
+      if (m.ask?.provider_account_incident) {
+        this.state.storage.sql.exec(
+          `UPDATE scheduler_provider_incidents SET answered_ts=?, updated_ts=? WHERE incident_key=? AND resolved_at IS NULL`,
+          now, now, String(m.ask.provider_account_incident),
+        );
+      }
       let taskStatus: string | undefined;
       const subject = this.one(
         `SELECT p.id AS id, p.status AS status, p.owner AS owner, p.meta AS meta FROM relations r JOIN artefacts p ON p.id = r.dst_id

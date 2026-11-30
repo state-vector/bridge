@@ -9,6 +9,7 @@
 
 import type { AwaitEvent } from "./closure";
 import { DeployCoverageStateSchema, isAwaitingMerge, mergePhaseOf, mergeCompletesTask, checkObligationKey, askLifecycle, isHumanDecisionAsk } from "@bridge/contracts";
+import type { ProviderCause } from "@bridge/contracts";
 import type {
   BaseRedPhase,
   BaseRedResolution,
@@ -4395,6 +4396,88 @@ export function trainBaseRedAskBrief(
           `No resolution yet — keep digging on the fix card`,
         ];
   return { details, options };
+}
+
+/** BR#8821 — the human-facing sub-kind of a TYPED account_action provider
+ *  cause. The adapter's errorName discriminates first (provider.auth /
+ *  provider.quota); only a typed quota cause is subdivided by the sanitized
+ *  provider message/data into credit vs fixed-window. Prose NEVER
+ *  classifies: a generic 429/no-deployments string is a rate_limit/
+ *  route_unavailable class and never reaches an owner ask — presenting
+ *  those as "buying credits will help" is exactly the failure Ray banned
+ *  (the BR#19101 live sample was generic provider.rate-limit, not billing). */
+export type ProviderAccountSubkind = "insufficient_credit" | "quota_window" | "authentication" | "account_action";
+export function providerAccountSubkind(cause: Pick<ProviderCause, "error_name" | "message" | "data">): ProviderAccountSubkind {
+  if (cause.error_name === "provider.auth") return "authentication";
+  if (cause.error_name === "provider.quota") {
+    const text = `${typeof cause.message === "string" ? cause.message : ""} ${typeof cause.data === "string" ? cause.data : ""}`.toLowerCase();
+    return /(insufficient|credit|balance|payment|billing|top.?up|402)/.test(text) ? "insufficient_credit" : "quota_window";
+  }
+  return "account_action";
+}
+
+/** The direct billing/quota URL from the redacted structured provider data —
+ *  providers ship console/billing links in error payloads (the OpenRouter
+ *  402 class). Exact string values of already-secret-redacted evidence,
+ *  matched against a billing/console vocabulary; never synthesized from a
+ *  provider name (BR#4252: no hub model catalog). */
+export function providerAccountUrl(data: unknown, depth = 0): string | null {
+  if (depth > 4 || data == null) return null;
+  if (typeof data === "string") {
+    return /^https:\/\/[^\s"'<>]+$/.test(data) && /(billing|credits?|top.?up|payment|console|settings|keys?|usage|quota|limit)/i.test(data) ? data : null;
+  }
+  if (Array.isArray(data)) { for (const value of data) { const found = providerAccountUrl(value, depth + 1); if (found) return found; } return null; }
+  if (typeof data === "object") { for (const value of Object.values(data as Record<string, unknown>)) { const found = providerAccountUrl(value, depth + 1); if (found) return found; } }
+  return null;
+}
+
+/** Deterministic per provider/account (never per task, never per evidence
+ *  burst): the ask dedupe title. Two different sub-kinds on the same alias
+ *  are one account episode — they UPDATE the same ask, never mint a second. */
+export function providerAccountAskTitle(alias: string): string {
+  return `Provider account action required for ${alias} — can you fix the account so blocked dispatch resumes?`;
+}
+
+/** The For Me ask body: impact, sanitized evidence, the exact alias, the
+ *  direct URL when the evidence carried one, and the one human step. The
+ *  answer only records what the human did; Bridge re-verifies the exact
+ *  configured route and resolves the incident on observed success. */
+export function providerAccountAskBrief(input: {
+  alias: string;
+  subkind: ProviderAccountSubkind;
+  evidenceLine: string | null;
+  url: string | null;
+  attempts: number;
+  firstSeenMs: number;
+  lastSeenMs: number;
+}): { details: string; whyHuman: string; actionStep: string; doneLabel: string } {
+  const step = {
+    insufficient_credit: `Top up this account's credit balance${input.url ? ` — ${input.url}` : ` (the provider console for ${input.alias})`}. This is confirmed insufficient credit, not a transient failure.`,
+    quota_window: `Wait for the fixed-window quota to reset, or raise the plan/limits if the provider allows it${input.url ? ` — ${input.url}` : ""}. The provider reported an exhausted quota on this account.`,
+    authentication: `Restore the credential the gateway runs with for this exact account${input.url ? ` (keys/settings: ${input.url})` : ""} — the provider rejected the current one.`,
+    account_action: `Check the provider console for ${input.alias} and complete whatever account action it names${input.url ? ` — ${input.url}` : ""}.`,
+  }[input.subkind];
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const details = [
+    `Dispatch is blocked: the **${input.alias}** provider account needs action only you can take.`,
+    ``,
+    `**What happened (sanitized gateway evidence, typed by the provider adapter):**`,
+    `- Class: account action (${input.subkind.replace(/_/g, " ")})`,
+    `- ${input.evidenceLine ? `Evidence: ${input.evidenceLine}` : `Evidence line unavailable this pass (see the incident audit)`}`,
+    `- Failed dispatches observed on this account/route: **${input.attempts}** (first ${iso(input.firstSeenMs)}, latest ${iso(input.lastSeenMs)})`,
+    input.url ? `- Direct billing/quota page: ${input.url}` : `- No billing URL was present in the provider's own error payload.`,
+    ``,
+    `**Your one action:** ${step}`,
+    ``,
+    `**What Bridge does:** dispatch on this route is held with a bounded backoff, then retries the exact configured request. Your answer here only records what you did — it does not resume dispatch, and this incident resolves only when Bridge observes a real request succeed on the exact route. If the account is still blocked, the ask re-surfaces with updated impact; nothing re-asks while evidence is unchanged. Generic rate limits and route outages never produce this ask — Bridge owns their backoff itself.`,
+  ].join("\n");
+  const whyHuman = `Only you hold the ${input.alias} provider account: Bridge cannot top up credit, change plans or fix credentials, and no retry can. Bridge verifies the exact configured route itself once you act — the answer never authorises anything.`;
+  const doneLabel = input.subkind === "authentication"
+    ? `Done — credential restored on ${input.alias}`
+    : input.subkind === "quota_window"
+      ? `Done — quota window reset / plan raised on ${input.alias}`
+      : `Done — account fixed / topped up (${input.alias})`;
+  return { details, whyHuman, actionStep: step, doneLabel };
 }
 
 /** 2026-11-03 Ray ruling (BR#5631, from the BR#5626 escalation): the

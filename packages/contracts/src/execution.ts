@@ -29,6 +29,12 @@ export const EXECUTION_BUDGET_DECAY_MS = 6 * 3_600_000;
  *  retries at most once per window. */
 export const EXECUTION_PROVIDER_ROUTE_DECAY_MS = 24 * 3_600_000;
 export const EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS = 48 * 3_600_000;
+/** BR#8821 — the typed account_action incident window. Much shorter than
+ *  route decay: the incident's For Me ask fires immediately, and once this
+ *  quiet window lapses ONE fresh dispatch of the exact configured request is
+ *  the verification probe. Its observed success (never a human answer, a TTL
+ *  or a stale receipt) is the only incident resolution. */
+export const EXECUTION_PROVIDER_ACCOUNT_DECAY_MS = 30 * 60_000;
 const text = z.string().min(1).max(4000);
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/);
 export const ReasoningTierSchema = z.enum(["small", "medium", "large"]);
@@ -1089,7 +1095,7 @@ export function executionNeedsRecoveryPermit(state: ExecutionState, revision: st
 /** Intrinsic attempt fences precede gateway availability. A compatible
  * gateway alone cannot clear any of these conditions. */
 export function executionAdmissionHold(state: ExecutionState | undefined, revision: string, now = Date.now()):
-  "writer_not_quiescent" | "unknown_operations" | "provider_route" | "retry_budget" | "startup_interrupt" | null {
+  "writer_not_quiescent" | "unknown_operations" | "provider_route" | "provider_account" | "retry_budget" | "startup_interrupt" | null {
   if (!state) return null;
   if (state.attempt && state.attempt.phase !== "quiesced") return "writer_not_quiescent";
   // BR#23808 — unresolved operations fence RECENT activity only: past the
@@ -1109,6 +1115,17 @@ export function executionAdmissionHold(state: ExecutionState | undefined, revisi
     if (state.startup_interrupt && now < state.startup_interrupt.backoff_until) return "startup_interrupt";
     return null;
   }
+  // BR#8821 — a TYPED account_action cause (the adapter's provider.auth /
+  // provider.quota discriminators, never a prose string) blocks dispatch on
+  // the account incident window while the deduplicated For Me ask carries
+  // the owner surface. The charge is exempt (chargeExecutionFailure call
+  // site): burning the task's retry budget on a provider account outage
+  // would escalate tiers pointlessly — a larger model on the same account
+  // changes nothing. Past the window one fresh dispatch of the exact
+  // configured request is the probe; its success resolves the incident.
+  if (attempt && terminal && terminalMatches
+    && isAccountActionCause(terminal.outcome.cause)
+    && now - lastExecutionActivity(state) < EXECUTION_PROVIDER_ACCOUNT_DECAY_MS) return "provider_account";
   if (attempt && terminal && terminalMatches
     && !(state.retry_strategy?.task_revision === revision && attempt.generation < state.retry_strategy.first_generation)
     && providerRecoveryDiagnosis(terminal.outcome) === "provider_route_unavailable"
