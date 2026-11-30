@@ -119,6 +119,7 @@ import {
   trainLegLanded,
   trainLegsRemaining,
   trainLegsUnresolved,
+  trainWaitEpochExpired,
   ownLegsCoverAwait,
   trainCardMatchesLane,
   trainOnlyAwait,

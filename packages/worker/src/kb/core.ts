@@ -3205,6 +3205,26 @@ export function trainLegsUnresolved(meta: any, repo?: string, base?: string, now
   return trainLegs(meta).filter((l) => (!repo || l.repo === repo) && (!base || String(l.base ?? "main") === base) && !trainLegResolved(meta, l, now));
 }
 
+/** BR#23902 — epoch-scoped wait expiry, the closed-union extension of the
+ *  typed merge-train wait lifecycle. A train wait owns a card's exit only
+ *  while the train EPOCH it references exists: the card queued/awaiting-ci/
+ *  conflicting on legs the train can still act on. BR#22592's resolved-leg
+ *  law reaps exactly the receipt-settled/dead legs from the derived queue —
+ *  so when EVERY leg is resolved, the epoch the wait references no longer
+ *  exists: the train merged (or buried) the work and can never act on this
+ *  wait again. Holding the card under "the train owns the exit" past that
+ *  point is the permanent-park class (specimen BR#19051: in_progress
+ *  awaiting-ci, PR merged ebcfdc7cd 2026-11-23, the train dozens of merges
+ *  past the epoch, every documented resolution path exhausted). Pure and
+ *  board-local: no GitHub, no lane I/O. */
+export function trainWaitEpochExpired(meta: any, now: number = Date.now()): boolean {
+  const mt = meta?.merge_train ?? {};
+  if (!["queued", "awaiting-ci", "conflicting"].includes(String(mt.state ?? ""))) return false;
+  const legs = trainLegs(meta);
+  if (!legs.length) return false;
+  return trainLegsUnresolved(meta, undefined, undefined, now).length === 0;
+}
+
 /** Does this queued card ride the given repo's lane? True when at least one
  *  of its UNLANDED legs belongs to that repo — and, when `base` is given,
  *  to that lane's base (BR#4977). (BR#3659: replaces the old lane filter
