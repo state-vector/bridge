@@ -216,6 +216,27 @@ pub enum Admission {
     Ready,
     Held { reason: String },
 }
+/// BR#24197 — one stamp per reconcile pass, folded into the status and
+/// updated DURING the pass: while a pass crawls (minutes on a crowded
+/// workspace), `status.json` names the in-flight crawl — batch, records
+/// visited so far, per-record faults skipped — so a slow pass reads as
+/// ALIVE work, never as a silent gap. `running=false` remains on the
+/// status after measure as the last pass's summary.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PassProgress {
+    /// pass start (epoch ms)
+    pub started_at: u64,
+    /// batch size chosen for this pass (fair vs pressure)
+    pub batch: usize,
+    /// records visited so far this pass
+    pub visited: usize,
+    /// records skipped with a noted fault this pass
+    pub skipped_faults: usize,
+    /// last stamp update (epoch ms)
+    pub updated_at: u64,
+    /// true between pass start and the measure that closes it
+    pub running: bool,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     pub observed_at: u64, pub last_reconciled_at: u64,
@@ -253,6 +274,19 @@ pub struct Status {
     /// `None` = the configured budget is in force.
     #[serde(default)]
     pub escalation: Option<BudgetEscalation>,
+    /// BR#24197 — consecutive full passes in which the FLOOR leg held
+    /// (`available < floor`) and free space did not rise materially: the
+    /// budget leg already had the BR#6992 `stall_passes` proof, but a
+    /// floor-held wedge (ladder erroring while the volume stays under its
+    /// floor) had NO counter and never wedged or alarmed. Reaching
+    /// `STALL_PASSES` feeds the same wedge verdict.
+    #[serde(default)]
+    pub floor_stall_passes: u32,
+    /// BR#24197 — the live/last reconcile pass crawl stamp (see
+    /// `PassProgress`): the pass is visible while it runs, not only in its
+    /// end-of-pass log line.
+    #[serde(default)]
+    pub pass_progress: Option<PassProgress>,
 }
 
 /// BR#6992 — the self-reverting budget escalation. A proven absorbing
@@ -302,7 +336,17 @@ impl BudgetEscalation {
 }
 
 #[derive(Clone)]
-pub(super) struct Owner { cfg: DispatchConfig, ledger: PathBuf, allocations: PathBuf }
+pub(super) struct Owner { cfg: DispatchConfig, ledger: PathBuf, allocations: PathBuf,
+    /// BR#24197 — per-record faults met DURING the current reconcile pass
+    /// (listing, lock, re-read, measure refresh): reconcile clears the cell
+    /// at pass start and pushes as it goes; measure drains and merges the
+    /// head into the status census so a record that cannot be parsed counts
+    /// as errored (it can never advance the ladder) instead of aborting the
+    /// pass that reconciles every OTHER record.
+    pending_faults: std::sync::Mutex<Vec<(String, String)>>,
+    /// BR#24197 — the crawl stamp for the CURRENT/last pass; reconcile owns
+    /// it, measure folds it into the final status.
+    pending_progress: std::sync::Mutex<Option<PassProgress>> }
 
 /// A preparation holds its exact resource lock until launch intent is durable.
 /// The persistent InUse state then protects it across controller/worker swaps.
@@ -373,7 +417,7 @@ impl Owner {
         // degrades to the pre-reserve behaviour.
         journal::ensure_reserve(&gateway_pipeline::root(&cfg)?);
         journal::ensure_reserve(Path::new(&cfg.workdir));
-        Ok(Self { cfg, ledger, allocations })
+        Ok(Self { cfg, ledger, allocations, pending_faults: std::sync::Mutex::new(Vec::new()), pending_progress: std::sync::Mutex::new(None) })
     }
     fn file(&self, id: &str) -> PathBuf { self.ledger.join(format!("{id}.json")) }
     fn archive_file(&self,id:&str)->PathBuf {self.ledger.join("archive").join(format!("{id}.json"))}
@@ -406,13 +450,48 @@ impl Owner {
         } else {journal::write_file(&self.file(&record.id), &serde_json::to_vec(record).map_err(|e| e.to_string())?)}
     }
     fn records(&self) -> Result<Vec<Resource>, String> {
-        let mut result = Vec::new();
+        // BR#24197 — strict listing kept for callers that genuinely need
+        // every record parseable (report, tests); the reconcile/measure
+        // passes use `records_with_faults` instead: one unreadable record
+        // must never abort the pass that reconciles every OTHER record.
+        let (records, faults) = self.records_with_faults()?;
+        if let Some((id, error)) = faults.first() { return Err(format!("record {id}: {error}")); }
+        Ok(records)
+    }
+    /// BR#24197 — the Dec-1 "dead again" root fix, listing half. `records()`
+    /// demoted ONE truncated/foreign record file into a whole-listing abort,
+    /// and the abort killed BOTH status writers on the same tick — the pass
+    /// (`reconcile`) and the sampler (`refresh_admission`) — so status.json
+    /// aged out, admission flipped Held ("owner is measuring"), dispatch
+    /// fenced and the workspace read dead while every other record was
+    /// perfectly visitable. Listing now demotes per-record read faults to
+    /// (records, faults); the pass paths skip the record and surface the
+    /// fault on the status.
+    fn records_with_faults(&self) -> Result<(Vec<Resource>, Vec<(String, String)>), String> {
+        let mut records = Vec::new();
+        let mut faults: Vec<(String, String)> = Vec::new();
         for entry in fs::read_dir(&self.ledger).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
+            let path = match entry { Ok(entry) => entry.path(), Err(error) => { faults.push(("<readdir>".into(), error.to_string())); continue; } };
             if path.extension().and_then(|e| e.to_str()) != Some("json") || path.file_stem().and_then(|e| e.to_str()) == Some("status") { continue; }
-            result.push(self.read(path.file_stem().and_then(|p| p.to_str()).ok_or("workspace filename invalid")?)?);
+            let Some(id) = path.file_stem().and_then(|p| p.to_str()).map(str::to_owned) else { faults.push(("<unnamed>".into(), "workspace filename invalid".into())); continue; };
+            match self.read(&id) {
+                Ok(record) => records.push(record),
+                Err(error) => faults.push((id, error)),
+            }
         }
-        Ok(result)
+        Ok((records, faults))
+    }
+    /// BR#24197 — note a per-record pass fault into the pass cell; the pass
+    /// continues, the fault surfaces on the status census at measure.
+    fn note_pass_fault(&self, id: &str, error: String) {
+        if let Ok(mut cell) = self.pending_faults.lock() { cell.push((id.to_string(), error)); }
+    }
+    /// BR#24197 — drain the pass cell (faults + crawl stamp). measure calls
+    /// this once; the cell starts each pass empty (reconcile clears it).
+    fn drain_pass_cell(&self) -> (Vec<(String, String)>, Option<PassProgress>) {
+        let faults = self.pending_faults.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        let progress = self.pending_progress.lock().ok().and_then(|mut c| c.clone());
+        (faults, progress)
     }
     pub fn status(&self) -> Result<Status, String> {
         serde_json::from_slice(&fs::read(self.ledger.join("status.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
@@ -623,7 +702,21 @@ impl Owner {
         if let Err(error) = legacy::adopt(self) {
             if !journal::is_storage_full(&error) { return Err(error); }
         }
-        let mut records = self.records()?;
+        // BR#24197 — the listing is fault-tolerant per record: one unreadable
+        // record (truncated/foreign file, permission fault) is demoted to a
+        // pass fault and skipped; the pass reconciles every OTHER record. The
+        // strict `records()` abort here was the Dec-1 "dead again" class: the
+        // abort killed the pass AND (same corrupt file) the sampler, so both
+        // status writers died, the proof aged out and dispatch fenced while
+        // every visitable record sat untouched.
+        let (mut records, listing_faults) = self.records_with_faults()?;
+        {
+            let mut cell = self.pending_faults.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            cell.clear();
+            cell.extend(listing_faults.iter().cloned());
+            let mut progress_cell = self.pending_progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *progress_cell = None;
+        }
         // BR#22634 — the fair LRU keys on CHECKED age, and a never-visited
         // record has no age: checked_at=0 sorted FIRST, so live dispatch's
         // fresh turnover (measured on the gateway: ~22 new records/hour vs
@@ -670,6 +763,15 @@ impl Owner {
         // protected tickets — the currently dispatched task — are excluded
         // above regardless of order).
         if batch == PRESSURE_BATCH { records.sort_by_key(|record| record.retained_value.is_some()); }
+        // BR#24197 — the pass is now VISIBLE: the crawl stamp goes into the
+        // cell (measure folds the closed stamp into the final status) and
+        // live into status.json (running=true) so `workspaces status` names
+        // the in-flight pass instead of reading as a silent gap, plus one
+        // first-hand begin line in the dispatch log.
+        let mut progress = PassProgress { started_at: now_ms(), batch, visited: 0, skipped_faults: listing_faults.len(), updated_at: now_ms(), running: true };
+        *self.pending_progress.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress.clone());
+        self.stamp_progress(&progress);
+        crate::logging::emit("dispatch", "workspace", &format!("reconcile pass begin: {} record(s), batch {batch}, {} listing fault(s) skipped", records.len(), listing_faults.len()));
         for old in &records {
             if matches!(old.phase, Phase::Removed { .. }) || old.retry_at > now_ms() { continue; }
             let ticket = match &old.phase { Phase::InUse { owner } | Phase::Released { owner } | Phase::Preserving { owner, .. } => Some(owner.ticket()), _ => None };
@@ -682,11 +784,28 @@ impl Owner {
             let locked = match self.lock(&old.id) {
                 Ok(lock) => lock,
                 Err(error) if journal::is_storage_full(&error) => continue,
-                Err(error) => return Err(error),
+                // BR#24197 — any other lock fault is a THIS-record fault, not
+                // a pass abort: note it into the census, skip the record, the
+                // rest of the batch proceeds.
+                Err(error) => { progress.skipped_faults += 1; self.note_pass_fault(&old.id, format!("lock: {error}")); continue; }
             };
             let Some(_lock) = locked else { continue; };
-            let mut record = self.read(&old.id)?;
+            // BR#24197 — the record can change between listing and this
+            // re-read under the lock (recycled pathname, manual edit, new
+            // corruption); a single re-read fault used to abort the whole
+            // pass mid-crawl — the second half of the Dec-1 abort class.
+            let mut record = match self.read(&old.id) {
+                Ok(record) => record,
+                Err(error) => { progress.skipped_faults += 1; self.note_pass_fault(&old.id, format!("read under lock: {error}")); continue; }
+            };
             visited += 1;
+            // BR#24197 — live crawl stamp per visit: cheap (one small status
+            // write) against the per-record du, and it is what makes a
+            // minutes-long pass legible while it runs.
+            progress.visited = visited;
+            progress.updated_at = now_ms();
+            *self.pending_progress.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress.clone());
+            self.stamp_progress(&progress);
             record.checked_at = now_ms();
             let result = self.advance(&mut record);
             match result {
@@ -705,6 +824,11 @@ impl Owner {
             // just errors exactly as before).
             self.refill_reserve();
         }
+        // BR#24197 — close the crawl stamp; measure folds the closed stamp
+        // into the final status it writes.
+        progress.running = false;
+        progress.updated_at = now_ms();
+        *self.pending_progress.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress.clone());
         let status = self.measure()?;
         if let Some(error) = first_save_error {
             // The pass advanced and the status is fresh; the failure is
@@ -1286,7 +1410,15 @@ impl Owner {
     /// `ESCALATION_MARGIN`/`MATERIAL_FALL` consts via the
     /// `measure_with_limits` wrapper.
     fn measure_with_limits_bounded(&self, budget_bytes: u64, floor: u64, margin: u64, material_fall: u64) -> Result<Status, String> {
-        let records = self.records()?;
+        // BR#24197 — the listing is per-record fault-tolerant (same law as
+        // reconcile) and the pass cell is drained here: faults met during the
+        // reconcile pass (listing, lock, re-read) merge into THIS census so
+        // `retained`, `error_head` and the wedge math count unreadable
+        // records — a record that cannot be parsed can never advance the
+        // ladder, so counting it as errored is the truthful census.
+        let (records, listing_faults) = self.records_with_faults()?;
+        let (mut census_faults, pass_progress) = self.drain_pass_cell();
+        census_faults.extend(listing_faults);
         let mut measured = HashMap::new();
         let mut positions = Vec::new();
         // BR#14739 — bytes in ERRORED resources are PRESERVED (retention rules
@@ -1315,12 +1447,23 @@ impl Owner {
                 positions.push(path);
             }
             if record.observed_bytes != bytes {
-                if let Some(_lock) = self.lock(&record.id)? {
-                    let mut current = self.read(&record.id)?;
-                    if !matches!(current.phase, Phase::Removed { .. }) && current.observed_bytes != bytes {
-                        current.observed_bytes = bytes;
-                        self.save(&current)?;
-                    }
+                // BR#24197 — the byte-refresh is per-record best effort: one
+                // record that cannot be locked/re-read here skips ONLY its
+                // journal refresh (its du bytes still count in the totals);
+                // the `?`s used to abort the whole measure — and with it the
+                // admission re-proof and the pass — on a single record.
+                match self.lock(&record.id) {
+                    Ok(Some(_lock)) => match self.read(&record.id) {
+                        Ok(mut current) => {
+                            if !matches!(current.phase, Phase::Removed { .. }) && current.observed_bytes != bytes {
+                                current.observed_bytes = bytes;
+                                self.save(&current)?;
+                            }
+                        },
+                        Err(error) => census_faults.push((record.id.clone(), format!("measure refresh: {error}"))),
+                    },
+                    Ok(None) => {},
+                    Err(error) => census_faults.push((record.id.clone(), format!("measure refresh lock: {error}"))),
                 }
             }
         }
@@ -1372,7 +1515,6 @@ impl Owner {
         // being repaid.
         let previous = self.status().ok();
         let pending = records.iter().filter(|r| !matches!(r.phase, Phase::InUse { .. } | Phase::Removed { .. } | Phase::Cached { .. })).count();
-        let retained = records.iter().filter(|r| r.error.is_some()).count();
         // BR#23913 — MATERIAL-FALL: a fall resets the proof only when it
         // repays the budget leg for real — the admissible total dropped
         // below the EFFECTIVE (escalated) budget (the hold actually
@@ -1392,6 +1534,20 @@ impl Owner {
             && admissible_bytes >= budget_bytes
             && !material_fell);
         let stall_passes = match (&previous, stalled) { (Some(p), true) => p.stall_passes.saturating_add(1), _ => 0 };
+        // BR#24197 — the FLOOR-leg half of the same proof. The budget leg had
+        // the BR#6992 stall counter, but a floor-held hold (`available <
+        // floor`) had NO zero-progress detector: a ladder that errors every
+        // visit while the volume stays under its floor holds admission
+        // forever with nothing counting, nothing wedging and nothing
+        // alarming — the pass looks "reclamation continues" while zero bytes
+        // can ever free. Same law as the budget leg: a pass counts only when
+        // the floor leg held AND free space did not rise at all (statvfs is
+        // exact — any rise is real reclaim/external progress and resets the
+        // proof), and reaching `STALL_PASSES` feeds the wedge verdict.
+        let prev_available = previous.as_ref().map(|p| p.available_bytes);
+        let floor_stalled = available_bytes < floor
+            && prev_available.is_some_and(|prev| prev < floor && available_bytes <= prev);
+        let floor_stall_passes = match (&previous, floor_stalled) { (Some(p), true) => p.floor_stall_passes.saturating_add(1), _ => 0 };
         // BR#6992 — the self-reverting budget escalation (see BudgetEscalation):
         // carry a still-valid one, drop it when the config changed or the
         // overage it relieved has cleared, grant/bump one only on proven stall
@@ -1436,7 +1592,10 @@ impl Owner {
         let effective_budget = escalation.as_ref().map(|e| e.to_bytes).unwrap_or(budget_bytes);
         let admission = if admissible_bytes >= effective_budget || available_bytes < floor {
             let note = escalation.as_ref().map(|e| e.note()).unwrap_or_default();
-            Admission::Held { reason: format!("workspace disk budget: {} bytes owned ({} preserved in errored/retained resources, {} admissible), {} cache, {} retained evidence, {} budget{}, {} available; reclamation continues", managed_bytes, preserved_bytes, managed_bytes.saturating_sub(preserved_bytes), cache_bytes, evidence_bytes, effective_budget, note, available_bytes) }
+            // BR#24197 — the floor value (and which leg is holding) is IN the
+            // reason: a floor-held hold must be diagnosable from the reason
+            // string alone, first-hand.
+            Admission::Held { reason: format!("workspace disk budget: {} bytes owned ({} preserved in errored/retained resources, {} admissible), {} cache, {} retained evidence, {} budget{}, {} available, {} floor{}; reclamation continues", managed_bytes, preserved_bytes, managed_bytes.saturating_sub(preserved_bytes), cache_bytes, evidence_bytes, effective_budget, note, available_bytes, floor, if available_bytes < floor { " — FLOOR LEG: free space below floor" } else { "" }) }
         } else { Admission::Ready };
         // BR#14716 — the silent wedge: `retained == resources` (EVERY record
         // errored) with a held admission means the reclaim ladder cannot
@@ -1454,16 +1613,26 @@ impl Owner {
         // byte-identical for hours.
         let errors: Vec<(String, String)> = records.iter().filter(|r| r.error.is_some())
             .map(|r| (r.id.clone(), r.error.clone().unwrap_or_default())).collect();
+        // BR#24197 — the census totals include per-record faults: a record
+        // that cannot be listed/parsed is an errored record for every
+        // purpose (retained count, wedge math, error head); it simply cannot
+        // appear as a classified row.
+        let faulted = census_faults.len();
+        let total_records = records.len() + faulted;
+        let errored = errors.len() + faulted;
         let wedge = matches!(admission, Admission::Held { .. })
-            && ((!errors.is_empty() && errors.len() == records.len())
-                || stall_passes >= STALL_PASSES);
+            && ((errored > 0 && errored == total_records)
+                || stall_passes >= STALL_PASSES
+                || floor_stall_passes >= STALL_PASSES);
         let status = Status { observed_at: now_ms(), last_reconciled_at: now_ms(), managed_bytes, cache_bytes, evidence_bytes,
             reclaimed_bytes,
-            resources: records.len(), pending, retained, budget_bytes, available_bytes, admission,
+            resources: total_records, pending, retained: errored, budget_bytes, available_bytes, admission,
             wedge: wedge.then_some(()),
-            error_head: errors.into_iter().take(10).collect(),
+            error_head: errors.into_iter().chain(census_faults).take(10).collect(),
             admissible_bytes: Some(admissible_bytes),
-            preserved_bytes, stall_passes, escalation };
+            preserved_bytes, stall_passes, escalation,
+            floor_stall_passes,
+            pass_progress: pass_progress.map(|mut p| { p.running = false; p.updated_at = now_ms(); p }) };
         self.write_status(&status)?;
         // BR#22634 — refill the journal recovery reserves while the volume
         // is healthy (comfortably above the floor): a drained reserve is
@@ -1495,6 +1664,20 @@ impl Owner {
             std::thread::sleep(Duration::from_millis(50));
         }
         journal::write_file(&self.ledger.join("status.json"), &bytes)
+    }
+    /// BR#24197 — best-effort LIVE crawl stamp: merges ONLY the
+    /// pass_progress field into the CURRENT status proof, inside the same
+    /// status lock the sampler writes through, so the sampler's freshness
+    /// and admission fields are never clobbered and the two writers stay
+    /// exclusive. Best effort by contract: a lock/stat/read miss just skips
+    /// the stamp — the pass never blocks on visibility.
+    fn stamp_progress(&self, progress: &PassProgress) {
+        let Ok(_guard) = self.lock("status") else { return };
+        let Ok(bytes) = fs::read(self.ledger.join("status.json")) else { return };
+        let Ok(mut status) = serde_json::from_slice::<Status>(&bytes) else { return };
+        status.pass_progress = Some(progress.clone());
+        let Ok(stamped) = serde_json::to_vec(&status) else { return };
+        let _ = journal::write_file(&self.ledger.join("status.json"), &stamped);
     }
     /// BR#24029 — opportunistic reserve refill whenever the fill can
     /// actually succeed (`available >= reserve`). measure() refills at the
@@ -1547,18 +1730,28 @@ impl Owner {
         } else { Admission::Ready };
         // The record counters are re-derived cheaply from the journalled
         // records; byte totals stay as last fully measured.
-        let records = self.records()?;
+        // BR#24197 — the listing is per-record fault-tolerant here TOO: the
+        // sampler is the second status writer, and one corrupt record used
+        // to kill it on the same tick it killed the pass — both writers
+        // dying together is exactly why the proof aged out and dispatch
+        // fenced (the Dec-1 "dead again" class). A faulted record counts as
+        // errored in the census; admission still re-proofs.
+        let (records, listing_faults) = self.records_with_faults()?;
+        let faulted = listing_faults.len();
         let errors: Vec<(String, String)> = records.iter().filter(|r| r.error.is_some())
             .map(|r| (r.id.clone(), r.error.clone().unwrap_or_default())).collect();
-        status.resources = records.len();
+        status.resources = records.len() + faulted;
         status.pending = records.iter().filter(|r| !matches!(r.phase, Phase::InUse { .. } | Phase::Removed { .. } | Phase::Cached { .. })).count();
-        status.retained = errors.len();
+        status.retained = errors.len() + faulted;
         // BR#6992 — the zero-progress wedge verdict generalizes here too
         // (stall passes are carried from the full pass; the sampler never
-        // advances the ladder, so it never counts stalls).
+        // advances the ladder, so it never counts stalls). BR#24197 — the
+        // floor-leg proof and per-record faults feed the same verdict.
         status.wedge = (matches!(status.admission, Admission::Held { .. })
-            && ((!errors.is_empty() && errors.len() == records.len()) || status.stall_passes >= STALL_PASSES)).then_some(());
-        status.error_head = errors.into_iter().take(10).collect();
+            && ((errors.len() + faulted > 0 && errors.len() + faulted == records.len() + faulted)
+                || status.stall_passes >= STALL_PASSES
+                || status.floor_stall_passes >= STALL_PASSES)).then_some(());
+        status.error_head = errors.into_iter().chain(listing_faults).take(10).collect();
         status.observed_at = now_ms();
         self.write_status(&status)?;
         Ok(status)

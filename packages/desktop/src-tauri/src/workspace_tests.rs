@@ -28,7 +28,8 @@ impl Sandbox {
         let cfg = self.cfg();
         let ledger = self.0.join("journal"); let allocations = self.0.join("disk/workspaces");
         fs::create_dir_all(&ledger).unwrap(); fs::create_dir_all(&allocations).unwrap();
-        Owner { cfg, ledger, allocations: allocations.canonicalize().unwrap() }
+        Owner { cfg, ledger, allocations: allocations.canonicalize().unwrap(),
+            pending_faults: std::sync::Mutex::new(Vec::new()), pending_progress: std::sync::Mutex::new(None) }
     }
 }
 impl Drop for Sandbox {
@@ -1556,4 +1557,68 @@ fn the_mid_pass_refill_restores_a_drawn_reserve() {
     { let f=fs::OpenOptions::new().write(true).open(&workdir_reserve).unwrap(); f.set_len(0).unwrap(); }
     owner.refill_reserve();
     assert!(fs::metadata(&workdir_reserve).unwrap().len()>=super::super::attempt_journal::reserve_bytes(),"freed bytes return the reserve within the same pass");
+}
+
+// BR#24197 — the Dec-1 "dead again" root fix. One unreadable record file
+// used to abort `records()`, which killed BOTH status writers on the same
+// tick (the reconcile pass AND the admission sampler), so the proof aged
+// out, admission flipped Held and dispatch fenced while every other record
+// was visitable. The pass is now per-record fault-tolerant, the crawl is
+// visible while it runs, and the floor leg has the same zero-progress
+// stall proof the budget leg got in BR#6992.
+
+fn br24197_legacy_record(owner:&Owner,n:u64) -> String {
+    let root=PathBuf::from(&owner.cfg.workdir).join(format!("br24197-ok-{n}"));fs::create_dir_all(&root).unwrap();
+    let id=legacy::allocation_id("legacy",&root).unwrap();
+    owner.save(&Resource {version:1,id:id.clone(),location:Location::Legacy {root:root.clone(),task:Some("BR#123".into())},phase:Phase::LegacyUnproved,observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+    id
+}
+
+#[test]
+fn one_unreadable_record_is_a_pass_fault_not_a_pass_abort() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let ok0=br24197_legacy_record(&owner,0);let _ok1=br24197_legacy_record(&owner,1);
+    let corrupt_id="br24197-corrupt";
+    fs::write(owner.ledger.join(format!("{corrupt_id}.json")),b"{ this is not a workspace record").unwrap();
+    // The strict listing really does abort (the pre-fix law, kept for
+    // callers that need every record) — the PASS must not.
+    assert!(owner.records().is_err());
+    let status=owner.reconcile(&[]).unwrap();
+    assert_eq!(status.resources,3,"the corrupt record stays in the census as errored");
+    assert!(status.error_head.iter().any(|(id,_)| id==corrupt_id),"the fault is named on the status first-hand");
+    let progress=status.pass_progress.expect("the closed crawl stamp summarises the pass");
+    assert!(!progress.running);
+    assert_eq!(progress.visited,2,"both healthy records were visited despite the corrupt sibling");
+    assert_eq!(progress.skipped_faults,1);
+    assert!(owner.read(&ok0).unwrap().checked_at>0,"the healthy record was reconciled");
+}
+
+#[test]
+fn the_admission_sampler_survives_a_corrupt_record() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    fs::write(owner.ledger.join("sampler-corrupt.json"),b"not a record").unwrap();
+    // Pre-fix, the sampler aborted here — the second status writer dying on
+    // the same corrupt file is what aged the proof out and fenced dispatch.
+    let status=owner.refresh_admission().unwrap();
+    assert_eq!(status.resources,1,"the corrupt record stays in the census");
+    assert_eq!(status.retained,1);
+    assert!(status.error_head.iter().any(|(id,_)| id=="sampler-corrupt"));
+}
+
+#[test]
+fn the_floor_leg_counts_zero_progress_passes_and_wedges() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();
+    // Budget leg stays OPEN (u64::MAX budget) so this proof isolates the
+    // floor leg; an unreachable floor holds admission forever with no
+    // free-space rise.
+    let floor=u64::MAX/2;
+    let measure=|owner:&Owner| owner.measure_with_limits_bounded(u64::MAX,floor,0,u64::MAX).unwrap();
+    let mut status=measure(&owner);
+    assert!(matches!(status.admission,Admission::Held{..}),"the floor leg holds");
+    assert_eq!(status.floor_stall_passes,0,"the proof STARTS at the first held pass");
+    assert!(status.wedge.is_none());
+    for pass in 1..=STALL_PASSES { status=measure(&owner); assert_eq!(status.floor_stall_passes,pass,"zero-progress floor-held passes accumulate"); }
+    assert!(status.wedge.is_some(),"STALL_PASSES floor-held zero-progress passes wedge");
+    assert!(matches!(&status.admission,Admission::Held{reason} if reason.contains("FLOOR LEG")),"the hold reason names the floor leg first-hand");
+    assert!(status.pass_progress.is_none(),"direct measure calls carry no crawl stamp");
 }
