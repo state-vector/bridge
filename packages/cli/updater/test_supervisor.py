@@ -573,6 +573,55 @@ class RecoveryTests(unittest.TestCase):
         self.u.step();self.assertNotIn("restart",self.machine.actions)
         self.assertEqual(m.read(self.u.root/"starve-restarts.json",{}).get("count",0),0)
 
+    # BR#24197 — the evaluated-at heartbeat: across the Dec-1 'dead again'
+    # incident starve-restarts.json sat frozen at count 0 since 08:28Z with
+    # no way to tell a live detector (repeatedly finding no grounds) from a
+    # dead detector that had stopped evaluating at all. Every evaluation now
+    # stamps when it ran and what it concluded.
+
+    def test_starve_detector_stamps_when_it_ran_and_what_it_concluded(self):
+        self.idle_with_future_attempt_budget()
+        # A park below the 30m bound: no restart, but the evaluation is
+        # journalled — a live detector leaves a fresh stamp, a dead one a
+        # frozen one, and the verdict says WHY there was no restart.
+        self.park_receipt(starved_since=int((self.machine.clock-10*60)*1000))
+        self.u.step()
+        history=m.read(self.u.root/"starve-restarts.json",{})
+        self.assertEqual(history.get("count",0),0)
+        self.assertGreater(history.get("evaluated_at",0),0,"the detector stamps when it ran")
+        self.assertIn("persistence bound",history.get("evaluated_verdict",""),
+                      "the verdict explains the non-restart: "+history.get("evaluated_verdict",""))
+        # Past the bound the same park restarts, and the restart write
+        # carries the heartbeat too.
+        self.machine.clock+=21*60
+        self.park_receipt()
+        self.u.step()
+        history=m.read(self.u.root/"starve-restarts.json",{})
+        self.assertEqual(history["count"],1)
+        self.assertEqual(history.get("evaluated_verdict"),"restart executed")
+        self.assertGreaterEqual(history.get("evaluated_at",0),int((self.machine.clock-1)*1000))
+
+    def test_starve_heartbeat_survives_a_foreign_pid_and_a_missing_receipt(self):
+        self.idle_with_future_attempt_budget()
+        # Another controller's residue is not authority, but the evaluation
+        # itself is still proof the SUPERVISOR is alive.
+        self.park_receipt(pid=999999)
+        self.u.step()
+        self.assertIn("no dispatch-health receipt",m.read(self.u.root/"starve-restarts.json",{}).get("evaluated_verdict",""))
+        (self.u.root/"dispatch-health.json").unlink()
+        # Past the one-minute heartbeat throttle the stamp refreshes even
+        # with no receipt at all — a frozen stamp is then the supervisor's
+        # own death, first-hand.
+        self.machine.clock+=61
+        self.u.step()
+        self.assertIn("no dispatch-health receipt",m.read(self.u.root/"starve-restarts.json",{}).get("evaluated_verdict",""))
+
+    def test_idle_wake_cadence_is_capped_for_the_starve_detector(self):
+        self.idle_with_future_attempt_budget()
+        self.assertLessEqual(self.u.next_check_delay(),300,
+                             "the Idle wake is capped at 5 minutes so the starve detector actually evaluates")
+        self.assertGreaterEqual(self.u.next_check_delay(),1)
+
     def test_starve_era_caps_at_three_restarts_and_resets_after_healthy_cooldown(self):
         for expected_count in (1,2,3):
             self.idle_with_future_attempt_budget()

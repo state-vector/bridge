@@ -491,14 +491,29 @@ class Supervisor:
         # raises the ops alarm with the park reason.
         receipt = read(self.root / "dispatch-health.json", {})
         current = self.process()
+        now = int(time.time() * 1000)
+        history = read(self.root / "starve-restarts.json", {})
+
+        def evaluated(verdict):
+            # BR#24197 — the detector's evaluated-at heartbeat. The Dec-1
+            # 'dead again' incident: starve-restarts.json sat frozen at
+            # count 0 since 08:28Z across the whole park, and nothing could
+            # distinguish a live detector repeatedly finding no grounds from
+            # a dead detector that had stopped evaluating at all. Every
+            # evaluation now stamps WHEN it ran and WHAT it concluded
+            # (throttled to once a minute; the era fields at/count are
+            # carried untouched), so a frozen evaluated_at IS the
+            # supervisor-wedged verdict — first-hand, no log trawling.
+            if now - history.get("evaluated_at", 0) >= 60_000:
+                atomic(self.root / "starve-restarts.json",
+                       {**history, "evaluated_at": now, "evaluated_verdict": str(verdict)[:300]})
+
         if not receipt or not current or receipt.get("pid") != current.pid:
-            return
+            return evaluated("no dispatch-health receipt names the running controller pid; no starve verdict possible")
         # An admission hold means the update machinery owns this runner's
         # lifecycle — never race it with a disposition.
         if self.request.exists():
-            return
-        now = int(time.time() * 1000)
-        history = read(self.root / "starve-restarts.json", {})
+            return evaluated("admission hold owns the runner lifecycle; starve disposition deferred")
         # BR#24029 — stale-receipt wedge class first: a receipt naming the
         # running pid but silent past STARVE_RECEIPT_STALE_SECONDS proves
         # the controller cannot write (the ENOSPC wedge's own signature),
@@ -515,19 +530,27 @@ class Supervisor:
                 # A healthy interval past the cooldown closes the starve era: the
                 # restart budget resets, so a future episode starts fresh.
                 if history.get("count", 0) and now >= history.get("at", 0) + STARVE_RESTART_COOLDOWN * 1000:
-                    atomic(self.root / "starve-restarts.json", {"at": history.get("at", 0), "count": 0})
+                    # BR#24197 — the era reset is also an evaluation stamp:
+                    # the fresh-era write carries the heartbeat.
+                    atomic(self.root / "starve-restarts.json",
+                           {"at": history.get("at", 0), "count": 0, "evaluated_at": now,
+                            "evaluated_verdict": "controller healthy past the cooldown; starve era closed"})
+                else:
+                    evaluated("controller healthy: not parked or work in flight")
                 return
             since = receipt.get("starved_since") or 0
             park_seconds = STARVE_PARK_SECONDS
             reason = str(receipt.get("parked_reason") or "dispatch parked")[:300]
             stale_seconds = None
         if not since or now < since + park_seconds * 1000:
-            return
+            return evaluated(f"parked, but the {park_seconds}s persistence bound is not yet met"
+                             if since else "parked with no starved_since stamp; bound unmeasurable")
         if now < history.get("at", 0) + STARVE_RESTART_COOLDOWN * 1000 or history.get("count", 0) >= STARVE_RESTART_MAX:
-            return
+            return evaluated("restart warranted but the cooldown or era cap holds")
         self.service("restart")
         atomic(self.root / "starve-restarts.json",
-               {"at": now, "count": history.get("count", 0) + 1, "since": since, "reason": reason})
+               {"at": now, "count": history.get("count", 0) + 1, "since": since, "reason": reason,
+                "evaluated_at": now, "evaluated_verdict": "restart executed"})
         silence = f" — receipt silent for {stale_seconds}s (last snapshot frozen)" if stale_seconds is not None else ""
         self.run([str(self.binary), "alarm", "--kind", "ops",
                   f"Bridge update supervisor restarted a starve-parked controller on {os.uname().nodename}: parked since {since} with no active work: {reason}{silence}"])
@@ -900,7 +923,14 @@ class Supervisor:
     def next_check_delay(self):
         state = self.state
         deadline = state.retry_at if isinstance(state, Waiting) else state.next_attempt_at if isinstance(state, Idle) else 0
-        return max(1, min(30 if not isinstance(state, Idle) else 3600, (deadline - time.time() * 1000) / 1000)) if deadline else 2
+        # BR#24197 — the Idle cap is 5 minutes, not an hour: the starve
+        # detector only evaluates on Idle cycles, and an hour between
+        # evaluations meant the 30-minute park bound was checked up to an
+        # hour late, with only SSE events to wake it (on a parked gateway
+        # the events dry up too — the Dec-1 detector sat frozen at count 0
+        # across the whole incident). The wake is cheap local I/O (receipt
+        # read + heartbeat); the manifest fetch still waits for the budget.
+        return max(1, min(30 if not isinstance(state, Idle) else 300, (deadline - time.time() * 1000) / 1000)) if deadline else 2
 
     def serve(self):
         next_check = 0

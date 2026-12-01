@@ -1635,3 +1635,74 @@ fn the_floor_leg_counts_zero_progress_passes_and_wedges() {
     assert!(status.wedge.is_none(),"progress clears the wedge verdict");
     super::pin_available_bytes(None);
 }
+
+// BR#24197 remainder — the legs PR #500 did not carry: the path-escaped
+// record class with first-hand fault naming, the marathon-du census
+// demotion, and the closed pass summary's own deletion accounting.
+
+#[test]
+fn an_escaped_managed_record_is_a_named_pass_fault_not_an_abort() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let ok0=br24197_legacy_record(&owner,0);
+    let escaped_id="br24197-escaped";
+    let foreign=sandbox.0.join("elsewhere").join(escaped_id);
+    fs::create_dir_all(&foreign).unwrap();
+    owner.save(&Resource{version:1,id:escaped_id.into(),location:Location::Managed{root:foreign},phase:Phase::LegacyUnproved,
+        observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+    // The strict listing really does abort (the pre-fix law, kept for
+    // callers that need every record) — the PASS must not.
+    let strict=owner.records().err().expect("the strict listing aborts on the escaped record");
+    assert!(strict.contains(escaped_id),"the strict abort names the record: {strict}");
+    let status=owner.reconcile(&[]).unwrap();
+    assert_eq!(status.resources,2,"the escaped record stays in the census as errored");
+    let (_,error)=status.error_head.iter().find(|(id,_)|id==escaped_id).expect("the escaped record is named on the status first-hand");
+    assert!(error.contains("expected root"),"the fault names the expected root: {error}");
+    assert!(error.contains("found root"),"the fault names the actual root: {error}");
+    let progress=status.pass_progress.expect("the closed crawl stamp summarises the pass");
+    assert!(!progress.running);
+    assert_eq!(progress.visited,1,"the healthy record was visited despite the escaped sibling");
+    assert_eq!(progress.skipped_faults,1);
+    assert!(owner.read(&ok0).unwrap().checked_at>0,"the healthy record was reconciled");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_marathon_du_failure_demotes_the_record_not_the_census() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    // A Managed record whose root cannot be read (mode 000): the census du
+    // fails on exactly this record. Pre-remainder, disk_bytes' `?` aborted
+    // the whole measure — one unreadable record froze status.json and aged
+    // the admission proof out (the marathon-du class). It is now a named
+    // census fault: errored, retried by the next census, never an abort.
+    let id="br24197-du";
+    let root=owner.allocations.join(id);
+    fs::create_dir_all(&root).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&root,fs::Permissions::from_mode(0o000)).unwrap();
+    owner.save(&Resource{version:1,id:id.into(),location:Location::Managed{root:root.clone()},phase:Phase::LegacyUnproved,
+        observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+    let status=owner.measure().unwrap();
+    assert_eq!(status.resources,1,"the du-failed record is counted once (listed, errored — not double-counted as a fault row)");
+    assert_eq!(status.retained,1,"a record whose bytes cannot be measured counts as errored");
+    let (_,error)=status.error_head.iter().find(|(rid,_)|rid==id).expect("the du fault is named on the status first-hand");
+    assert!(error.contains("du demoted"),"the fault says what demoted it: {error}");
+    let _=fs::set_permissions(&root,fs::Permissions::from_mode(0o700));
+}
+
+#[test]
+fn the_pass_end_summary_carries_its_own_deletions_and_reclaim() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let t=ticket("br24197-end");let a=owner.allocate(&t,None).unwrap();let id=a.id.clone();let root=a.root.clone();drop(a);
+    let trash=root.parent().unwrap().join(format!(".bridge-reclaim-{id}"));
+    fs::write(root.join("tmp/large"),vec![1u8;512*1024]).unwrap();let bytes=disk_bytes(&root).unwrap();fs::rename(&root,&trash).unwrap();
+    let mut record=owner.read(&id).unwrap();
+    record.phase=Phase::Deleting {operation_id:"fixture-br24197-end-removal".into(),bytes_before:bytes,repositories:vec![],trash:trash.clone()};
+    owner.save(&record).unwrap();
+    let status=owner.reconcile(&[]).unwrap();
+    let progress=status.pass_progress.expect("the closed crawl stamp summarises the pass");
+    assert!(!progress.running);
+    assert_eq!(progress.visited,1);
+    assert!(progress.deleted>=1,"the pass summary counts its completed removals");
+    assert!(progress.reclaimed_bytes>=512*1024,"the pass summary banks the bytes this pass reclaimed: {}",progress.reclaimed_bytes);
+    assert!(status.reclaimed_bytes>=512*1024,"the cumulative census agrees");
+}

@@ -2869,10 +2869,35 @@ fn run_with_output_limit(mut cmd: Command, secs: u64, max_bytes: u64) -> Result<
             }
             Ok(None) => {
                 if started.elapsed() >= Duration::from_secs(secs) {
+                    // BR#24197 — the REAP is bounded too: SIGKILL cannot
+                    // interrupt a child in uninterruptible disk sleep
+                    // (D-state — a du stuck on a wedged volume is exactly
+                    // that), and `wait()` on such a child blocks FOREVER.
+                    // That made the "30s bound" of the census du effectively
+                    // unbounded: the workspace pass thread hung mid-census,
+                    // no pass ever completed and dispatch parked on the
+                    // floor leg while claiming "reclamation continues"
+                    // (the Dec-1 'dead again' incident). If the child has
+                    // not exited within the reap bound we ABANDON the
+                    // handle deliberately — a rare zombie (pid + exit
+                    // status, reaped by the kernel the moment the exit
+                    // finally runs) is infinitely cheaper than a dead
+                    // reconcile pass, and the timeout error stays the
+                    // per-record retry signal either way (the census
+                    // demotes the record, see workspace::measure).
                     let _ = child.kill();
-                    let _ = child.wait();
+                    let reaped_at = Instant::now();
+                    let mut reaped = false;
+                    while reaped_at.elapsed() < Duration::from_secs(5) {
+                        match child.try_wait() {
+                            Ok(Some(_)) => { reaped = true; break; }
+                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                            Err(_) => break,
+                        }
+                    }
                     return Err(format!(
-                        "timed out after {secs}s — bounded host operation retained for retry"
+                        "timed out after {secs}s — bounded host operation retained for retry{}",
+                        if reaped { "" } else { " (child un-reapable after SIGKILL — uninterruptible disk sleep; handle abandoned, caller's pass continues)" }
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(50));

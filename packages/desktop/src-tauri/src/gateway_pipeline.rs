@@ -967,6 +967,21 @@ pub(super) struct Controller { registry: Registry, admission: Admission, shared:
     disk_admission: workspace::Admission, disk_observed: Instant,
     /// BR#14716 — throttle stamp for the wedge class alarm (see the workspace tick).
     last_wedge_alarm_at: Option<u64>,
+    /// BR#24197 — when the last FULL reconcile pass completed on this
+    /// controller (the floor-leg liveness clock). The Dec-1 'dead again'
+    /// wedge: dispatch parked on the floor admission while NO pass had
+    /// completed since 08:28Z — the wedge alarm (BR#14716) never fired
+    /// because it lives INSIDE a completed pass's status, and the park
+    /// text claimed "reclamation continues" with no timestamp to refute
+    /// it. This stamp is what the floor-stall alarm reads. Initialized to
+    /// controller start (a fresh controller runs its first pass on the
+    /// first tick): the clock measures controller-run liveness, so a
+    /// first pass that never completes alarms 10m after start, and a
+    /// healthy restart never false-fires.
+    last_pass_completed_at: Option<Instant>,
+    /// BR#24197 — throttle stamp for the floor-stall alarm (30m, same
+    /// cadence as the wedge alarm).
+    last_floor_alarm_at: Option<u64>,
     /// BR#6992 — the last (from,to) escalation pair seen on the workspace
     /// status, so a grant or bump is alarmed exactly once per change.
     last_escalation_seen: Option<(u64, u64)>,
@@ -998,7 +1013,7 @@ impl Controller {
             Ok(None) => Admission::Idle { until: Instant::now() },
             Err(reason) => Admission::Held { reason },
         };
-        Self { registry, admission, shared, recovery: Recovery::Initial, last_snapshot: Instant::now(), capacity_probe: None, next_capacity_probe: Instant::now(), workspace_job: None, next_workspace: Instant::now(), workspace_forced: false, admission_job: None, next_admission: Instant::now(), disk_admission: workspace::Admission::Held { reason: "workspace inventory not yet reconciled".into() }, disk_observed:Instant::now(), last_wedge_alarm_at: None, last_escalation_seen: None, starved_since: None, reported_attention:Default::default() }
+        Self { registry, admission, shared, recovery: Recovery::Initial, last_snapshot: Instant::now(), capacity_probe: None, next_capacity_probe: Instant::now(), workspace_job: None, next_workspace: Instant::now(), workspace_forced: false, admission_job: None, next_admission: Instant::now(), disk_admission: workspace::Admission::Held { reason: "workspace inventory not yet reconciled".into() }, disk_observed:Instant::now(), last_wedge_alarm_at: None, last_pass_completed_at: Some(Instant::now()), last_floor_alarm_at: None, last_escalation_seen: None, starved_since: None, reported_attention:Default::default() }
     }
     pub fn idle(&self) -> bool { self.registry.is_idle() && self.capacity_probe.is_none() && self.workspace_job.is_none() && self.admission_job.is_none() && matches!(self.admission, Admission::Idle { .. }) && matches!(self.recovery, Recovery::Ready { .. }) }
     pub fn active(&self) -> usize { usize::from(!self.idle()) }
@@ -1066,6 +1081,9 @@ impl Controller {
                     Ok(Ok(status)) => {
                         self.disk_admission = status.admission.clone();
                         self.disk_observed = Instant::now();
+                        // BR#24197 — a full pass COMPLETED: the floor-leg
+                        // liveness clock (see the floor-stall alarm below).
+                        self.last_pass_completed_at = Some(Instant::now());
                         dlog("workspace", &serde_json::to_string(&status).unwrap_or_default());
                         // BR#14716 — the wedge alarm: every record errored while
                         // admission is held means the reclaim ladder cannot
@@ -1122,6 +1140,32 @@ impl Controller {
                 self.workspace_job = None;
                 if !self.workspace_forced { self.next_workspace = Instant::now() + workspace::INTERVAL; }
             }
+        }
+        // BR#24197 — the floor-leg stall alarm: the BR#14716 wedge alarm
+        // fires from a COMPLETED pass's status, so the complementary wedge
+        // class — admission held while NO pass completes — was invisible
+        // (the Dec-1 'dead again' incident: dispatch parked on the floor
+        // leg from 08:28Z with zero completed passes, the park text said
+        // "reclamation continues", and the only wedge evidence was silence).
+        // Pass cadence is 30s and a legitimately crowded pass runs minutes,
+        // so >10m with admission held and no completed pass is the stall
+        // verdict: one throttled ALARM (30m) naming whether a pass is
+        // in-flight, how stale the last proof is, and the held reason's
+        // own liveness text. The reconcile pass now also logs start/end
+        // lines (workspace.rs), so the log bracket and this alarm agree.
+        if matches!(self.disk_admission, workspace::Admission::Held { .. })
+            && self.last_pass_completed_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            if self.last_floor_alarm_at.map(|t| now_secs.saturating_sub(t) >= 1800).unwrap_or(true) {
+                self.last_floor_alarm_at = Some(now_secs);
+                let in_flight = if self.workspace_job.is_some() { "a reconcile pass IS in flight (started but not completing — marathon census or per-record fault; see the pass start/end lines)" } else { "no reconcile pass is in flight" };
+                let held = match &self.disk_admission { workspace::Admission::Held { reason } => reason.clone(), _ => String::new() };
+                let since_pass = self.last_pass_completed_at.map(|t| format!("{}s ago", t.elapsed().as_secs())).unwrap_or_else(|| "never on this controller run".into());
+                dlog("workspace", &format!(
+                    "ALARM workspace floor-leg STALLED: disk admission held >10m with no completed reconcile pass ({since_pass}; {in_flight}). Parked dispatch is NOT reclaiming. Held: {held}"));
+            }
+        } else if self.last_pass_completed_at.is_some_and(|t| t.elapsed() <= Duration::from_secs(600)) {
+            self.last_floor_alarm_at = None;
         }
         // Disk ownership is per workspace, not a global idle barrier. Held
         // jobs/update drain cannot starve reclamation of unrelated allocations.
@@ -2314,5 +2358,35 @@ pub(crate) mod tests {
         assert_eq!(again.iter().filter(|item| matches!(item, Recovered::Final(_, FinalWork::Journal(r)) if r.ticket().task_id == "zombie-task")).count(), 1, "the journalled adoption replays once — the leg never re-adopts");
         assert_eq!(journal::pending(&terminal, cfg.label.as_deref().unwrap(), cfg.url.trim_end_matches('/')).unwrap().len(), 1, "no duplicate adoption is written");
         drop(ready); let _ = std::fs::remove_dir_all(root(&cfg).unwrap());
+    }
+
+    /// BR#24197 — the floor-leg stall alarm: the BR#14716 wedge alarm lives
+    /// INSIDE a completed pass's status, so its complementary class —
+    /// admission held while NO pass completes — was the Dec-1 'dead again'
+    /// signature (dispatch parked from 08:28Z, zero completed passes, the
+    /// park text claiming "reclamation continues"). >10m held with no
+    /// completed pass raises the throttled alarm; a fresh completed pass
+    /// re-arms it (throttle reset), so a NEW stall alarms immediately.
+    #[test]
+    fn floor_stall_alarm_fires_when_admission_is_held_and_no_pass_completes() {
+        let hub = Hub::new(|_| Some(json!({})));
+        let (cfg,ready,snap) = fixture(&hub);
+        let mut controller = Controller::new(&cfg,&ready,&snap);
+        controller.recovery = Recovery::Ready { next: Instant::now() + Duration::from_secs(300) };
+        controller.disk_admission = workspace::Admission::Held { reason:
+            "workspace owner is measuring disk/reconciling its durable inventory; liveness: last completed reconcile pass 1200s ago".into() };
+        controller.last_pass_completed_at = Some(Instant::now() - Duration::from_secs(700));
+        controller.tick(&snap,false,false).unwrap();
+        assert!(controller.last_floor_alarm_at.is_some(), "held >10m with no completed pass raises the throttled floor alarm");
+        // Liveness returns: the stall verdict clears and the throttle resets.
+        controller.last_pass_completed_at = Some(Instant::now());
+        controller.disk_admission = workspace::Admission::Ready;
+        controller.tick(&snap,false,false).unwrap();
+        assert!(controller.last_floor_alarm_at.is_none(), "a fresh completed pass re-arms the alarm");
+        // A held admission with a FRESH pass is a park, not a stall.
+        controller.disk_admission = workspace::Admission::Held { reason: "workspace disk budget: reclamation continues".into() };
+        controller.tick(&snap,false,false).unwrap();
+        assert!(controller.last_floor_alarm_at.is_none(), "a park younger than the 10m bound stays quiet (reclamation may legitimately take minutes)");
+        drop(controller); drop(ready); let _ = std::fs::remove_dir_all(root(&cfg).unwrap());
     }
 }

@@ -236,6 +236,18 @@ pub struct PassProgress {
     pub updated_at: u64,
     /// true between pass start and the measure that closes it
     pub running: bool,
+    /// BR#24197 — removals that COMPLETED this pass (set at pass close;
+    /// `0` on the per-visit stamps while the crawl is still running).
+    #[serde(default)]
+    pub deleted: usize,
+    /// BR#24197 — bytes banked by THIS pass's completed removals (set at
+    /// pass close; distinguishes a pass that deletes from one that only
+    /// crawls — the marathon census signature).
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    /// BR#24197 — pass wall duration in ms (set at pass close).
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
@@ -431,20 +443,43 @@ impl Owner {
         worker_session::Lock::acquire(&self.ledger.join(format!("{id}.lock")))
     }
     fn read(&self, id: &str) -> Result<Resource, String> {
-        let bytes=match fs::read(self.file(id)) {Ok(bytes)=>bytes,Err(error) if error.kind()==io::ErrorKind::NotFound=>fs::read(self.archive_file(id)).map_err(|e|e.to_string())?,Err(error)=>return Err(error.to_string())};
-        let record: Resource = serde_json::from_slice(&bytes).map_err(|e| format!("workspace journal corrupt: {e}"))?;
-        if record.version != 1 || record.id != id { return Err("workspace journal identity/version mismatch".into()); }
+        let record = self.parse(id)?;
+        Self::validate(&record, id, &self.allocations)?;
+        Ok(record)
+    }
+    /// BR#24197 — raw journal parse WITHOUT the identity/allocation
+    /// validation, so `read` stays one door while the fault classes stay
+    /// tellable apart. Every error NAMES the record id: a per-record
+    /// demotion (see `records_with_faults`) must be first-hand
+    /// diagnosable from the error alone, not from pairing context.
+    fn parse(&self, id: &str) -> Result<Resource, String> {
+        let bytes=match fs::read(self.file(id)) {Ok(bytes)=>bytes,Err(error) if error.kind()==io::ErrorKind::NotFound=>fs::read(self.archive_file(id)).map_err(|e| format!("workspace journal unreadable for {id}: {e}"))?,Err(error)=>return Err(format!("workspace journal unreadable for {id}: {error}"))};
+        serde_json::from_slice(&bytes).map_err(|e| format!("workspace journal corrupt for {id}: {e}"))
+    }
+    /// BR#24197 — identity/version/allocation validation, split out of
+    /// `read` so the fault text can carry the evidence. The Dec-1 wedge
+    /// had exactly one path-escaped record, and "workspace path escaped
+    /// its allocation" without the expected-vs-actual roots was a
+    /// diagnosis dead end: the errors now NAME the record id and both
+    /// root paths.
+    fn validate(record: &Resource, id: &str, allocations: &Path) -> Result<(), String> {
+        if record.version != 1 || record.id != id {
+            return Err(format!("workspace journal identity/version mismatch for {id}: record carries version {} id {}", record.version, record.id));
+        }
         if let Location::Managed { root } = &record.location {
             // BR#14525 — an adopted allocation preserves the ORIGINAL directory
             // (moving a git worktree breaks its link), so the exact id-derived
             // name check applies only to records that were never re-keyed.
             if record.adopted_from.is_none() {
-                if *root != self.allocations.join(id) { return Err("workspace path escaped its allocation".into()); }
-            } else if root.parent() != Some(self.allocations.as_path()) {
-                return Err("workspace path escaped its allocation".into());
+                let expected = allocations.join(id);
+                if *root != expected {
+                    return Err(format!("workspace path escaped its allocation for {id}: expected root {}, found root {}", expected.display(), root.display()));
+                }
+            } else if root.parent() != Some(allocations) {
+                return Err(format!("workspace path escaped its allocation for {id}: root {} is not a direct child of the allocations directory {}", root.display(), allocations.display()));
             }
         }
-        Ok(record)
+        Ok(())
     }
     fn save(&self, record: &Resource) -> Result<(), String> {
         if matches!(record.phase,Phase::Removed { .. }) {
@@ -504,7 +539,16 @@ impl Owner {
     pub fn admission(&self) -> Admission {
         match self.status() {
             Ok(status) if now_ms().saturating_sub(status.observed_at) < 120_000 => status.admission,
-            _ => Admission::Held { reason: "workspace owner is measuring disk/reconciling its durable inventory".into() },
+            // BR#24197 — the fallback hold carries its own liveness proof:
+            // the Dec-1 floor park read "measuring/reconciling" for hours
+            // while NO pass had completed since 08:28Z. A stale proof now
+            // names exactly how long ago its last completed pass was, so
+            // "the owner is reconciling" is a claim with a timestamp, not
+            // a motto — and the gateway's floor-stall alarm (see
+            // gateway_pipeline) reads the same clock.
+            Ok(status) => Admission::Held { reason: format!("workspace owner is measuring disk/reconciling its durable inventory; liveness: last completed reconcile pass {}s ago, inventory observed {}s ago",
+                now_ms().saturating_sub(status.last_reconciled_at) / 1000, now_ms().saturating_sub(status.observed_at) / 1000) },
+            Err(_) => Admission::Held { reason: "workspace owner is measuring disk/reconciling its durable inventory; liveness: no status proof readable".into() },
         }
     }
     pub fn environment_for(&self, ticket: &Ticket) -> Result<Vec<(String, String)>, String> {
@@ -746,6 +790,14 @@ impl Owner {
             }
         }
         let mut visited = 0;
+        // BR#24197 — pass accounting for the end line and the closed crawl
+        // stamp: removals that COMPLETED inside this pass (not Removed at
+        // the re-read, Removed after `advance`) and the bytes they banked.
+        // A pass that visits but never deletes is the marathon census
+        // signature — the end line makes it legible first-hand.
+        let pass_started = std::time::Instant::now();
+        let mut deleted = 0usize;
+        let mut reclaimed_this_pass = 0u64;
         // BR#22634 — one record's failed journal save must not abort the
         // pass before `measure`: the status write is what re-proofs
         // admission and what surfaces the wedge to the hub. Observed live:
@@ -773,7 +825,7 @@ impl Owner {
         // live into status.json (running=true) so `workspaces status` names
         // the in-flight pass instead of reading as a silent gap, plus one
         // first-hand begin line in the dispatch log.
-        let mut progress = PassProgress { started_at: now_ms(), batch, visited: 0, skipped_faults: listing_faults.len(), updated_at: now_ms(), running: true };
+        let mut progress = PassProgress { started_at: now_ms(), batch, visited: 0, skipped_faults: listing_faults.len(), updated_at: now_ms(), running: true, deleted: 0, reclaimed_bytes: 0, duration_ms: 0 };
         *self.pending_progress.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress.clone());
         self.stamp_progress(&progress);
         crate::logging::emit("dispatch", "workspace", &format!("reconcile pass begin: {} record(s), batch {batch}, {} listing fault(s) skipped", records.len(), listing_faults.len()));
@@ -804,6 +856,10 @@ impl Owner {
                 Err(error) => { progress.skipped_faults += 1; self.note_pass_fault(&old.id, format!("read under lock: {error}")); continue; }
             };
             visited += 1;
+            // BR#24197 — pass accounting baseline: taken AFTER the re-read
+            // under the lock (another writer may have removed the record
+            // between listing and lock), BEFORE `advance` runs the ladder.
+            let was_removed = matches!(record.phase, Phase::Removed { .. });
             // BR#24197 — live crawl stamp per visit: cheap (one small status
             // write) against the per-record du, and it is what makes a
             // minutes-long pass legible while it runs.
@@ -816,6 +872,16 @@ impl Owner {
             match result {
                 Ok(()) => { record.error = None; record.retry_at = 0; },
                 Err(error) => { record.error = Some(error); record.retry_at = now_ms() + 30_000; },
+            }
+            // BR#24197 — a removal that COMPLETED inside this pass (not
+            // Removed at the re-read, Removed now) is this pass's own
+            // deleted/reclaimed evidence for the end line and the closed
+            // crawl stamp.
+            if !was_removed {
+                if let Phase::Removed { reclaimed_bytes, .. } = &record.phase {
+                    deleted += 1;
+                    reclaimed_this_pass = reclaimed_this_pass.saturating_add(*reclaimed_bytes);
+                }
             }
             if let Err(error) = self.save(&record) {
                 save_failures += 1;
@@ -830,11 +896,33 @@ impl Owner {
             self.refill_reserve();
         }
         // BR#24197 — close the crawl stamp; measure folds the closed stamp
-        // into the final status it writes.
+        // into the final status it writes. The closed stamp carries the
+        // pass's own verdict: duration, visited, deleted,
+        // reclaimed-this-pass — a pass that crawls for minutes and deletes
+        // nothing is the marathon-census signature, visible on the status
+        // and in the end line below.
         progress.running = false;
         progress.updated_at = now_ms();
+        progress.deleted = deleted;
+        progress.reclaimed_bytes = reclaimed_this_pass;
+        progress.duration_ms = u64::try_from(pass_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         *self.pending_progress.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress.clone());
-        let status = self.measure()?;
+        let status = match self.measure() {
+            Ok(status) => status,
+            // BR#24197 — a begin line with no end line is the marathon/
+            // aborted-pass gap signal; name it first-hand instead of
+            // leaving the gap to be inferred (the gateway's floor-stall
+            // alarm reads the same silence).
+            Err(error) => {
+                crate::logging::emit("dispatch", "workspace", &format!("reconcile pass ended without a census after {}s: {error}", pass_started.elapsed().as_secs()));
+                return Err(error);
+            }
+        };
+        // BR#24197 — the pass END line: duration, visited, deleted,
+        // reclaimed-this-pass — the bracket pair for the begin line, so a
+        // slow/healthy/wedged pass is legible from the dispatch log alone.
+        crate::logging::emit("dispatch", "workspace", &format!("reconcile pass end: {}s, visited {} of {} record(s), deleted {}, reclaimed-this-pass {} B, {} fault(s) skipped",
+            pass_started.elapsed().as_secs(), progress.visited, records.len() + listing_faults.len(), deleted, reclaimed_this_pass, progress.skipped_faults));
         if let Some(error) = first_save_error {
             // The pass advanced and the status is fresh; the failure is
             // surfaced for retry exactly as before, but AFTER measure.
@@ -1404,8 +1492,17 @@ impl Owner {
         let admissible = status.admissible_bytes?;
         let fresh = now_ms().saturating_sub(status.observed_at) < 120_000;
         (matches!(status.admission, Admission::Held { .. }) && fresh && admissible >= budget && status.available_bytes >= floor)
-            .then(|| format!("workspace disk budget: {} admissible bytes at/above the {}-byte budget ({} preserved outside it); {} bytes free; reclamation continues",
-                admissible, budget, status.preserved_bytes, status.available_bytes))
+            // BR#24197 — the "reclamation continues" park text carries its
+            // liveness proof: the sampler keeps `observed_at` fresh while
+            // NO completed pass ages `last_reconciled_at` (the Dec-1
+            // signature — the park claimed reclamation for hours after the
+            // last completed pass). The age is computed at READ time and
+            // the last pass's own summary rides with it, so a park reason
+            // is a claim with a timestamp, not a motto.
+            .then(|| format!("workspace disk budget: {} admissible bytes at/above the {}-byte budget ({} preserved outside it); {} bytes free; reclamation continues — last completed reconcile pass {}s ago{}",
+                admissible, budget, status.preserved_bytes, status.available_bytes,
+                now_ms().saturating_sub(status.last_reconciled_at) / 1000,
+                status.pass_progress.as_ref().map(|p| format!(", {}s pass, {} visited, {} deleted, {} B reclaimed-this-pass", p.duration_ms / 1000, p.visited, p.deleted, p.reclaimed_bytes)).unwrap_or_default()))
     }
     /// The real measurement body. Tests drive the escalation margin and the
     /// material-fall threshold explicitly (margin 0 grants, u64::MAX blocks;
@@ -1435,6 +1532,13 @@ impl Owner {
         // changed between the two listings) all survive.
         census_faults.sort();
         census_faults.dedup();
+        // BR#24197 — du faults are a THIRD class, kept apart from
+        // census_faults on purpose: a du-demoted record IS listed (it
+        // parsed and validated), so it is already inside `records.len()`;
+        // folding its fault into census_faults would count the record
+        // twice in `resources`. It counts as errored (retained, wedge
+        // math, error_head) but never as an extra resource.
+        let mut du_faults: Vec<(String, String)> = Vec::new();
         let mut measured = HashMap::new();
         let mut positions = Vec::new();
         // BR#14739 — bytes in ERRORED resources are PRESERVED (retention rules
@@ -1454,9 +1558,21 @@ impl Owner {
         for record in &records {
             if matches!(record.phase, Phase::Removed { .. }) { continue; }
             let path = accounting_path(allocation_path(record));
-            let bytes = match measured.entry(path.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(disk_bytes(&path)?),
+            let bytes = match measured.get(&path) {
+                Some(bytes) => *bytes,
+                // BR#24197 — a du fault is a THIS-record census fault, never
+                // a measure abort: the `?` here was the marathon-du abort
+                // path — one unbounded/timed-out/unreadable record froze
+                // status.json (and with it last_reconciled_at) while every
+                // other record's bytes were perfectly measurable. The
+                // record's bytes leave the totals this pass (conservative
+                // for the floor, honest about what was measurable), it is
+                // named in error_head, and the next census retries it — the
+                // bounded du's timeout error is the per-record retry signal.
+                None => match disk_bytes(&path) {
+                    Ok(bytes) => { measured.insert(path.clone(), bytes); bytes }
+                    Err(error) => { du_faults.push((record.id.clone(), format!("du demoted: {error}"))); continue; }
+                },
             };
             if record.error.is_some() { preserved_bytes = preserved_bytes.saturating_add(bytes); }
             if !matches!(record.location, Location::RepositoryCache { .. }) {
@@ -1632,10 +1748,14 @@ impl Owner {
         // BR#24197 — the census totals include per-record faults: a record
         // that cannot be listed/parsed is an errored record for every
         // purpose (retained count, wedge math, error head); it simply cannot
-        // appear as a classified row.
+        // appear as a classified row. Du-demoted records (see `du_faults`)
+        // are ALREADY inside `records`, so they count as errored without
+        // adding to `resources` — a census that cannot measure ANY record
+        // (every du faulted) is itself the marathon wedge signature.
         let faulted = census_faults.len();
+        let du_failed = du_faults.len();
         let total_records = records.len() + faulted;
-        let errored = errors.len() + faulted;
+        let errored = errors.len() + faulted + du_failed;
         let wedge = matches!(admission, Admission::Held { .. })
             && ((errored > 0 && errored == total_records)
                 || stall_passes >= STALL_PASSES
@@ -1644,7 +1764,7 @@ impl Owner {
             reclaimed_bytes,
             resources: total_records, pending, retained: errored, budget_bytes, available_bytes, admission,
             wedge: wedge.then_some(()),
-            error_head: errors.into_iter().chain(census_faults).take(10).collect(),
+            error_head: errors.into_iter().chain(census_faults).chain(du_faults).take(10).collect(),
             admissible_bytes: Some(admissible_bytes),
             preserved_bytes, stall_passes, escalation,
             floor_stall_passes,
