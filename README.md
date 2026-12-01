@@ -186,8 +186,10 @@ the watchdog's launch-health fence reaps it at `launch_fence_minutes` (default 2
 clamped 1–10) with the terminal stderr tail named on the release note and the
 `launch_failed` result class (score-exempt), and three consecutive dead launches
 with no healthy launch between them trip the launch circuit — the failing hosts'
-claim tokens pause, one class alarm files on the train alarm sink, and any young
-signalling launch resets it. The fence only takes cards whose next leg is agent
+claim tokens pause for a bounded 5-minute window that lapses into a probe launch
+(re-armed only when a new fence lands, never on a bare sweep re-evaluation — the
+re-arm-on-every-sweep form was a permanent latch, BR#24504), one class alarm
+files on the train alarm sink, and any young signalling launch resets it. The fence only takes cards whose next leg is agent
 work: a card carrying a machine wait — a merge-train queue slot, a typed
 await_event, a bound ask — is never fenced; its exit is machine-owned and the
 stall-window legs (satisfied-proxy route-to-exit, re-entry demote, hold-park)
