@@ -338,10 +338,21 @@ function schedulerRouteKey(scope: SchedulerRouteScope): string {
  *  class alarm fires. Two dead launches is dispatch noise; three in a row is
  *  an environment fault. */
 const LAUNCH_FENCE_TRIP_THRESHOLD = 3;
-/** BR#14696 (W1) — how long a tripped circuit pauses a worker token's claims.
- *  Matches the pause_claims command budget cap (execution.ts), and re-arms on
- *  every subsequent fence while tripped — a rolling pause, never a stale row:
- *  it lifts the moment a healthy launch resets the circuit. */
+/** BR#14696 (W1) / BR#24504 — the persisted launch-circuit state: consecutive
+ *  dead-at-launch fences with no healthy launch in between, whether the
+ *  breaker is tripped, the tokens whose claim pauses it owns (deleted on
+ *  reset), and when the last fence landed. Strong shape — every field is
+ *  load-bearing, never a bag of booleans. */
+type LaunchFenceState = { consecutive: number; trip: boolean; trip_at?: number; tokens?: string[]; last_failed_ts?: number };
+/** BR#14696 (W1) / BR#24504 — how long a tripped circuit pauses a worker
+ *  token's claims. Matches the pause_claims command budget cap (execution.ts).
+ *  The pause arms on the trip and re-arms ONLY on a fence that lands while
+ *  tripped (a dead probe launch) — never on a bare sweep re-evaluation: that
+ *  re-arm was the BR#24504 permanent latch (a rolling until_ts made the pause
+ *  unlappable, claims were refused forever, and the healthy-launch reset was
+ *  unreachable). Instead the window lapses into a probe: one launch per
+ *  pause window — a healthy probe resets the circuit, a dead probe is a new
+ *  fence and re-trips with a fresh window. */
 const LAUNCH_FENCE_PAUSE_MS = 5 * 60_000;
 /** BR#14696 (W1) — a launch counts as healthy (and resets the circuit) only
  *  while it is this young: a fresh run's signal proves the environment works
@@ -1820,6 +1831,13 @@ export class KnowledgeHub {
     // below, applied + persisted after it (one write per tick).
     const fenceMs = this.launchFenceMs();
     let fence = this.launchFenceState();
+    // BR#24504 — the sweep-start fence baseline the circuit's re-arm decision
+    // diffs against: consecutive/last_failed_ts move ONLY when a fence release
+    // lands during THIS sweep, so a moved baseline is exactly "a new fence
+    // landed" — the sole legal re-arm trigger. A bare re-evaluation (still
+    // tripped, no new fence, no healthy launch) must leave the pause row alone
+    // so it can lapse and a probe claim can launch.
+    const fenceBaseline = { consecutive: fence.consecutive, lastFailedTs: fence.last_failed_ts ?? 0 };
     const fenceTokens = new Set<string>();
     let healthyLaunch = false;
     for await (const r of this.stallCandidates(trace)) {
@@ -2262,7 +2280,9 @@ export class KnowledgeHub {
     // the starve sweep stops seeing them as flapping), file ONE class alarm
     // duty on the train alarm sink (deduped by the open-duty guard), audit
     // once per trip. Any young healthy launch resets it — evidence the
-    // environment works NOW beats any failure streak.
+    // environment works NOW beats any failure streak. The pause is a bounded
+    // backoff, never a latch (BR#24504): it lapses into a probe launch, and
+    // only a NEW fence re-arms it.
     if (healthyLaunch) {
       if (fence.consecutive > 0 || fence.trip) {
         this.audit("system:watchdog", "launch_circuit_reset", null, {
@@ -2279,9 +2299,21 @@ export class KnowledgeHub {
         fence = { consecutive: 0, trip: false };
       }
     } else if (fence.consecutive >= LAUNCH_FENCE_TRIP_THRESHOLD) {
+      // BR#24504 — the pause re-arms ONLY on a fence that landed during THIS
+      // sweep (consecutive up / last_failed_ts moved past the baseline) or on
+      // the trip itself. Re-arming on the bare sweep evaluation was the
+      // permanent latch: until_ts stayed ~5m ahead on every ~1m tick, claims
+      // were refused forever (executorReadiness + the claim-grant gate), so
+      // healthyLaunch was unreachable and resume_claims was re-absorbed by
+      // the next sweep. Gated on a new fence, the trip's own window lapses
+      // into a probe — a healthy probe resets the circuit above; a dead probe
+      // IS a new fence and re-trips here with a fresh window.
+      const newFence = fence.consecutive > fenceBaseline.consecutive
+        || (fence.last_failed_ts ?? 0) > fenceBaseline.lastFailedTs;
+      const rearm = newFence || !fence.trip;
       const tokens = [...new Set([...(fence.tokens ?? []), ...fenceTokens])].filter(Boolean);
       const untilTs = now + LAUNCH_FENCE_PAUSE_MS;
-      const reason = `launch-fence: ${fence.consecutive} consecutive dead-at-launch launches (BR#14696) — claims paused until a healthy launch resets the circuit`;
+      const reason = `launch-fence: ${fence.consecutive} consecutive dead-at-launch launches (BR#14696) — claims paused ${Math.round(LAUNCH_FENCE_PAUSE_MS / 60_000)}m, then one probe launch per window (BR#24504); a healthy launch resets the circuit`;
       if (!fence.trip) {
         this.audit("system:watchdog", "launch_circuit_open", null, {
           consecutive: fence.consecutive, tokens, until_ts: untilTs, threshold: LAUNCH_FENCE_TRIP_THRESHOLD,
@@ -2291,13 +2323,19 @@ export class KnowledgeHub {
         } catch (e) {
           this.audit("system:watchdog", "launch_circuit_duty_error", null, { error: String((e as Error).message ?? e).slice(0, 300) });
         }
+      } else if (newFence) {
+        this.audit("system:watchdog", "launch_circuit_rearm", null, {
+          consecutive: fence.consecutive, tokens, until_ts: untilTs,
+        });
       }
-      for (const token of tokens) {
-        this.state.storage.sql.exec(
-          `INSERT INTO executor_claim_pauses (token_id, until_ts, reason) VALUES (?, ?, ?)
-           ON CONFLICT(token_id) DO UPDATE SET until_ts = excluded.until_ts, reason = excluded.reason`,
-          token, untilTs, reason,
-        );
+      if (rearm) {
+        for (const token of tokens) {
+          this.state.storage.sql.exec(
+            `INSERT INTO executor_claim_pauses (token_id, until_ts, reason) VALUES (?, ?, ?)
+             ON CONFLICT(token_id) DO UPDATE SET until_ts = excluded.until_ts, reason = excluded.reason`,
+            token, untilTs, reason,
+          );
+        }
       }
       fence = { consecutive: fence.consecutive, trip: true, trip_at: fence.trip_at ?? now, tokens, last_failed_ts: fence.last_failed_ts ?? now };
     }
@@ -2332,7 +2370,7 @@ export class KnowledgeHub {
     } catch { return null; }
   }
 
-  private launchFenceState(): { consecutive: number; trip: boolean; trip_at?: number; tokens?: string[]; last_failed_ts?: number } {
+  private launchFenceState(): LaunchFenceState {
     const row = this.one(`SELECT value FROM settings WHERE key = 'watchdog.launch_fence'`);
     if (!row) return { consecutive: 0, trip: false };
     try {
@@ -2347,7 +2385,7 @@ export class KnowledgeHub {
     } catch { return { consecutive: 0, trip: false }; }
   }
 
-  private saveLaunchFenceState(st: { consecutive: number; trip: boolean; trip_at?: number; tokens?: string[]; last_failed_ts?: number }, _now: number): void {
+  private saveLaunchFenceState(st: LaunchFenceState, _now: number): void {
     try {
       this.state.storage.sql.exec(
         `INSERT OR REPLACE INTO settings (key, value) VALUES ('watchdog.launch_fence', ?)`, JSON.stringify(st),
