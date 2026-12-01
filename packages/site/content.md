@@ -80,7 +80,20 @@ killing the pass, lock creation draws the reserve itself, a removal whose
 trash is already gone completes receipt-less (delete-first — the receipt is
 accounting, the completion save rides the freed blocks), and the reserve
 refills mid-pass after every visited record and whenever the fill can
-actually succeed, not only while the volume is comfortably healthy. When retention ends, an expired unpublished tree's
+actually succeed, not only while the volume is comfortably healthy. The pass
+also survives ONE unreadable record (BR#24197, the Dec-1 "dead again" class):
+a corrupt or foreign record file demotes to a per-record fault — skipped,
+counted as errored in the census (`retained`, `error_head`) — instead of
+aborting the listing that killed both status writers (the pass and the
+admission sampler) on the same tick, which aged the proof out and fenced
+dispatch while every visitable record sat untouched. While a pass crawls it
+is now visible: `status.json` carries a live `pass_progress` crawl stamp
+(batch, visited, skipped faults, running) updated per visit, and the log
+names the pass begin first-hand. The floor leg got the same zero-progress
+proof the budget leg had (BR#6992): `floor_stall_passes` accumulates while
+free space stays under the floor without rising, feeds the wedge verdict at
+`STALL_PASSES`, and a floor-held hold reason names `FLOOR LEG` and the floor
+value first-hand. When retention ends, an expired unpublished tree's
 disposition is decided by task liveness (BR#22672): a task that is still open
 and routable back to this host keeps the tree adoptable (the affinity clock is
 refreshed, so a future claim here adopts the same worktree); a closed task or
