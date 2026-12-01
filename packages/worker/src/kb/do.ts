@@ -4313,14 +4313,42 @@ export class KnowledgeHub {
     // round or close-leg duty as the newest child never dedups; and the
     // guard sits AFTER the flood window, so a genuine flip that arrives
     // after the window spawns exactly once (the BR#3129 story).
+    // BR#24343 re-arm: the key suppresses only while the referenced duty can
+    // still act. A referenced spawn that reached a TERMINAL state
+    // (done/superseded) while the parent is still blocked on the SAME
+    // predicate with the SAME receipts has — by this very evaluation —
+    // closed without producing the parent transition (the BR#22958
+    // findings-only design): suppressing every later spawn left an
+    // already-true atom inert forever (BR#22079/BR#21136/BR#18336 — an
+    // effective terminal spawn can never match this key at all, since a
+    // resume or reblock re-stamps meta.blocked with a fresh revision and
+    // the predicate differs). A terminal reference therefore RE-ARMS the
+    // dedup and a fresh duty fires — the flood window, the BR#2893 cap
+    // (per satisfaction epoch, BR#16864) and the duty's own first-hand
+    // re-verify still bound it. Quiet states keep the dedup: in_review
+    // (the close leg's review is live) and interrupted (the parked attempt
+    // is resumable).
     const firedReceipts = lastChild ? proxySpawnReceipts(String(lastChild.body ?? "")) : [];
-    if (lastChild && JSON.parse(lastChild.meta ?? "{}").machine_duty?.predicate === predicate && firedReceipts.length && sameProxyReceipts(firedReceipts, receiptLines)) {
+    const lastChildTerminal = !!lastChild && ["done", "superseded"].includes(String(lastChild.status));
+    const staleTrueMatch = !!lastChild
+      && JSON.parse(lastChild.meta ?? "{}").machine_duty?.predicate === predicate
+      && firedReceipts.length > 0 && sameProxyReceipts(firedReceipts, receiptLines);
+    if (staleTrueMatch && !lastChildTerminal) {
       this.stampProxyCheck(r.id, meta, now, "true", null, prev,
         { spawned: lastChild.id, spawn_skipped: `receipt-identical to the ${lastChild.id} spawn — steady-true atom, no changed receipt since last fire (BR#3668 dedup)` });
       if (prev?.verdict !== "true") {
         this.audit("hub:proxy-watch", "proxy_flip_deferred", r.id, { spawned: lastChild.id, reason: "stale-true dedup (BR#3668): identical receipts" });
       }
       return;
+    }
+    if (staleTrueMatch && lastChildTerminal) {
+      // Observable re-arm: the consumed-wait resume above already refused
+      // (it returns on success), so the only way here is a terminal duty
+      // that never moved the parent — spawn fresh and say why.
+      this.audit("hub:proxy-watch", "spawn_dedup_rearmed", r.id, {
+        closed_duty: lastChild.id, status: String(lastChild.status),
+        reason: `${lastChild.id} closed ${lastChild.status} without moving the parent (still blocked, receipts unchanged) — steady-true dedup re-arms (BR#24343)`,
+      });
     }
     const ts = Date.now();
     // BR#2893 spawner cap: UNBLOCK_SPAWN_CAP rounds ever → stop + escalate once.
