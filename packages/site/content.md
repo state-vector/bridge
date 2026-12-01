@@ -86,14 +86,25 @@ a corrupt or foreign record file demotes to a per-record fault — skipped,
 counted as errored in the census (`retained`, `error_head`) — instead of
 aborting the listing that killed both status writers (the pass and the
 admission sampler) on the same tick, which aged the proof out and fenced
-dispatch while every visitable record sat untouched. While a pass crawls it
+dispatch while every visitable record sat untouched. Read faults name the
+record id and, for a moved allocation root, the expected-vs-actual root
+paths. A census `du` failure on one record (timeout, unreadable root)
+demotes that record to a named census fault retried next pass — the
+marathon-du abort path no longer freezes `status.json` — and the bounded
+host-op's reap is itself bounded, because SIGKILL cannot interrupt a child
+in uninterruptible disk sleep. While a pass crawls it
 is now visible: `status.json` carries a live `pass_progress` crawl stamp
 (batch, visited, skipped faults, running) updated per visit, and the log
-names the pass begin first-hand. The floor leg got the same zero-progress
+names the pass begin first-hand; the pass closes with an end line and
+journalled summary of duration, visited, deleted and reclaimed-this-pass.
+The floor leg got the same zero-progress
 proof the budget leg had (BR#6992): `floor_stall_passes` accumulates while
 free space stays under the floor without rising, feeds the wedge verdict at
 `STALL_PASSES`, and a floor-held hold reason names `FLOOR LEG` and the floor
-value first-hand. When retention ends, an expired unpublished tree's
+value first-hand. Admission held while NO pass completes at all raises a
+throttled gateway ALARM after ten minutes, and the "reclamation continues"
+park text carries its liveness proof — the age of the last completed pass.
+When retention ends, an expired unpublished tree's
 disposition is decided by task liveness (BR#22672): a task that is still open
 and routable back to this host keeps the tree adoptable (the affinity clock is
 refreshed, so a future claim here adopts the same worktree); a closed task or
@@ -193,7 +204,12 @@ park that has persisted 30 minutes with zero active work triggers one bounded
 same-build controller restart — at most one per 2 hours and three per starve
 era, every restart raising the ops alarm with the park reason, the era
 resetting after a healthy cooldown. Detection without action was the
-2026-11-27 failure mode; the sole stop/start owner now owns the reaction.
+2026-11-27 failure mode; the sole stop/start owner now owns the reaction. The
+detector also stamps its own heartbeat (BR#24197): every evaluation writes
+`evaluated_at`/`evaluated_verdict` into `starve-restarts.json` (throttled to
+one write a minute) saying when it ran and what it concluded, and the idle
+wake is capped at five minutes so the detector actually evaluates — a frozen
+stamp is then the supervisor's own death, first-hand.
 
 ### Operational diagnostics
 
