@@ -254,8 +254,25 @@ fn a_real_open_descriptor_prevents_retirement_and_an_independent_pass_can_retry(
     let t=ticket("reader");let a=owner.allocate(&t,None).unwrap();fs::write(a.root.join("tmp/open"),vec![0u8;8192]).unwrap();
     let file=fs::File::open(a.root.join("tmp/open")).unwrap();let root=a.root.clone();let id=a.id.clone();drop(a);owner.release(&released(&Ownership::Reservation {ticket:t})).unwrap();
     assert_eq!(owner.reconcile(&[]).unwrap().reclaimed_bytes,0);assert!(root.exists());drop(file);
-    let mut r=owner.read(&id).unwrap();r.retry_at=0;owner.save(&r).unwrap();
-    assert!(owner.reconcile(&[]).unwrap().reclaimed_bytes>0);assert!(!root.exists());
+    // BR#24197 — the re-claim must tolerate a transient ladder fault exactly
+    // as production does: a failed advance re-arms a 30s retry and an
+    // INDEPENDENT pass completes the removal. A loaded CI runner (4 test
+    // threads, du spawns, churning /proc) hits microsecond fault windows —
+    // the single-pass assert made the suite red while the engine was doing
+    // its job. retry_at=0 between passes models the retry interval elapsing;
+    // the removal is the assertion, never zero-fault. Transient faults are
+    // independent, not streaky, so three tries cover a lone CI window while
+    // capping this test's reader-walk cost (each pass pays one). A
+    // PERSISTENT fault still fails: the loop exhausts, the last pass-end
+    // line names the record and error, and both asserts fire.
+    let mut reclaimed=0;
+    for _ in 0..3 {
+        let mut r=owner.read(&id).unwrap();r.retry_at=0;owner.save(&r).unwrap();
+        reclaimed=owner.reconcile(&[]).unwrap().reclaimed_bytes;
+        if reclaimed>0 { break; }
+    }
+    assert!(reclaimed>0,"the released record is reclaimed by an independent pass once no descriptor holds it");
+    assert!(!root.exists());
 }
 
 #[test]

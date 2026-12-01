@@ -798,6 +798,14 @@ impl Owner {
         let pass_started = std::time::Instant::now();
         let mut deleted = 0usize;
         let mut reclaimed_this_pass = 0u64;
+        // BR#24197 — the pass's own error verdict: advance failures re-arm
+        // a 30s retry per record (by design — retain, never strand), but
+        // the end line must say WHICH record erred and WHY. The CI flake
+        // this closed printed only "deleted 0, 0 faults" while the record
+        // carried a live error string nobody could see — a pass that
+        // visits and errors is only first-hand diagnosable if the error
+        // rides the bracket line.
+        let mut pass_errors: Vec<(String, String)> = Vec::new();
         // BR#22634 — one record's failed journal save must not abort the
         // pass before `measure`: the status write is what re-proofs
         // admission and what surfaces the wedge to the hub. Observed live:
@@ -871,7 +879,7 @@ impl Owner {
             let result = self.advance(&mut record);
             match result {
                 Ok(()) => { record.error = None; record.retry_at = 0; },
-                Err(error) => { record.error = Some(error); record.retry_at = now_ms() + 30_000; },
+                Err(error) => { record.error = Some(error.clone()); record.retry_at = now_ms() + 30_000; pass_errors.push((record.id.clone(), error)); },
             }
             // BR#24197 — a removal that COMPLETED inside this pass (not
             // Removed at the re-read, Removed now) is this pass's own
@@ -921,7 +929,20 @@ impl Owner {
         // BR#24197 — the pass END line: duration, visited, deleted,
         // reclaimed-this-pass — the bracket pair for the begin line, so a
         // slow/healthy/wedged pass is legible from the dispatch log alone.
-        crate::logging::emit("dispatch", "workspace", &format!("reconcile pass end: {}s, visited {} of {} record(s), deleted {}, reclaimed-this-pass {} B, {} fault(s) skipped",
+        // Advance errors ride the same bracket: the record keeps its error
+        // and 30s retry, and the census already counts it errored through
+        // the record itself (noting it into the pass-fault cell would
+        // double-count the row — see the du-fault class above), so the END
+        // line is the only first-hand "which record erred and why" the
+        // pass itself emits. The CI flake this closed printed "deleted 0,
+        // 0 fault(s) skipped" while a record carried a live error —
+        // exactly this silence.
+        let error_tail = if pass_errors.is_empty() { String::new() } else {
+            let shown: Vec<String> = pass_errors.iter().take(3).map(|(id, error)| format!("{id}: {error}")).collect();
+            let hidden = pass_errors.len() - shown.len();
+            format!(", {} advance error(s): {}{}", pass_errors.len(), shown.join("; "), if hidden > 0 { format!(" (+{hidden} more)") } else { String::new() })
+        };
+        crate::logging::emit("dispatch", "workspace", &format!("reconcile pass end: {}s, visited {} of {} record(s), deleted {}, reclaimed-this-pass {} B, {} fault(s) skipped{error_tail}",
             pass_started.elapsed().as_secs(), progress.visited, records.len() + listing_faults.len(), deleted, reclaimed_this_pass, progress.skipped_faults));
         if let Some(error) = first_save_error {
             // The pass advanced and the status is fresh; the failure is

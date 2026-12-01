@@ -314,7 +314,17 @@ pub(super) fn no_readers(root: &Path, authority: ReaderAuthority) -> Result<(), 
         use std::os::unix::fs::MetadataExt;
         let uid=fs::metadata(root).map_err(|e|e.to_string())?.uid();
         for process in fs::read_dir("/proc").map_err(|e| e.to_string())? {
-            let process = process.map_err(|e| e.to_string())?.path();
+            // BR#24197 — an entry can vanish BETWEEN getdents batches (a
+            // short-lived child — du, git — exiting mid-walk makes the
+            // listing iterator itself yield ENOENT). A process that no
+            // longer exists cannot hold readers: the same vanished-entry
+            // law every arm below already applies. The strict `?` here was
+            // the CI-only flake the Dec-1 card chased: a churning runner
+            // (hundreds of processes, four test threads each spawning
+            // host-ops) hit the microsecond window, the walk aborted with
+            // a bare "os error 2", the ladder re-armed a 30s retry and the
+            // pass deleted nothing while every visitable record was clean.
+            let process = match process { Ok(entry) => entry.path(), Err(e) if proc_entry_disappeared(&e) => continue, Err(e) => return Err(e.to_string()) };
             if !process.file_name().is_some_and(|p| p.to_string_lossy().chars().all(|c| c.is_ascii_digit())) { continue; }
             let metadata = match fs::metadata(&process) { Ok(m) => m, Err(e) if proc_entry_disappeared(&e) => continue, Err(e) => return Err(e.to_string()) };
             if metadata.uid() != uid { continue; }
@@ -349,7 +359,13 @@ pub(super) fn no_readers(root: &Path, authority: ReaderAuthority) -> Result<(), 
             }
             let descriptors = match fs::read_dir(process.join("fd")) { Ok(fd) => fd, Err(e) if proc_entry_disappeared(&e) => continue, Err(e) if e.kind()==io::ErrorKind::PermissionDenied && matches!(authority,ReaderAuthority::FencedAllocation)=>continue, Err(e) => return Err(format!("workspace FD visibility incomplete: {e}")) };
             for fd in descriptors {
-                let fd = fd.map_err(|e| e.to_string())?;
+                // BR#24197 — the fd ENTRY vanishes mid-iteration the same
+                // way (the process exited between getdents batches; the
+                // open dirfd then yields ENOENT). The vanished process
+                // cannot hold descriptors — read_link's own disappeared
+                // arm below was always right; the iteration itself was
+                // the missed half of that law.
+                let fd = match fd { Ok(fd) => fd, Err(e) if proc_entry_disappeared(&e) => continue, Err(e) => return Err(e.to_string()) };
                 match fs::read_link(fd.path()) {
                     Ok(path) if path.starts_with(root) => return Err(format!("workspace has an open process descriptor: {}", fd.path().display())),
                     Ok(_) => {}, Err(e) if proc_entry_disappeared(&e) => {}, Err(e) if e.kind()==io::ErrorKind::PermissionDenied && matches!(authority,ReaderAuthority::FencedAllocation)=>{}, Err(e) => return Err(e.to_string()),
