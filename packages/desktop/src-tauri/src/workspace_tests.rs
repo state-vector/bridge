@@ -29,7 +29,7 @@ impl Sandbox {
         let ledger = self.0.join("journal"); let allocations = self.0.join("disk/workspaces");
         fs::create_dir_all(&ledger).unwrap(); fs::create_dir_all(&allocations).unwrap();
         Owner { cfg, ledger, allocations: allocations.canonicalize().unwrap(),
-            pending_faults: std::sync::Mutex::new(Vec::new()), pending_progress: std::sync::Mutex::new(None) }
+            pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)) }
     }
 }
 impl Drop for Sandbox {

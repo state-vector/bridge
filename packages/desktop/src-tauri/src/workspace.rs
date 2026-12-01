@@ -343,10 +343,13 @@ pub(super) struct Owner { cfg: DispatchConfig, ledger: PathBuf, allocations: Pat
     /// head into the status census so a record that cannot be parsed counts
     /// as errored (it can never advance the ladder) instead of aborting the
     /// pass that reconciles every OTHER record.
-    pending_faults: std::sync::Mutex<Vec<(String, String)>>,
+    pending_faults: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     /// BR#24197 — the crawl stamp for the CURRENT/last pass; reconcile owns
-    /// it, measure folds it into the final status.
-    pending_progress: std::sync::Mutex<Option<PassProgress>> }
+    /// it, measure folds it into the final status. Arc: Owner clones (every
+    /// Allocation holds one) share these cells, so a pass started through any
+    /// handle is visible to every other handle — per-clone copies would
+    /// silence the crawl exactly as before.
+    pending_progress: std::sync::Arc<std::sync::Mutex<Option<PassProgress>>> }
 
 /// A preparation holds its exact resource lock until launch intent is durable.
 /// The persistent InUse state then protects it across controller/worker swaps.
@@ -387,7 +390,9 @@ impl Owner {
         let Ok(allocations) = PathBuf::from(&cfg.workdir).join("workspaces").canonicalize() else { return Ok(vec![]); };
         let ledger = gateway_pipeline::root(cfg)?.join("workspaces");
         if !ledger.exists() { return Ok(vec![]); }
-        Self { cfg: cfg.clone(), ledger, allocations }.active_paths_for_task(task)
+        Self { cfg: cfg.clone(), ledger, allocations,
+            pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)) }.active_paths_for_task(task)
     }
 
     fn active_paths_for_task(&self, task: &str) -> Result<Vec<PathBuf>, String> {
@@ -417,7 +422,7 @@ impl Owner {
         // degrades to the pre-reserve behaviour.
         journal::ensure_reserve(&gateway_pipeline::root(&cfg)?);
         journal::ensure_reserve(Path::new(&cfg.workdir));
-        Ok(Self { cfg, ledger, allocations, pending_faults: std::sync::Mutex::new(Vec::new()), pending_progress: std::sync::Mutex::new(None) })
+        Ok(Self { cfg, ledger, allocations, pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)) })
     }
     fn file(&self, id: &str) -> PathBuf { self.ledger.join(format!("{id}.json")) }
     fn archive_file(&self,id:&str)->PathBuf {self.ledger.join("archive").join(format!("{id}.json"))}
