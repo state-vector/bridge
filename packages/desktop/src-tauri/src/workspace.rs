@@ -1424,6 +1424,17 @@ impl Owner {
         let (records, listing_faults) = self.records_with_faults()?;
         let (mut census_faults, pass_progress) = self.drain_pass_cell();
         census_faults.extend(listing_faults);
+        // One census row per distinct fault: the pass cell was seeded at
+        // reconcile start with the listing's faults AND the listing above
+        // re-derives those same stable parse faults, so the raw union would
+        // count one unreadable record twice — inflating resources/retained,
+        // skewing the wedge math, and double-naming it on error_head
+        // (observed first-hand: 3 ledger rows, census resources=4 with the
+        // corrupt id twice). Identical (id, error) pairs collapse; genuinely
+        // distinct faults (lock/re-read faults met mid-walk, a file that
+        // changed between the two listings) all survive.
+        census_faults.sort();
+        census_faults.dedup();
         let mut measured = HashMap::new();
         let mut positions = Vec::new();
         // BR#14739 — bytes in ERRORED resources are PRESERVED (retention rules
@@ -2028,6 +2039,12 @@ fn disk_bytes(path: &Path) -> Result<u64, String> {
 /// `path` (BR#6992: shared by workspace admission and the advertised
 /// inventory — one measurement, one floor, one truth).
 pub(super) fn available_bytes(path: &Path) -> Result<u64, String> {
+    // BR#24197 — hermetic floor-leg proofs: the zero-progress stall law is
+    // keyed on real statvfs (any rise is real progress), so an ambient
+    // page-level wobble on a busy volume resets the proof mid-test. Test
+    // builds may pin the reading; production always measures.
+    #[cfg(test)]
+    if let Some(pinned) = TEST_PINNED_AVAILABLE_BYTES.with(|cell| cell.get()) { return Ok(pinned); }
     #[cfg(unix)] {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -2037,6 +2054,18 @@ pub(super) fn available_bytes(path: &Path) -> Result<u64, String> {
         Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
     }
     #[cfg(not(unix))] Err("workspace filesystem capacity is unavailable".into())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test pin for `available_bytes` — `Some` short-circuits the statvfs
+    /// read on the calling test's thread only.
+    static TEST_PINNED_AVAILABLE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+/// Pin (or release) the statvfs reading for the floor-leg proofs.
+#[cfg(test)]
+pub(super) fn pin_available_bytes(value: Option<u64>) {
+    TEST_PINNED_AVAILABLE_BYTES.with(|cell| cell.set(value));
 }
 
 #[cfg(test)]

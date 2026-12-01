@@ -1612,6 +1612,11 @@ fn the_floor_leg_counts_zero_progress_passes_and_wedges() {
     // floor leg; an unreachable floor holds admission forever with no
     // free-space rise.
     let floor=u64::MAX/2;
+    // Hermetic: the law is keyed on real statvfs and ANY rise resets the
+    // proof, so ambient page-level wobble on a busy volume resets it
+    // mid-proof (observed 9/10 on a shared host). Pin the reading and
+    // assert the rise-reset law explicitly below instead.
+    super::pin_available_bytes(Some(10_000_000));
     let measure=|owner:&Owner| owner.measure_with_limits_bounded(u64::MAX,floor,0,u64::MAX).unwrap();
     let mut status=measure(&owner);
     assert!(matches!(status.admission,Admission::Held{..}),"the floor leg holds");
@@ -1621,4 +1626,12 @@ fn the_floor_leg_counts_zero_progress_passes_and_wedges() {
     assert!(status.wedge.is_some(),"STALL_PASSES floor-held zero-progress passes wedge");
     assert!(matches!(&status.admission,Admission::Held{reason} if reason.contains("FLOOR LEG")),"the hold reason names the floor leg first-hand");
     assert!(status.pass_progress.is_none(),"direct measure calls carry no crawl stamp");
+    // A real free-space rise is reclaim/external progress: it resets the
+    // proof (and clears the wedge verdict) even while the floor leg still
+    // holds.
+    super::pin_available_bytes(Some(20_000_000));
+    status=measure(&owner);
+    assert_eq!(status.floor_stall_passes,0,"a free-space rise resets the proof");
+    assert!(status.wedge.is_none(),"progress clears the wedge verdict");
+    super::pin_available_bytes(None);
 }
