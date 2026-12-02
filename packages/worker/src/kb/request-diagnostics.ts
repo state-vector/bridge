@@ -45,3 +45,21 @@ export class RequestDiagnostics {
   }
 }
 export type RequestTrace = ReturnType<RequestDiagnostics["begin"]>;
+
+/** Aggregate a fixed set of internal query labels. No SQL text, bindings,
+ * query results or per-request data leave the isolate. */
+export class SqlReadDiagnostics {
+  private readonly totals = new Map<string, { operation: string; calls: number; rows_read: number; max_rows_read: number }>();
+
+  record(operation: string, rowsRead: number) {
+    const total = this.totals.get(operation) ?? { operation, calls: 0, rows_read: 0, max_rows_read: 0 };
+    total.calls++;
+    total.rows_read += rowsRead;
+    total.max_rows_read = Math.max(total.max_rows_read, rowsRead);
+    this.totals.set(operation, total);
+  }
+
+  snapshot() {
+    return [...this.totals.values()].map(total => ({ ...total })).sort((a, b) => b.rows_read - a.rows_read);
+  }
+}

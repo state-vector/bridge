@@ -1,3 +1,4 @@
+import { LATEST_PROGRESS_SQL, NEW_PROGRESS_SQL, ScoreProgressWindow } from "../src/kb/score-progress";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "../src/kb/artefact-search-schema";
@@ -96,6 +97,56 @@ describe("canonical ledger lookups with retained unrelated receipts", () => {
   });
 });
 
+
+it("seeks only newly appended score receipts through the ledger index", async () => {
+  const before = await query("SELECT MAX(seq) AS seq FROM ledger");
+  const seq = Number(before.rows[0].seq);
+  await query(`INSERT INTO ledger(ts,actor,kind,action,data) VALUES
+    (210000,'worker','signal','progress','{}'),
+    (210001,'worker','mutation','comment','{}'),
+    (200000,'worker','mutation','progress','{"note":"at the boundary"}'),
+    (199999,'worker','mutation','progress','{"note":"too old"}');`);
+  const delta = await query(NEW_PROGRESS_SQL, [seq]);
+  expect(delta.rows).toEqual([
+    { seq: seq + 3, ts: 200_000, actor: "worker", data: '{"note":"at the boundary"}' },
+    { seq: seq + 4, ts: 199_999, actor: "worker", data: '{"note":"too old"}' },
+  ]);
+  const frontier = await query(LATEST_PROGRESS_SQL);
+  expect(frontier.rows).toEqual(delta.rows.slice(-1));
+  expect(frontier.reads).toBeLessThan(10);
+  expect(delta.reads).toBeLessThan(10);
+  expect((await query(NEW_PROGRESS_SQL, [seq + 4])).reads).toBeLessThan(5);
+});
+
+it("folds committed in-window progress on warm reads and replays after a backward clock step or restart", () => {
+  const receipts = [{ seq: 1, ts: 100, actor: "one", data: '{"note":"brief"}' }];
+  const calls: Array<[string, ...number[]]> = [];
+  const read = (sql: string, ...args: number[]) => {
+    calls.push([sql, ...args]);
+    if (sql === LATEST_PROGRESS_SQL) return receipts.slice(-1);
+    return sql === NEW_PROGRESS_SQL
+      ? receipts.filter(row => row.seq > args[0])
+      : receipts.filter(row => row.ts >= args[0]);
+  };
+  const window = new ScoreProgressWindow();
+  expect(window.read(100, read)).toEqual([{ ts: 100, actor: "one", gauge: false, thin: true }]);
+  receipts.push({ seq: 2, ts: 101, actor: "two", data: '{"note":"found the issue","confidence_pct":0}' });
+  const expected = [{ ts: 101, actor: "two", gauge: true, thin: false }];
+  expect(window.read(101, read)).toEqual(expected);
+  expect(window.read(101, read)).toEqual(expected);
+  expect(calls).toEqual([[LATEST_PROGRESS_SQL], [RECENT_PROGRESS_SQL, 100], [NEW_PROGRESS_SQL, 1], [NEW_PROGRESS_SQL, 2]]);
+  expect(window.read(99, read)).toHaveLength(2);
+  expect(calls.at(-1)).toEqual([RECENT_PROGRESS_SQL, 99]);
+  expect(new ScoreProgressWindow().read(101, read)).toEqual(expected);
+  const empty = new ScoreProgressWindow();
+  expect(empty.read(102, read)).toEqual([]);
+  expect(empty.read(102, read)).toEqual([]);
+  expect(calls.at(-1)).toEqual([NEW_PROGRESS_SQL, 2]);
+  const bounded = new ScoreProgressWindow(1);
+  expect(bounded.read(100, read)).toHaveLength(2);
+  expect(bounded.read(101, read)).toEqual(expected);
+  expect(calls.at(-1)).toEqual([RECENT_PROGRESS_SQL, 101]);
+});
 
 it("seeks reporting and score windows without scanning unrelated retained history", async () => {
   await query(`CREATE TABLE artefacts(id TEXT PRIMARY KEY,type TEXT,status TEXT,owner TEXT,title TEXT,meta TEXT,status_ts INTEGER,created_ts INTEGER,updated_ts INTEGER,body_md TEXT);

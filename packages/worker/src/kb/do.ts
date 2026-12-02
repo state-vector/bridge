@@ -729,11 +729,12 @@ import {
   rootBlockerTitle,
 } from "./rollup.ts";
 
-import { RequestDiagnostics, type RequestTrace } from "./request-diagnostics";
+import { RequestDiagnostics, SqlReadDiagnostics, type RequestTrace } from "./request-diagnostics";
 import { CURRENT_REVIEW_CANDIDATES_SQL, CURRENT_REVIEW_SQL, REVIEW_LOOKUP_SCHEMA, REVIEW_RECONCILE_BATCH_SIZE, REVIEW_RECONCILE_BATCH_SQL, REVIEW_BACKFILL_BATCH_SQL, WATCHDOG_REVIEW_LOOKUP_SCHEMA, HELD_MERGE_ADMISSIONS_SQL, RETIRE_COORDINATION_SWEEP_SQL, RETIRE_COORDINATION_FOR_TASK_SQL, DELIVERY_ADMISSION_REPLAY_SQL, LATEST_PR_MERGE_SQL } from "./review-query";
-import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL } from "./ledger-query";
+import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL } from "./ledger-query";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "./artefact-search-schema";
 import { BOARD_INDEX_SCHEMA, BOARD_RECENT_IDS_SQL } from "./board-query";
+import { ScoreProgressWindow } from "./score-progress";
 import { GRAPH_PAGE_SIZE, OPEN_GRAPH_CARD, workGraphChangeSchema } from "./work-graph";
 import { LaneStore, LANE_REVISION, LANE_RUNTIME_KEYS, LANE_VIEW_SQL } from "./lane-store";
 import type { HubRequestStage } from "@bridge/contracts";
@@ -4949,7 +4950,7 @@ export class KnowledgeHub {
   private boardOpenAsks(taskIds: string) {
     // open question children: the DERIVED source for awaiting_ask (phase 4 —
     // the marker was a second source of truth that could drift)
-    const openAskChildren = this.state.storage.sql.exec(
+    const openAskChildren = this.readRows("board.open_asks",
       `SELECT r.dst_id AS parent, c.id AS id, c.created_ts AS created_ts, c.meta AS cmeta
        FROM relations r JOIN artefacts c ON c.id = r.src_id
        WHERE r.relation = 'child_of' AND c.status IN ('todo','in_progress','blocked')
@@ -4957,7 +4958,7 @@ export class KnowledgeHub {
          AND coalesce(json_extract(c.meta, '$.ask.answer'), '') = ''
          AND r.dst_id IN (SELECT value FROM json_each(?))
        ORDER BY c.created_ts DESC`, taskIds,
-    ).toArray();
+    );
     const askChildrenByParent = new Map<string, { id: string; route: ReturnType<typeof askRoute>; to: string }[]>();
     for (const c of openAskChildren) {
       const ask = JSON.parse(String(c.cmeta ?? "{}")).ask;
@@ -4982,7 +4983,7 @@ export class KnowledgeHub {
     // BR#6395: order open items before terminal (done/superseded) items so a
     // burst of closures never pushes active/blocked/queued tasks out of the
     // board payload window.
-    const rows = graphRows ?? this.state.storage.sql.exec(
+    const rows = graphRows ?? this.readRows("board.cards",
       `SELECT a.id, a.type, a.title, a.status, ${OWNER_DISPLAY_SQL} AS owner, a.tags, a.roles, a.meta, a.body_md, a.status_ts, a.created_ts, a.updated_ts, a.project
        FROM artefacts a
        WHERE a.id IN (${BOARD_RECENT_IDS_SQL})
@@ -4992,7 +4993,7 @@ export class KnowledgeHub {
                    OR (json_type(a.meta, '$.ask.route') IS NULL
                        AND json_extract(a.meta, '$.ask.to') IN ('human','ray','rayh'))))
        ORDER BY CASE WHEN a.status IN ('done','superseded') THEN 1 ELSE 0 END, a.updated_ts DESC`,
-    ).toArray();
+    );
     const tasks = rows.map((t: any) => ({ ...t, meta: this.laneStore().publicMeta(String(t.id), t.meta ?? "{}"), tags: parseTags(t.tags), roles: parseTags(t.roles) }));
     const taskIds = JSON.stringify(tasks.map(task => String(task.id)));
     // Open human decisions stay visible beyond the recent-work window. Use
@@ -5297,6 +5298,7 @@ export class KnowledgeHub {
   /** Behaviour signals per agent over the trailing 7-day window, scored via scoreAgent().
    *  Cached per-isolate (30s TTL) — it fans out to several table scans per call and
    *  runs on every board/orient/log_progress; uncached it eats the DO row-read quota. */
+  private readonly scoreProgress = new ScoreProgressWindow();
   private scoreCache: { at: number; rows: Array<{ label: string } & AgentSignals & ReturnType<typeof scoreAgent>> } | null = null;
   private agentScores(): Array<{ label: string } & AgentSignals & ReturnType<typeof scoreAgent>> {
     const now = Date.now();
@@ -5326,15 +5328,11 @@ export class KnowledgeHub {
       return s;
     };
     for (const t of tokens) sig(t.label); // agents with no activity still get a row
-    for (const p of this.state.storage.sql.exec(
-      RECENT_PROGRESS_SQL,
-      weekTs,
-    ).toArray() as any[]) {
-      const s = sig(p.actor);
-      const d = JSON.parse(p.data ?? "{}");
+    for (const progress of this.scoreProgress.read(weekTs, (sql, ...args) => this.readRows("score.progress", sql, ...args))) {
+      const s = sig(progress.actor);
       s.progress_count++;
-      if (d.completion_pct != null || d.confidence_pct != null || d.risk_pct != null) s.gauge_count++;
-      if (String(d.note ?? "").trim().length < 10) s.thin_notes++;
+      if (progress.gauge) s.gauge_count++;
+      if (progress.thin) s.thin_notes++;
     }
     // BR#3352: a watchdog release whose transition detail carries
     // result_class "completed_result_lost" is a delivery-channel incident
@@ -5345,11 +5343,11 @@ export class KnowledgeHub {
     // attributed real releases to "unknown" (and, worse, a card re-claimed
     // inside the window re-attributed the OLD release to the NEW claimant).
     // The release stamps released_owner (the pre-release claim owner).
-    for (const r of this.state.storage.sql.exec(
+    for (const r of this.readRows("score.watchdog",
       `SELECT a.owner AS owner, e.detail AS detail FROM events e JOIN artefacts a ON a.id = e.artefact_id
        WHERE e.op = 'transition' AND e.actor = 'system:watchdog' AND e.ts >= ?`,
       recentTs,
-    ).toArray() as any[]) {
+    ) as any[]) {
       let d: any = {};
       try { d = JSON.parse(r.detail ?? "{}"); } catch { d = {}; }
       const s = sig(String(d?.released_owner || r.owner || "") || "unknown");
@@ -5385,9 +5383,9 @@ export class KnowledgeHub {
       }
       else s.abandoned++;
     }
-    for (const r of this.state.storage.sql.exec(
+    for (const r of this.readRows("score.reassign",
       `SELECT detail FROM events WHERE op = 'reassign' AND ts >= ?`, recentTs,
-    ).toArray() as any[]) {
+    ) as any[]) {
       const d = JSON.parse(r.detail ?? "{}");
       sig(d.prev_owner || "unknown").reassigned++;
     }
@@ -5397,13 +5395,13 @@ export class KnowledgeHub {
     // the impl/verify legs) — a later bisect exoneration writes the matching
     // train_red_pardon, and a pardoned episode costs nothing. Once per
     // episode (dedupe by stop sha in the stop flow itself).
-    const dingRows = this.state.storage.sql.exec(
+    const dingRows = this.readRows("score.train_red_ding",
       `SELECT artefact_id, detail, ts FROM events WHERE op = 'train_red_ding' AND ts >= ?`, weekTs,
-    ).toArray() as any[];
+    ) as any[];
     const pardons = new Set<string>();
-    for (const r of this.state.storage.sql.exec(
+    for (const r of this.readRows("score.train_red_pardon",
       `SELECT artefact_id, detail FROM events WHERE op = 'train_red_pardon' AND ts >= ?`, weekTs,
-    ).toArray() as any[]) {
+    ) as any[]) {
       let d: any = {};
       try { d = JSON.parse(r.detail ?? "{}"); } catch { d = {}; }
       if (d?.sha && d?.culprit) pardons.add(`${d.sha}:${d.culprit}`);
@@ -5418,22 +5416,22 @@ export class KnowledgeHub {
         if (label) sig(label).train_red++;
       }
     }
-    for (const r of this.state.storage.sql.exec(
+    for (const r of this.readRows("score.creations",
       RECENT_SCOREABLE_CREATIONS_SQL,
       weekTs,
-    ).toArray() as any[]) sig(r.owner).artefacts_created += r.n;
+    ) as any[]) sig(r.owner).artefacts_created += r.n;
     // GH#492: asks are question NODES now — askCreate no longer writes the
     // legacy asks table, so counters that read it were permanently zero (no
     // credit for on-time answers, no unanswered hint ever fired). The node
     // store is the one source: an ask is yours iff it targets `any`, your
     // label (or label@session), or one of your capability tags — the same
     // BR#3578 grammar the inbox uses. Recipients resolve once per node.
-    const nodeAsks = (this.state.storage.sql.exec(
+    const nodeAsks = (this.readRows("score.asks",
       `SELECT id, title, created_ts, meta, status FROM artefacts
        WHERE type = 'question' AND status IN ('todo','in_progress','blocked','done') AND created_ts >= ?
        AND json_extract(meta, '$.ask.to') IS NOT NULL`,
       weekTs,
-    ).toArray() as any[]).map((n) => {
+    ) as any[]).map((n) => {
       const m = JSON.parse(n.meta ?? "{}");
       return {
         id: String(n.id), title: String(n.title ?? ""), created_ts: Number(n.created_ts), status: String(n.status),
@@ -5502,7 +5500,7 @@ export class KnowledgeHub {
     const push = (row: any) => events.push(row);
     const signals = { progress_count: 0, gauge_count: 0, thin_notes: 0, abandoned: 0, result_lost: 0, launch_failed: 0, reassigned: 0, asks_received: 0, asks_answered_on_time: 0, artefacts_created: 0, verify_duty_backlog: 0, train_red: 0 };
 
-    // progress ledger rows (RECENT_PROGRESS_SQL's row set, label-scoped)
+    // progress ledger rows (the scoring window, label-scoped)
     if (want("progress")) {
       for (const p of this.state.storage.sql.exec(
         `SELECT artefact_id, ts, data FROM ledger WHERE kind = 'mutation' AND action = 'progress' AND actor = ? AND ts >= ?`,
@@ -6945,7 +6943,7 @@ export class KnowledgeHub {
             if (this.ifNoneMatchHit(request.headers.get("if-none-match"), etag)) return this.notModified(etag);
             return this.json(await this.stats(), 200, { etag });
           }
-          case "/diagnostics": return this.json({ ...this.requestDiagnostics.snapshot(), ...(this.lastSchemaInitStages ? { schema_init: this.lastSchemaInitStages } : {}) });
+          case "/diagnostics": return this.json({ ...this.requestDiagnostics.snapshot(), sql_reads: this.sqlReadDiagnostics.snapshot(), ...(this.lastSchemaInitStages ? { schema_init: this.lastSchemaInitStages } : {}) });
           case "/metrics.throughput": return this.json(await this.metricsThroughput(url.searchParams));
           case "/metrics.reports": return this.json(await this.metricsReports(url.searchParams));
           case "/provenance": { const b = await this.provenanceLookup(url.searchParams); return b ? this.json(b) : this.json({ error: "no bridge provenance for this sha" }, 404); }
@@ -7809,9 +7807,7 @@ export class KnowledgeHub {
     if (body.status) { conds.push("status = ?"); params.push(String(body.status)); }
     if (body.tag) { conds.push("tags LIKE ?"); params.push(`%"${String(body.tag).replace(/[^a-z0-9:_-]/g, "")}"%`); }
     const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-    const rows = this.state.storage.sql
-      .exec(`SELECT * FROM artefacts ${where} ORDER BY updated_ts DESC LIMIT ?`, ...params, Math.min(Number(body.limit ?? 50), 200))
-      .toArray();
+    const rows = this.readRows("artefacts.list", `SELECT * FROM artefacts ${where} ORDER BY updated_ts DESC LIMIT ?`, ...params, Math.min(Number(body.limit ?? 50), 200));
     const artefacts = rows.map((r) => this.shape(r));
     // consensus enrichment (BR#903): proposed decisions carry their open
     // feedback round + tally so the human plane (For Me) renders it without
@@ -7853,7 +7849,7 @@ export class KnowledgeHub {
     } catch { /* AI unavailable */ }
     if (!qvec) { qvec = Float32Array.from(trigramVec(embedText(rawQ, ""), TRIGRAM_DIM)); qdim = TRIGRAM_DIM; }
     {
-      const rows = this.state.storage.sql.exec(`SELECT artefact_id, vec FROM embeddings WHERE dim = ?`, qdim).toArray();
+      const rows = this.readRows("search.embeddings", `SELECT artefact_id, vec FROM embeddings WHERE dim = ?`, qdim);
       const scored = rows.map((r: any) => {
         const v = new Float32Array(r.vec.buffer ?? r.vec);
         return { id: r.artefact_id, score: cosine(qvec as Float32Array, v) };
@@ -8629,7 +8625,7 @@ export class KnowledgeHub {
     // incident was exactly that (84 held, no age anywhere).
     const holdOldest: Partial<Record<SchedulingReason, number>> = {};
     const filter = taskIds ? " AND a.id IN (SELECT value FROM json_each(?))" : "";
-    const rows = this.state.storage.sql.exec(
+    const rows = this.readRows("dispatch.candidates",
       `SELECT a.id,a.title,a.body_md,a.project,a.meta,a.roles,a.tags,a.updated_ts,a.created_ts,a.status_ts,
         MAX(COALESCE(repair.created_ts, delivery.created_ts, a.created_ts), COALESCE(repair_turn.last_reserved_at, 0),
             COALESCE(q.last_reserved_at, 0)) AS queue_ts,
@@ -8650,7 +8646,7 @@ export class KnowledgeHub {
         LEFT JOIN dispatch_queue_turns repair_turn ON repair_turn.task_id=COALESCE(repair.id, delivery.id)
         WHERE a.type='task' AND a.status='todo' AND a.owner=''` + filter,
       ...(taskIds ? [JSON.stringify(taskIds)] : []),
-    ).toArray();
+    );
     const taskHolds = new Map<string, SchedulingReason>();
     const routeCandidates: { id: string; created: number; proof?: ManagedReviewProof }[] = [];
     const automaticRouteCandidates = new Map<string, typeof rows>();
@@ -8684,9 +8680,7 @@ export class KnowledgeHub {
     for (const r of this.state.storage.sql.exec(
       `SELECT artefact_id AS pid FROM asks WHERE status = 'open' AND artefact_id IN (SELECT value FROM json_each(?))`, idList,
     ).toArray()) openAskIds.add(String(r.pid));
-    for (const r of this.state.storage.sql.exec(
-      SCOPED_OPEN_ASKS_SQL, idList,
-    ).toArray()) openAskIds.add(String(r.pid));
+    for (const r of this.readRows("dispatch.open_asks", SCOPED_OPEN_ASKS_SQL, idList)) openAskIds.add(String(r.pid));
     const startupWaitIds = new Set<string>();
     for (const r of this.state.storage.sql.exec(
       `SELECT task_id AS tid FROM executor_start_waits WHERE task_id IN (SELECT value FROM json_each(?))`, idList,
@@ -17873,12 +17867,12 @@ export class KnowledgeHub {
    *  still live there and must migrate to the live card before the lane's
    *  history goes dark. */
   private laneTerminalRows(laneKeyValue: string): any[] {
-    return (this.state.storage.sql.exec(
+    return (this.readRows("train.terminal_lanes",
       `SELECT id, status, title, meta, status_ts FROM lane_cards
        WHERE json_extract(meta, '$.lane.key') = ? AND status IN ('done','superseded')
        ORDER BY created_ts ASC`,
       laneKeyValue,
-    ).toArray() ?? []) as any[];
+    ) ?? []) as any[];
   }
 
    /** Find-or-create the standing lane card for (repo, base). Seed config:
@@ -26637,13 +26631,22 @@ Keep changes and disposition receipts on the affected task. Finish this recovery
   private _lastMutation: { key: string; seq: number; ts: number; actor: string; action: string; artefactId: string | null; data: object } | null = null;
 
   private async nextSeq(_type: ArtefactType): Promise<number> {
-    const rows = this.state.storage.sql.exec(`SELECT id FROM artefacts`).toArray();
+    const rows = this.readRows("artefacts.allocate_id", `SELECT id FROM artefacts`);
     let max = 0;
     for (const r of rows as any[]) {
       const m = /^BR#(\d+)$/.exec(String(r.id));
       if (m) max = Math.max(max, parseInt(m[1], 10));
     }
     return max + 1;
+  }
+
+  private readonly sqlReadDiagnostics = new SqlReadDiagnostics();
+
+  private readRows<T extends Record<string, SqlStorageValue>>(operation: string, query: string, ...params: SqlStorageValue[]): T[] {
+    const cursor = this.state.storage.sql.exec<T>(query, ...params);
+    const rows = cursor.toArray();
+    this.sqlReadDiagnostics.record(operation, cursor.rowsRead);
+    return rows;
   }
 
   // :any on purpose — rows come back as Record<string, SqlStorageValue> and every

@@ -17,7 +17,7 @@ export const TASK_HISTORY_SQL = `SELECT seq, ts, actor, action, summary, data FR
   WHERE artefact_id = ? ORDER BY seq DESC LIMIT ?`;
 export const LAST_ACTOR_SIGNAL_SQL = `SELECT MAX(ts) AS ts FROM events WHERE artefact_id = ? AND actor = ?`;
 export const LAST_NUDGE_SQL = `SELECT ts FROM events WHERE artefact_id = ? AND op = 'nudge' ORDER BY ts DESC LIMIT 1`;
-export const RECENT_PROGRESS_SQL = `SELECT actor, data FROM artefact_versions WHERE action = 'progress' AND ts >= ?`;
+export const RECENT_PROGRESS_SQL = `SELECT seq, ts, actor, data FROM artefact_versions WHERE action = 'progress' AND ts >= ? ORDER BY ts, seq`;
 
 // Drive the lookup from the ledger window even when the planner favors the
 // artefact type/status index. Task membership is checked by primary key.
