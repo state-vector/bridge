@@ -1,7 +1,7 @@
 import { TRAIN_REVIEW_CHILDREN_SQL } from "../src/kb/train-read-query";
 import { Miniflare } from "miniflare";
 import { describe, expect, it } from "vitest";
-import { SCOPED_ROLE_EVIDENCE_SQL, SCOPED_DECISION_EVIDENCE_SQL, SCOPED_OPEN_ASKS_SQL } from "../src/kb/qualification-query";
+import { BOARD_OPEN_ASKS_SQL, SCOPED_ROLE_EVIDENCE_SQL, SCOPED_DECISION_EVIDENCE_SQL, SCOPED_OPEN_ASKS_SQL } from "../src/kb/qualification-query";
 
 describe("qualification joins with retained historical work", () => {
   it("seeks only selected parents even when a status index tempts a historical-card join", async () => {
@@ -41,6 +41,25 @@ describe("qualification joins with retained historical work", () => {
         ALTER TABLE artefacts ADD COLUMN created_ts INTEGER DEFAULT 0; UPDATE artefacts SET created_ts=10 WHERE id='pending';`);
       // Emulate the historical-task-first plan observed on production, whose
       // statistics differ from this freshly created fixture's defaults.
+      await query(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO artefacts(id,type,status,roles,meta,created_ts)
+        SELECT 'old-ask-'||i,'question','todo','[]','{"ask":{"to":"human"}}',i FROM n;
+        INSERT INTO relations SELECT id,'child_of','unrelated' FROM artefacts WHERE id LIKE 'old-ask-%';
+        INSERT INTO artefacts(id,type,status,roles,meta,created_ts)
+        VALUES ('answered','question','todo','[]','{"ask":{"answer":"yes"}}',11),
+               ('waiting','question','blocked','[]','{"ask":{"to":"human"}}',10);
+        INSERT INTO relations VALUES ('answered','child_of','selected'),('waiting','child_of','selected');`);
+      const boardParams = [JSON.stringify(["selected", "selected"])];
+      const askFirst = await query(`SELECT r.dst_id AS parent, c.id, c.created_ts, c.meta AS cmeta
+        FROM artefacts c INDEXED BY idx_type_status CROSS JOIN relations r ON r.src_id=c.id
+        WHERE r.relation='child_of' AND c.type='question' AND c.status IN ('todo','in_progress','blocked')
+          AND json_type(c.meta,'$.ask')='object' AND coalesce(json_extract(c.meta,'$.ask.answer'),'')=''
+          AND r.dst_id IN (SELECT value FROM json_each(?)) ORDER BY c.created_ts DESC`, boardParams);
+      const board = await query(BOARD_OPEN_ASKS_SQL, boardParams);
+      expect(askFirst.reads).toBeGreaterThan(10000);
+      expect(board.rows).toEqual(askFirst.rows);
+      expect(board.rows.map(row => row.id)).toEqual(["waiting", "ask"]);
+      expect(board.reads).toBeLessThan(60);
       const historicalFirst=await query(`SELECT a.id FROM artefacts a INDEXED BY idx_type_status
         CROSS JOIN relations rel ON a.id=rel.src_id WHERE rel.relation='child_of' AND rel.dst_id=?
         AND a.type='task' AND a.roles LIKE '%"review"%' ORDER BY a.created_ts DESC`,["selected"]);

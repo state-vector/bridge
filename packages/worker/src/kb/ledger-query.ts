@@ -1,3 +1,4 @@
+const watchdogTransition = "kind = 'signal' AND action = 'transition' AND actor = 'system:watchdog'";
 const doneTransition = `kind = 'mutation' AND action = 'transition' AND data LIKE '%"to":"done"%'`;
 const doneTask = "type = 'task' AND status = 'done'";
 const scoreableCreation = "LENGTH(body_md) >= 200 AND owner != ''";
@@ -11,12 +12,17 @@ export const LEDGER_LOOKUP_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_ledger_card_action_time ON ledger(artefact_id,kind,action,ts);
   CREATE INDEX IF NOT EXISTS idx_ledger_action_time ON ledger(kind,action,ts);
   CREATE INDEX IF NOT EXISTS idx_ledger_done_time ON ledger(ts) WHERE ${doneTransition};
+  CREATE INDEX IF NOT EXISTS idx_ledger_watchdog_transition_time ON ledger(ts) WHERE ${watchdogTransition};
 `;
 export const RECENT_TASK_MUTATIONS_SQL = `SELECT ts, actor, action, summary FROM artefact_versions WHERE artefact_id = ? ORDER BY seq DESC LIMIT 50`;
 export const TASK_HISTORY_SQL = `SELECT seq, ts, actor, action, summary, data FROM artefact_versions
   WHERE artefact_id = ? ORDER BY seq DESC LIMIT ?`;
 export const LAST_ACTOR_SIGNAL_SQL = `SELECT MAX(ts) AS ts FROM events WHERE artefact_id = ? AND actor = ?`;
 export const LAST_NUDGE_SQL = `SELECT ts FROM events WHERE artefact_id = ? AND op = 'nudge' ORDER BY ts DESC LIMIT 1`;
+export const RECENT_WATCHDOG_TRANSITIONS_SQL = `SELECT a.owner AS owner, e.data AS detail
+  FROM ledger e INDEXED BY idx_ledger_watchdog_transition_time
+  CROSS JOIN artefacts a ON a.id=e.artefact_id
+  WHERE ${watchdogTransition} AND e.ts >= ?`;
 export const RECENT_PROGRESS_SQL = `SELECT seq, ts, actor, data FROM artefact_versions WHERE action = 'progress' AND ts >= ? ORDER BY ts, seq`;
 
 // Drive the lookup from the ledger window even when the planner favors the

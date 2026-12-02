@@ -1,3 +1,4 @@
+import { LANE_ROW_SQL, TERMINAL_LANE_ROWS_SQL } from "../src/kb/lane-store";
 import { Miniflare } from "miniflare";
 import { readFileSync, realpathSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -119,6 +120,25 @@ beforeAll(async () => {
 }, 300_000);
 
 describe("trainStatus at production scale (BR#16950 / GH#471)", () => {
+  it("seeks a lane and its predecessors without scanning terminal task history", async () => {
+    const key = `${repo}@main`;
+    const before = await sql("SELECT id FROM lane_cards WHERE json_extract(meta,'$.lane.key')=?", key);
+    expect(before.rows).toHaveLength(1);
+    await sql(`INSERT INTO artefacts(id,type,title,status,meta,created_ts,updated_ts,status_ts)
+      VALUES ('old-lane','task','terminal lane','done',json_object('lane',json_object('key',?)),0,0,0)`, key);
+    const current = await sql(LANE_ROW_SQL, key, key);
+    expect(current.rows.map(row => row.id)).toEqual(before.rows.map(row => row.id));
+    const terminals = await sql(TERMINAL_LANE_ROWS_SQL, key, key);
+    const unscoped = await sql(`SELECT id, status, title, meta, status_ts FROM lane_cards
+      WHERE json_extract(meta,'$.lane.key')=? AND status IN ('done','superseded') ORDER BY created_ts ASC`, key);
+    expect(terminals.rows).toEqual(unscoped.rows);
+    expect(terminals.rows.map(row => row.id)).toEqual(["old-lane"]);
+    expect(current.reads).toBeLessThan(60);
+    expect(terminals.reads).toBeLessThan(60);
+    expect((await sql(TERMINAL_LANE_ROWS_SQL, "absent", "absent")).reads).toBeLessThan(10);
+    await sql("DELETE FROM artefacts WHERE id='old-lane'");
+  });
+
   it("recompute wall time is sane", async () => {
     const t0 = Date.now();
     const r = await post("train.status", { actor: "probe" });

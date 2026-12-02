@@ -17,3 +17,15 @@ export const SCOPED_OPEN_ASKS_SQL = `SELECT r.dst_id AS pid
   CROSS JOIN artefacts c ON c.id=r.src_id
   WHERE r.dst_id=selected.value AND r.relation='child_of' AND c.type='question'
     AND c.status IN ('todo','in_progress','blocked') AND json_extract(c.meta,'$.ask') IS NOT NULL`;
+
+/** Board asks use the same parent-first relation path as scoped evidence.
+ * DISTINCT preserves IN membership if a projection supplies duplicate IDs. */
+export const BOARD_OPEN_ASKS_SQL = `SELECT r.dst_id AS parent, c.id, c.created_ts, c.meta AS cmeta
+  FROM (SELECT DISTINCT value FROM json_each(?)) selected
+  CROSS JOIN relations r INDEXED BY idx_relations_incoming
+  CROSS JOIN artefacts c ON c.id=r.src_id
+  WHERE r.dst_id=selected.value AND r.relation='child_of' AND c.type='question'
+    AND c.status IN ('todo','in_progress','blocked')
+    AND json_type(c.meta,'$.ask')='object'
+    AND coalesce(json_extract(c.meta,'$.ask.answer'),'')=''
+  ORDER BY c.created_ts DESC`;

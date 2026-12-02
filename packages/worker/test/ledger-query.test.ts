@@ -2,7 +2,7 @@ import { LATEST_PROGRESS_SQL, NEW_PROGRESS_SQL, ScoreProgressWindow } from "../s
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "../src/kb/artefact-search-schema";
-import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
+import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
 
 let mf: Miniflare;
 let stub: { fetch(url: string, init: RequestInit): Promise<Response> };
@@ -189,6 +189,17 @@ it("seeks reporting and score windows without scanning unrelated retained histor
   await query("UPDATE artefacts SET owner='worker' WHERE id='decision'; UPDATE artefacts SET status='todo' WHERE id='fallback';");
   expect((await query(RECENT_SCOREABLE_CREATIONS_SQL, [300_000])).rows).toEqual([{ owner: "worker", n: 2 }]);
   expect((await query(RECENT_DONE_TASKS_SQL, [300_000])).rows).toEqual([]);
+  await query(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
+    INSERT INTO ledger(ts,actor,kind,action,artefact_id)
+      SELECT 300000+i,'worker','signal','transition','retained-'||i FROM n;
+    INSERT INTO ledger(ts,actor,kind,action,artefact_id,data) VALUES
+      (300000,'system:watchdog','signal','transition','completed','{"released_owner":"worker"}'),
+      (300000,'system:watchdog','mutation','transition','completed','{}'),
+      (299999,'system:watchdog','signal','transition','completed','{}'),
+      (300001,'system:watchdog','signal','transition','missing','{}');`);
+  const watchdog = await query(RECENT_WATCHDOG_TRANSITIONS_SQL, [300_000]);
+  expect(watchdog.rows).toEqual([{ owner: "worker", detail: '{"released_owner":"worker"}' }]);
+  expect(watchdog.reads).toBeLessThan(20);
   await query("DROP TABLE artefacts;");
 });
 

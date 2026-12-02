@@ -20,23 +20,33 @@ const canonicalMeta = `CASE WHEN json_extract(s.snapshot_json,'$.schema_version'
   AND json_extract(s.snapshot_json,'$.facts.lane.repo')=s.repo AND json_extract(s.snapshot_json,'$.facts.lane.base')=s.base
   THEN json_set(${overlay},'$.${LANE_REVISION}',s.revision)
   ELSE json('invalid canonical lane snapshot') END`;
+// Start from the canonical lane rows. An outer status predicate can
+// otherwise make SQLite scan historical artefacts before looking up a lane.
+function laneCardSources(byKey: boolean) {
+  return `SELECT ${columns(canonicalMeta, "MAX(a.updated_ts,s.updated_ts)")}
+    FROM lane_state s CROSS JOIN artefacts a ON a.id=s.lane_id
+    WHERE s.snapshot_json IS NOT NULL${byKey ? " AND s.lane_key=?" : ""}
+    UNION ALL
+    SELECT ${columns(`json_set(a.meta,'$.${LANE_REVISION}',0)`, "a.updated_ts")}
+    FROM artefacts a INDEXED BY idx_artefacts_lane_key
+    WHERE a.type='task' AND json_extract(a.meta,'$.lane.key') ${byKey ? "=?" : "IS NOT NULL"}
+      AND NOT EXISTS(SELECT 1 FROM lane_state s WHERE s.lane_id=a.id AND s.snapshot_json IS NOT NULL)`;
+}
+
 export const LANE_VIEW_SQL = `
   CREATE UNIQUE INDEX IF NOT EXISTS idx_lane_state_card ON lane_state(lane_id) WHERE lane_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS idx_artefacts_lane_key ON artefacts(json_extract(meta,'$.lane.key'))
     WHERE type='task' AND json_extract(meta,'$.lane.key') IS NOT NULL;
-  CREATE VIEW IF NOT EXISTS lane_cards AS
-    SELECT ${columns(canonicalMeta, "MAX(a.updated_ts,s.updated_ts)")}
-    FROM lane_state s JOIN artefacts a ON a.id=s.lane_id WHERE s.snapshot_json IS NOT NULL
-    UNION ALL
-    -- BR#16935: INDEXED BY pins this arm to its partial expression index —
-    -- a new artefacts(type,status) index lured the planner into a (type=?)
-    -- scan of every task card, and lane-key reads went from ~2 rows to the
-    -- whole retained backlog.
-    SELECT ${columns(`json_set(a.meta,'$.${LANE_REVISION}',0)`, "a.updated_ts")}
-    FROM artefacts a INDEXED BY idx_artefacts_lane_key
-    WHERE a.type='task' AND json_extract(a.meta,'$.lane.key') IS NOT NULL
-      AND NOT EXISTS(SELECT 1 FROM lane_state s WHERE s.lane_id=a.id AND s.snapshot_json IS NOT NULL);
+  CREATE VIEW IF NOT EXISTS lane_cards AS ${laneCardSources(false)};
 `;
+
+const scopedLaneCards = `WITH scoped_lane_cards AS (${laneCardSources(true)})`;
+export const LANE_ROW_SQL = `${scopedLaneCards}
+  SELECT id, type, status, title, body_md, meta, tags, roles, status_ts, owner
+  FROM scoped_lane_cards ORDER BY CASE WHEN status IN ('done','superseded') THEN 1 ELSE 0 END, created_ts DESC LIMIT 1`;
+export const TERMINAL_LANE_ROWS_SQL = `${scopedLaneCards}
+  SELECT id, status, title, meta, status_ts FROM scoped_lane_cards
+  WHERE status IN ('done','superseded') ORDER BY created_ts ASC`;
 
 /** One durable authority, with an atomic compatibility mirror for old builds.
  * Revision travels only inside hub reads; callers cannot author it. */

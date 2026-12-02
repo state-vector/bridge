@@ -1,6 +1,6 @@
 import { trainProvenanceRows, trainMergedProbeRows, trainTerminalOutcomeRows, trainIgnoredPrRows, trainReviewChildRows, trainSeenPrRows } from "./train-read-query";
 import { logInfraError } from "../infra-error";
-import { SCOPED_ROLE_EVIDENCE_SQL, SCOPED_DECISION_EVIDENCE_SQL, SCOPED_OPEN_ASKS_SQL } from "./qualification-query";
+import { BOARD_OPEN_ASKS_SQL, SCOPED_ROLE_EVIDENCE_SQL, SCOPED_DECISION_EVIDENCE_SQL, SCOPED_OPEN_ASKS_SQL } from "./qualification-query";
 import { DUTY_LOOKUP_SCHEMA, backfillDutyLookup } from "./duty-lookup";
 /**
  * KnowledgeHub Durable Object — the coordination layer's storage + rules.
@@ -731,12 +731,12 @@ import {
 
 import { RequestDiagnostics, SqlReadDiagnostics, type RequestTrace } from "./request-diagnostics";
 import { CURRENT_REVIEW_CANDIDATES_SQL, CURRENT_REVIEW_SQL, REVIEW_LOOKUP_SCHEMA, REVIEW_RECONCILE_BATCH_SIZE, REVIEW_RECONCILE_BATCH_SQL, REVIEW_BACKFILL_BATCH_SQL, WATCHDOG_REVIEW_LOOKUP_SCHEMA, HELD_MERGE_ADMISSIONS_SQL, RETIRE_COORDINATION_SWEEP_SQL, RETIRE_COORDINATION_FOR_TASK_SQL, DELIVERY_ADMISSION_REPLAY_SQL, LATEST_PR_MERGE_SQL } from "./review-query";
-import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL } from "./ledger-query";
+import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL } from "./ledger-query";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "./artefact-search-schema";
 import { BOARD_INDEX_SCHEMA, BOARD_RECENT_IDS_SQL } from "./board-query";
 import { ScoreProgressWindow } from "./score-progress";
 import { GRAPH_PAGE_SIZE, OPEN_GRAPH_CARD, workGraphChangeSchema } from "./work-graph";
-import { LaneStore, LANE_REVISION, LANE_RUNTIME_KEYS, LANE_VIEW_SQL } from "./lane-store";
+import { LaneStore, LANE_REVISION, LANE_RUNTIME_KEYS, LANE_ROW_SQL, LANE_VIEW_SQL, TERMINAL_LANE_ROWS_SQL } from "./lane-store";
 import type { HubRequestStage } from "@bridge/contracts";
 import type { ExecutorReadiness } from "@bridge/contracts";
 
@@ -4950,15 +4950,7 @@ export class KnowledgeHub {
   private boardOpenAsks(taskIds: string) {
     // open question children: the DERIVED source for awaiting_ask (phase 4 —
     // the marker was a second source of truth that could drift)
-    const openAskChildren = this.readRows("board.open_asks",
-      `SELECT r.dst_id AS parent, c.id AS id, c.created_ts AS created_ts, c.meta AS cmeta
-       FROM relations r JOIN artefacts c ON c.id = r.src_id
-       WHERE r.relation = 'child_of' AND c.status IN ('todo','in_progress','blocked')
-         AND c.type = 'question' AND json_type(c.meta, '$.ask') = 'object'
-         AND coalesce(json_extract(c.meta, '$.ask.answer'), '') = ''
-         AND r.dst_id IN (SELECT value FROM json_each(?))
-       ORDER BY c.created_ts DESC`, taskIds,
-    );
+    const openAskChildren = this.readRows("board.open_asks", BOARD_OPEN_ASKS_SQL, taskIds);
     const askChildrenByParent = new Map<string, { id: string; route: ReturnType<typeof askRoute>; to: string }[]>();
     for (const c of openAskChildren) {
       const ask = JSON.parse(String(c.cmeta ?? "{}")).ask;
@@ -5343,11 +5335,7 @@ export class KnowledgeHub {
     // attributed real releases to "unknown" (and, worse, a card re-claimed
     // inside the window re-attributed the OLD release to the NEW claimant).
     // The release stamps released_owner (the pre-release claim owner).
-    for (const r of this.readRows("score.watchdog",
-      `SELECT a.owner AS owner, e.detail AS detail FROM events e JOIN artefacts a ON a.id = e.artefact_id
-       WHERE e.op = 'transition' AND e.actor = 'system:watchdog' AND e.ts >= ?`,
-      recentTs,
-    ) as any[]) {
+    for (const r of this.readRows("score.watchdog", RECENT_WATCHDOG_TRANSITIONS_SQL, recentTs) as any[]) {
       let d: any = {};
       try { d = JSON.parse(r.detail ?? "{}"); } catch { d = {}; }
       const s = sig(String(d?.released_owner || r.owner || "") || "unknown");
@@ -6194,13 +6182,14 @@ export class KnowledgeHub {
     this.state.storage.sql.exec(CAPABILITY_SWEEP_SCHEMA);
     this.state.storage.sql.exec(LANE_VIEW_SQL);
     mark("search_and_lookup_schemas");
-    // BR#16935: the lane_cards view body changed (backlog arm pinned via
-    // INDEXED BY) — IF NOT EXISTS keeps the old definition on existing DBs,
-    // so recreate it once where the stored SQL predates the pin.
+    // IF NOT EXISTS retains the deployed view; replace the older join order
+    // atomically so outer status predicates cannot scan historical cards.
     const laneViewSql = this.one(`SELECT sql FROM sqlite_master WHERE type='view' AND name='lane_cards'`);
-    if (laneViewSql && !String(laneViewSql.sql).includes("INDEXED BY idx_artefacts_lane_key")) {
-      this.state.storage.sql.exec(`DROP VIEW lane_cards`);
-      this.state.storage.sql.exec(LANE_VIEW_SQL);
+    if (laneViewSql && !String(laneViewSql.sql).includes("FROM lane_state s CROSS JOIN artefacts a")) {
+      this.state.storage.transactionSync(() => {
+        this.state.storage.sql.exec("DROP VIEW lane_cards");
+        this.state.storage.sql.exec(LANE_VIEW_SQL);
+      });
     }
 
     mark("lane_cards_view_pin");
@@ -17853,13 +17842,7 @@ export class KnowledgeHub {
   }
 
   private laneRow(laneKeyValue: string): any {
-    return this.one(
-      `SELECT id, type, status, title, body_md, meta, tags, roles, status_ts, owner FROM lane_cards
-       WHERE json_extract(meta, '$.lane.key') = ?
-       ORDER BY CASE WHEN status IN ('done','superseded') THEN 1 ELSE 0 END ASC, created_ts DESC
-       LIMIT 1`,
-      laneKeyValue,
-    );
+    return this.readRows("train.lane", LANE_ROW_SQL, laneKeyValue, laneKeyValue)[0] ?? null;
   }
 
   /** BR#5061: the terminal card(s) carrying a lane key — the retired side of
@@ -17867,12 +17850,7 @@ export class KnowledgeHub {
    *  still live there and must migrate to the live card before the lane's
    *  history goes dark. */
   private laneTerminalRows(laneKeyValue: string): any[] {
-    return (this.readRows("train.terminal_lanes",
-      `SELECT id, status, title, meta, status_ts FROM lane_cards
-       WHERE json_extract(meta, '$.lane.key') = ? AND status IN ('done','superseded')
-       ORDER BY created_ts ASC`,
-      laneKeyValue,
-    ) ?? []) as any[];
+    return this.readRows("train.terminal_lanes", TERMINAL_LANE_ROWS_SQL, laneKeyValue, laneKeyValue);
   }
 
    /** Find-or-create the standing lane card for (repo, base). Seed config:
