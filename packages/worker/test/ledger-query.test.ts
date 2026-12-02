@@ -1,7 +1,7 @@
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "../src/kb/artefact-search-schema";
-import { DONE_TRANSITIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
+import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
 
 let mf: Miniflare;
 let stub: { fetch(url: string, init: RequestInit): Promise<Response> };
@@ -97,13 +97,20 @@ describe("canonical ledger lookups with retained unrelated receipts", () => {
 });
 
 
-it("seeks recent task completions without scanning unrelated tasks or ledger receipts", async () => {
-  await query(`CREATE TABLE artefacts(id TEXT PRIMARY KEY,type TEXT,status TEXT,owner TEXT,title TEXT,meta TEXT,status_ts INTEGER,created_ts INTEGER,updated_ts INTEGER);
+it("seeks reporting and score windows without scanning unrelated retained history", async () => {
+  await query(`CREATE TABLE artefacts(id TEXT PRIMARY KEY,type TEXT,status TEXT,owner TEXT,title TEXT,meta TEXT,status_ts INTEGER,created_ts INTEGER,updated_ts INTEGER,body_md TEXT);
     CREATE INDEX idx_artefacts_type_status ON artefacts(type, status);
     CREATE INDEX idx_ledger_action_ts ON ledger(action, ts);
     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
-    INSERT INTO artefacts(id,type,status) SELECT 'retained-'||i,'task','done' FROM n;
-    INSERT INTO artefacts(id,type,status) VALUES ('completed','task','todo'),('decision','decision','done');
+    INSERT INTO artefacts(id,type,status,owner,status_ts,created_ts,body_md)
+      SELECT 'retained-'||i,'task','done','worker',i,i,printf('%0200d',i) FROM n;
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
+    INSERT INTO ledger(ts,actor,kind,action,artefact_id,data)
+      SELECT 300010+i,'worker','mutation','transition','retained-'||i,'{"to":"blocked"}' FROM n;
+    INSERT INTO artefacts(id,type,status,owner,status_ts,created_ts,body_md) VALUES
+      ('completed','task','todo','worker',300000,300000,printf('%0200d',1)),
+      ('fallback','task','done','worker',300000,300000,'too short'),
+      ('decision','decision','done','',300000,300000,printf('%0200d',1));
     INSERT INTO ledger(ts,actor,kind,action,artefact_id,data) VALUES
       (300000,'worker','mutation','transition','completed','{"to":"done"}'),
       (299999,'worker','mutation','transition','completed','{"to":"done"}'),
@@ -111,11 +118,26 @@ it("seeks recent task completions without scanning unrelated tasks or ledger rec
       (300002,'worker','mutation','transition','missing','{"to":"done"}'),
       (300003,'worker','signal','transition','completed','{"to":"done"}'),
       (300004,'worker','mutation','transition','completed','{"status":"done"}');`);
-  const tasks = await query("SELECT id FROM artefacts WHERE type = 'task'");
+  const previousCompletions = await query(DONE_TRANSITIONS_SQL.replace("idx_ledger_done_time", "idx_ledger_action_time"), [300_000]);
+  const previousFallback = await query(`SELECT id, status_ts FROM artefacts WHERE type = 'task' AND status = 'done' AND status_ts >= ?`, [300_000]);
+  const previousScores = await query(`SELECT owner, COUNT(*) AS n FROM artefacts
+    WHERE created_ts >= ? AND LENGTH(body_md) >= 200 AND owner != '' GROUP BY owner`, [300_000]);
+  await query(HISTORY_WINDOW_SCHEMA);
+
   const completions = await query(DONE_TRANSITIONS_SQL, [300_000]);
-  expect(tasks.reads).toBeGreaterThanOrEqual(12_000);
+  const fallback = await query(RECENT_DONE_TASKS_SQL, [300_000]);
+  const scores = await query(RECENT_SCOREABLE_CREATIONS_SQL, [300_000]);
   expect(completions.rows).toEqual([{ ts: 300_000, artefact_id: "completed", data: '{"to":"done"}' }]);
-  expect(completions.reads).toBeLessThan(20);
+  expect(fallback.rows).toEqual([{ id: "fallback", status_ts: 300_000 }]);
+  expect(scores.rows).toEqual([{ owner: "worker", n: 1 }]);
+  for (const [before, after] of [[previousCompletions, completions], [previousFallback, fallback], [previousScores, scores]]) {
+    expect(before.reads).toBeGreaterThanOrEqual(12_000);
+    expect(after.rows).toEqual(before.rows);
+    expect(after.reads).toBeLessThan(20);
+  }
+  await query("UPDATE artefacts SET owner='worker' WHERE id='decision'; UPDATE artefacts SET status='todo' WHERE id='fallback';");
+  expect((await query(RECENT_SCOREABLE_CREATIONS_SQL, [300_000])).rows).toEqual([{ owner: "worker", n: 2 }]);
+  expect((await query(RECENT_DONE_TASKS_SQL, [300_000])).rows).toEqual([]);
   await query("DROP TABLE artefacts;");
 });
 

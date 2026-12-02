@@ -1,3 +1,7 @@
+const doneTransition = `kind = 'mutation' AND action = 'transition' AND data LIKE '%"to":"done"%'`;
+const doneTask = "type = 'task' AND status = 'done'";
+const scoreableCreation = "LENGTH(body_md) >= 200 AND owner != ''";
+
 /** Index the canonical append-only ledger, including queries through its two
  * compatibility views. Retained unrelated receipts must not tax every card. */
 export const LEDGER_LOOKUP_SCHEMA = `
@@ -6,6 +10,7 @@ export const LEDGER_LOOKUP_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_ledger_card_actor_time ON ledger(artefact_id,kind,actor,ts);
   CREATE INDEX IF NOT EXISTS idx_ledger_card_action_time ON ledger(artefact_id,kind,action,ts);
   CREATE INDEX IF NOT EXISTS idx_ledger_action_time ON ledger(kind,action,ts);
+  CREATE INDEX IF NOT EXISTS idx_ledger_done_time ON ledger(ts) WHERE ${doneTransition};
 `;
 export const RECENT_TASK_MUTATIONS_SQL = `SELECT ts, actor, action, summary FROM artefact_versions WHERE artefact_id = ? ORDER BY seq DESC LIMIT 50`;
 export const TASK_HISTORY_SQL = `SELECT seq, ts, actor, action, summary, data FROM artefact_versions
@@ -17,10 +22,21 @@ export const RECENT_PROGRESS_SQL = `SELECT actor, data FROM artefact_versions WH
 // Drive the lookup from the ledger window even when the planner favors the
 // artefact type/status index. Task membership is checked by primary key.
 export const DONE_TRANSITIONS_SQL = `SELECT l.ts, l.artefact_id, l.data
-  FROM ledger l INDEXED BY idx_ledger_action_time
+  FROM ledger l INDEXED BY idx_ledger_done_time
   CROSS JOIN artefacts a ON a.id = l.artefact_id
-  WHERE l.kind = 'mutation' AND l.action = 'transition' AND l.ts >= ?
-    AND l.data LIKE '%"to":"done"%' AND a.type = 'task'`;
+  WHERE ${doneTransition} AND l.ts >= ? AND a.type = 'task'`;
+
+export const HISTORY_WINDOW_SCHEMA = `
+  CREATE INDEX IF NOT EXISTS idx_artefacts_done_time ON artefacts(status_ts, id) WHERE ${doneTask};
+  CREATE INDEX IF NOT EXISTS idx_artefacts_scoreable_creation ON artefacts(created_ts, owner) WHERE ${scoreableCreation};
+`;
+
+export const RECENT_DONE_TASKS_SQL = `SELECT id, status_ts
+  FROM artefacts INDEXED BY idx_artefacts_done_time WHERE ${doneTask} AND status_ts >= ?`;
+
+export const RECENT_SCOREABLE_CREATIONS_SQL = `SELECT owner, COUNT(*) AS n
+  FROM artefacts INDEXED BY idx_artefacts_scoreable_creation
+  WHERE ${scoreableCreation} AND created_ts >= ? GROUP BY owner`;
 
 export const STALL_SESSION_LOOKUP_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_session_name_ping ON sessions(name,last_seen_ts DESC,kind);
