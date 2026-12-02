@@ -1,8 +1,9 @@
+import { ALL_OWNER_SESSIONS_SQL, BOARD_SESSIONS_SQL, OWNER_SESSION_SEEN_SQL, SESSION_RECENCY_SCHEMA } from "../src/kb/session-query";
 import { LATEST_PROGRESS_SQL, NEW_PROGRESS_SQL, ScoreProgressWindow } from "../src/kb/score-progress";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "../src/kb/artefact-search-schema";
-import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
+import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, EVENTS_AFTER_SQL, RECENT_EVENTS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
 
 let mf: Miniflare;
 let stub: { fetch(url: string, init: RequestInit): Promise<Response> };
@@ -203,12 +204,28 @@ it("seeks reporting and score windows without scanning unrelated retained histor
   await query("DROP TABLE artefacts;");
 });
 
+it("seeks forward and backward event pages without sorting the signal archive", async () => {
+  const forward = await query(EVENTS_AFTER_SQL, [200, 100]);
+  const legacy = await query(`SELECT seq,ts,actor,op,artefact_id,detail FROM events WHERE seq>? ORDER BY seq ASC LIMIT ?`, [200, 100]);
+  expect(forward.rows).toEqual(legacy.rows);
+  expect(forward.rows).toHaveLength(100);
+  expect(forward.reads).toBeLessThan(300);
+  const recent = await query(RECENT_EVENTS_SQL, [25]);
+  expect(recent.rows).toEqual((await query(`SELECT seq,ts,actor,op,artefact_id,detail FROM events WHERE seq>0 ORDER BY seq DESC LIMIT 25`)).rows);
+  expect(recent.reads).toBeLessThan(70);
+  expect((await query(EVENTS_AFTER_SQL, [Number.MAX_SAFE_INTEGER, 100])).rows).toEqual([]);
+  const plan = await query("EXPLAIN QUERY PLAN " + EVENTS_AFTER_SQL, [200, 100]);
+  expect(JSON.stringify(plan.rows)).toContain("INTEGER PRIMARY KEY");
+  expect(JSON.stringify(plan.rows)).not.toContain("TEMP B-TREE");
+});
+
 it("reads only the named session and preserves all-session and worker-only signals", async () => {
   await query(`CREATE TABLE artefacts(id TEXT,type TEXT,status TEXT,owner TEXT,title TEXT,meta TEXT,status_ts INTEGER,created_ts INTEGER,updated_ts INTEGER);
-    CREATE TABLE sessions(token_id TEXT,name TEXT,last_seen_ts INTEGER,kind TEXT,UNIQUE(token_id,name));
+    CREATE TABLE sessions(id INTEGER PRIMARY KEY,token_id TEXT,name TEXT,last_seen_ts INTEGER,kind TEXT,
+      worktree TEXT,first_seen_ts INTEGER NOT NULL DEFAULT 0,UNIQUE(token_id,name));
     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
-    INSERT INTO sessions SELECT 'token','unrelated-'||i,i,'worker' FROM n;
-    INSERT INTO sessions VALUES
+    INSERT INTO sessions(token_id,name,last_seen_ts,kind) SELECT 'token','unrelated-'||i,i,'worker' FROM n;
+    INSERT INTO sessions(token_id,name,last_seen_ts,kind) VALUES
       ('agent','active',100,'agent'),('gateway','active',300,'gateway'),('legacy','active',200,NULL);`);
   const before = await query(STALL_SESSION_PINGS_SQL, ["active"]);
   await query(STALL_SESSION_LOOKUP_SCHEMA);
@@ -217,6 +234,51 @@ it("reads only the named session and preserves all-session and worker-only signa
   expect(after.rows).toEqual([{ seen: 300, worker_seen: 200 }]);
   expect(after.reads).toBeLessThan(10);
   expect((await query(STALL_SESSION_PINGS_SQL, ["missing"])).rows).toEqual([{ seen: null, worker_seen: null }]);
+});
+
+it("seeks board recency and watchdog presence across rotated tokens without reading session history", async () => {
+  await query(`CREATE TABLE auth_tokens(id TEXT PRIMARY KEY,label TEXT,principal TEXT);
+    INSERT INTO auth_tokens VALUES ('token','worker','principal'),('agent','new-label','principal'),
+      ('gateway','other','other'),('no-session','worker','principal');
+    UPDATE sessions SET last_seen_ts=20000 WHERE token_id='agent';
+    INSERT INTO sessions(token_id,name,last_seen_ts,kind) VALUES ('legacy','newest-orphan',21000,'worker'),
+      ('token','same-time',20000,'worker');`);
+  const beforeBoard = await query(`SELECT s.token_id,s.name,s.worktree,s.first_seen_ts,s.last_seen_ts,t.label
+    FROM sessions s LEFT JOIN auth_tokens t ON t.id=s.token_id
+    ORDER BY s.last_seen_ts DESC,s.id ASC LIMIT 100`);
+  const beforeOwner = await query(`SELECT MAX(s.last_seen_ts) AS seen FROM sessions s JOIN auth_tokens t ON t.id=s.token_id
+    WHERE t.label=? OR t.principal=?`, ["principal", "principal"]);
+  const bulkBefore = await query(`SELECT t.label,t.principal,MAX(s.last_seen_ts) AS seen
+    FROM sessions s JOIN auth_tokens t ON t.id=s.token_id GROUP BY t.label,t.principal`);
+  const update = `UPDATE sessions SET last_seen_ts=last_seen_ts+1 WHERE token_id='legacy' AND name='active'`;
+  const beforeWrite = await query(update);
+  await query(SESSION_RECENCY_SCHEMA);
+  const board = await query(BOARD_SESSIONS_SQL);
+  expect(beforeBoard.reads).toBeGreaterThan(12_000);
+  expect(board.rows).toEqual(beforeBoard.rows);
+  expect(board.rows[0]).toMatchObject({ name: "newest-orphan", label: null });
+  expect(board.reads).toBeLessThan(400);
+  const owner = await query(OWNER_SESSION_SEEN_SQL, ["principal", "principal"]);
+  expect(owner.rows).toEqual(beforeOwner.rows);
+  expect(owner.rows).toEqual([{ seen: 20000 }]);
+  expect(owner.reads).toBeLessThan(25);
+  expect((await query(OWNER_SESSION_SEEN_SQL, ["missing", "missing"])).rows).toEqual([{ seen: null }]);
+  const bulk = await query(ALL_OWNER_SESSIONS_SQL);
+  // The caller already folds matching labels/principals using MAX and skips
+  // tokens without sessions. Compare that projection for both query shapes.
+  const byOwner = (rows: Record<string, unknown>[]) => {
+    const owners = new Map<string, number>();
+    for (const row of rows) {
+      if (row.seen == null) continue;
+      for (const name of [row.label, row.principal]) {
+        if (name) owners.set(String(name), Math.max(owners.get(String(name)) ?? 0, Number(row.seen)));
+      }
+    }
+    return Object.fromEntries(owners);
+  };
+  expect(byOwner(bulk.rows)).toEqual(byOwner(bulkBefore.rows));
+  expect(bulk.reads).toBeLessThan(30);
+  expect((await query(update)).writes - beforeWrite.writes).toBe(2);
 });
 
 it("folds only this card's breach signals and finds closed and legacy breach cards by key", async () => {

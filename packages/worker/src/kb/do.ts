@@ -731,10 +731,11 @@ import {
 
 import { RequestDiagnostics, SqlReadDiagnostics, type RequestTrace } from "./request-diagnostics";
 import { CURRENT_REVIEW_CANDIDATES_SQL, CURRENT_REVIEW_SQL, REVIEW_LOOKUP_SCHEMA, REVIEW_RECONCILE_BATCH_SIZE, REVIEW_RECONCILE_BATCH_SQL, REVIEW_BACKFILL_BATCH_SQL, WATCHDOG_REVIEW_LOOKUP_SCHEMA, HELD_MERGE_ADMISSIONS_SQL, RETIRE_COORDINATION_SWEEP_SQL, RETIRE_COORDINATION_FOR_TASK_SQL, DELIVERY_ADMISSION_REPLAY_SQL, LATEST_PR_MERGE_SQL } from "./review-query";
-import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL } from "./ledger-query";
+import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, EVENTS_AFTER_SQL, RECENT_EVENTS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL } from "./ledger-query";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "./artefact-search-schema";
 import { BOARD_INDEX_SCHEMA, BOARD_RECENT_IDS_SQL } from "./board-query";
 import { ScoreProgressWindow } from "./score-progress";
+import { ALL_OWNER_SESSIONS_SQL, BOARD_SESSIONS_SQL, OWNER_SESSION_SEEN_SQL, SESSION_RECENCY_SCHEMA } from "./session-query";
 import { SqlMeter } from "./sql-meter";
 import { GRAPH_PAGE_SIZE, OPEN_GRAPH_CARD, workGraphChangeSchema } from "./work-graph";
 import { LaneStore, LANE_REVISION, LANE_RUNTIME_KEYS, LANE_ROW_SQL, LANE_VIEW_SQL, TERMINAL_LANE_ROWS_SQL } from "./lane-store";
@@ -1409,10 +1410,8 @@ export class KnowledgeHub {
     const ownerStaleHours = osRow ? Math.max(1, Math.min(168, parseInt(osRow.value, 10) || 4)) : 4;
     const ownerStaleMs = ownerStaleHours * 3_600_000;
     const ownerSeen = new Map<string, number>();
-    for (const s of this.state.storage.sql.exec(
-      `SELECT t.label AS label, t.principal AS principal, MAX(s.last_seen_ts) AS seen
-       FROM sessions s JOIN auth_tokens t ON t.id = s.token_id GROUP BY t.label, t.principal`,
-    ).toArray() as any[]) {
+    for (const s of this.readRows("watchdog.owner_sessions", ALL_OWNER_SESSIONS_SQL)) {
+      if (s.seen == null) continue;
       if (s.label) ownerSeen.set(String(s.label), Math.max(ownerSeen.get(String(s.label)) ?? 0, Number(s.seen ?? 0)));
       if (s.principal) ownerSeen.set(String(s.principal), Math.max(ownerSeen.get(String(s.principal)) ?? 0, Number(s.seen ?? 0)));
     }
@@ -2040,7 +2039,7 @@ export class KnowledgeHub {
       const ownerStaleRow = this.one(`SELECT value FROM settings WHERE key = 'owner_stale_hours'`);
       const ownerStaleMs = (ownerStaleRow ? Math.max(1, Math.min(168, parseInt(String(ownerStaleRow.value), 10) || 4)) : 4) * 3_600_000;
       const ownerSeenTs = Number(this.one(
-        `SELECT MAX(s.last_seen_ts) AS seen FROM sessions s JOIN auth_tokens t ON t.id = s.token_id WHERE t.label = ? OR t.principal = ?`,
+        OWNER_SESSION_SEEN_SQL,
         String(r.owner), String(r.owner),
       )?.seen ?? 0);
       const ownerCardTs = Math.max(meta.last_progress?.ts ?? 0, meta.session_alive_ts ?? 0, claimedAt, Number(r.updated_ts ?? 0));
@@ -4941,14 +4940,8 @@ export class KnowledgeHub {
     // since=0 → the most recent window (newest first, returned oldest-first);
     // since>0 → incremental forward from the cursor.
     const rows = since > 0
-      ? this.state.storage.sql.exec(
-          `SELECT seq, ts, actor, op, artefact_id, detail FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
-          since, limit,
-        ).toArray()
-      : this.state.storage.sql.exec(
-          `SELECT seq, ts, actor, op, artefact_id, detail FROM events WHERE seq > 0 ORDER BY seq DESC LIMIT ?`,
-          limit,
-        ).toArray().reverse();
+      ? this.readRows("events.replay", EVENTS_AFTER_SQL, since, limit)
+      : this.readRows("events.recent", RECENT_EVENTS_SQL, limit).reverse();
     const events = rows.map((e: any) => ({ ...e, detail: JSON.parse(e.detail ?? "{}") }));
     return { events, last_seq: events.length ? events[events.length - 1].seq : since };
   }
@@ -5140,10 +5133,7 @@ export class KnowledgeHub {
             : roleTagged ? "" : "needs qualification — a done analysis child, an accepted decision, or the publisher's declaration";
       }
     }
-    const sessions = this.state.storage.sql.exec(
-      `SELECT s.token_id, s.name, s.worktree, s.first_seen_ts, s.last_seen_ts, t.label
-       FROM sessions s LEFT JOIN auth_tokens t ON t.id = s.token_id ORDER BY s.last_seen_ts DESC LIMIT 100`,
-    ).toArray();
+    const sessions = this.readRows("board.sessions", BOARD_SESSIONS_SQL);
     const progress = this.state.storage.sql.exec(
       `SELECT seq, ts, actor, artefact_id, detail FROM events
        WHERE op = 'progress' ORDER BY seq DESC LIMIT 120`,
@@ -6277,7 +6267,7 @@ export class KnowledgeHub {
       this.state.storage.sql.exec(CAPABILITY_WAIT_INDEX_SCHEMA);
       this.audit("system:migration", "capability_wait_index_v2", null, { key: "blocked.await_event.event", why: "BR#23279 two-shape reopen predicate" });
     }
-    this.state.storage.sql.exec(LEDGER_LOOKUP_SCHEMA + HISTORY_WINDOW_SCHEMA + STALL_SESSION_LOOKUP_SCHEMA + BREACH_CARD_LOOKUP_SCHEMA);
+    this.state.storage.sql.exec(LEDGER_LOOKUP_SCHEMA + HISTORY_WINDOW_SCHEMA + STALL_SESSION_LOOKUP_SCHEMA + SESSION_RECENCY_SCHEMA + BREACH_CARD_LOOKUP_SCHEMA);
 
     mark("audit_read_indexes");
     // BR#16935 — the coordinator's remaining full scans. BR#14766 indexed the

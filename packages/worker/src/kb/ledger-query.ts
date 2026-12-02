@@ -14,6 +14,13 @@ export const LEDGER_LOOKUP_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_ledger_done_time ON ledger(ts) WHERE ${doneTransition};
   CREATE INDEX IF NOT EXISTS idx_ledger_watchdog_transition_time ON ledger(ts) WHERE ${watchdogTransition};
 `;
+// The sequence is the ledger's INTEGER PRIMARY KEY. Avoid sorting the full
+// signal history through an action/time index before applying the page limit.
+const signalPage = `SELECT seq,ts,actor,action AS op,artefact_id,data AS detail
+  FROM ledger NOT INDEXED WHERE kind='signal'`;
+export const EVENTS_AFTER_SQL = `${signalPage} AND seq > ? ORDER BY seq ASC LIMIT ?`;
+export const RECENT_EVENTS_SQL = `${signalPage} AND seq > 0 ORDER BY seq DESC LIMIT ?`;
+
 export const RECENT_TASK_MUTATIONS_SQL = `SELECT ts, actor, action, summary FROM artefact_versions WHERE artefact_id = ? ORDER BY seq DESC LIMIT 50`;
 export const TASK_HISTORY_SQL = `SELECT seq, ts, actor, action, summary, data FROM artefact_versions
   WHERE artefact_id = ? ORDER BY seq DESC LIMIT ?`;
