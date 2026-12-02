@@ -1,7 +1,7 @@
 import { trainProvenanceRows, trainMergedProbeRows, trainTerminalOutcomeRows, trainIgnoredPrRows, trainReviewChildRows, trainSeenPrRows } from "./train-read-query";
 import { logInfraError } from "../infra-error";
 import { BOARD_OPEN_ASKS_SQL, SCOPED_ROLE_EVIDENCE_SQL, SCOPED_DECISION_EVIDENCE_SQL, SCOPED_OPEN_ASKS_SQL } from "./qualification-query";
-import { DUTY_LOOKUP_SCHEMA, backfillDutyLookup } from "./duty-lookup";
+import { ACTIVE_TASK_RECOVERY_BACKFILL_SQL, ACTIVE_TASK_RECOVERY_SQL, DUTY_LOOKUP_SCHEMA, TERMINAL_TASK_RECOVERY_BACKFILL_SQL, TERMINAL_TASK_RECOVERY_SQL, backfillDutyLookup } from "./duty-lookup";
 /**
  * KnowledgeHub Durable Object — the coordination layer's storage + rules.
  *
@@ -758,6 +758,7 @@ export class KnowledgeHub {
   }
   private readonly schemaInitialization = new SchemaInitialization();
   private dutyLookupReady: Promise<void> | undefined;
+  private dutyLookupComplete = false;
   private readonly requestDiagnostics = new RequestDiagnostics();
   // BR#16950: per-stage timing of this instance's one initializeSchema run
   // (SchemaInitialization caches it per DO instance/build). Cold-start cost
@@ -5658,10 +5659,13 @@ export class KnowledgeHub {
   }
 
   private prepareDutyLookup(): Promise<void> {
-    return this.dutyLookupReady ??= backfillDutyLookup(this.state.storage.sql).catch(error => {
-      this.dutyLookupReady = undefined;
-      throw error;
-    });
+    return this.dutyLookupReady ??= backfillDutyLookup(this.state.storage.sql).then(
+      () => { this.dutyLookupComplete = true; },
+      error => {
+        this.dutyLookupReady = undefined;
+        throw error;
+      },
+    );
   }
 
   ensureSchema(): Promise<void> {
@@ -23690,17 +23694,14 @@ export class KnowledgeHub {
   private async createTaskRecovery(
     taskId: string, reason: RecoveryReason, waitEpisode?: string, conflict?: { repo: string; pr: number },
   ): Promise<string> {
+    // While backfill is in flight, read the same source rows without the
+    // projection. Recovery can proceed without queueing writes behind it.
+    const useSubjectIndex = this.dutyLookupComplete;
     // A tracking duty parked on the eventual merge cannot repair a new
     // conflict on that same PR. Preserve its wait and dedupe the new repair
     // against every other active duty, including earlier conflict repairs.
-    const active = this.one(`SELECT id FROM artefacts WHERE type = 'task' AND status NOT IN ('done','superseded') AND (json_extract(meta, '$.machine_duty.kind') = 'task-recovery' OR (? = 'execution_environment' AND json_extract(meta, '$.machine_duty.kind') IN ('diagnostic','line_recovery'))) AND json_extract(meta, '$.machine_duty.subject') = ?
-      AND coalesce(json_extract(meta, '$.machine_duty.wait_episode'), '') = ?
-      AND NOT coalesce(? = 'conflict' AND status = 'blocked'
-        AND json_extract(meta, '$.machine_duty.reason') = 'queue_binding'
-        AND json_extract(meta, '$.blocked.await_event.event') = 'pr_merged'
-        AND json_extract(meta, '$.blocked.await_event.repo') = ?
-        AND json_extract(meta, '$.blocked.await_event.n') = ?, 0)
-      ORDER BY created_ts DESC LIMIT 1`, reason, taskId, waitEpisode ?? "", reason, conflict?.repo ?? null, conflict?.pr ?? null);
+    const active = this.one(useSubjectIndex ? ACTIVE_TASK_RECOVERY_SQL : ACTIVE_TASK_RECOVERY_BACKFILL_SQL,
+      taskId, reason, waitEpisode ?? "", reason, conflict?.repo ?? null, conflict?.pr ?? null);
     if (active) return String(active.id);
     // BR#14583 — cite, don't re-derive: the most recent DONE duty for this
     // exact (subject, wait episode) already dispositioned this park when the
@@ -23709,14 +23710,8 @@ export class KnowledgeHub {
     // sweep tick; the subject's meta carries the cite pointer.
     const subjectRow = this.one(`SELECT status, meta FROM artefacts WHERE id = ?`, taskId);
     const subjectMeta = subjectRow ? JSON.parse(String(subjectRow.meta ?? "{}")) : {};
-    const lastDone = this.one(
-      `SELECT id, status, created_ts, meta FROM artefacts
-       WHERE type = 'task' AND status IN ('done','superseded')
-         AND json_extract(meta, '$.machine_duty.kind') = 'task-recovery'
-         AND json_extract(meta, '$.machine_duty.subject') = ?
-         AND coalesce(json_extract(meta, '$.machine_duty.wait_episode'), '') = ?
-       ORDER BY created_ts DESC LIMIT 1`, taskId, waitEpisode ?? "",
-    ) as any;
+    const lastDone = this.one(useSubjectIndex ? TERMINAL_TASK_RECOVERY_SQL : TERMINAL_TASK_RECOVERY_BACKFILL_SQL,
+      taskId, waitEpisode ?? "");
     const lastDisposition = lastDone
       ? String(JSON.parse(String(lastDone.meta ?? "{}")).execution_result?.outcome ?? "") || null
       : null;

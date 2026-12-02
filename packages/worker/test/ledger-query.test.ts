@@ -3,11 +3,12 @@ import { LATEST_PROGRESS_SQL, NEW_PROGRESS_SQL, ScoreProgressWindow } from "../s
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "../src/kb/artefact-search-schema";
+import { ACTIVE_TASK_RECOVERY_BACKFILL_SQL, ACTIVE_TASK_RECOVERY_SQL, DUTY_LOOKUP_SCHEMA, TERMINAL_TASK_RECOVERY_BACKFILL_SQL, TERMINAL_TASK_RECOVERY_SQL } from "../src/kb/duty-lookup";
 import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, EVENTS_AFTER_SQL, RECENT_EVENTS_SQL, CONSENSUS_PROGRESS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
 
 let mf: Miniflare;
 let stub: { fetch(url: string, init: RequestInit): Promise<Response> };
-async function query(sql: string, args: (string | number)[] = []) {
+async function query(sql: string, args: (string | number | null)[] = []) {
   const response = await stub.fetch("https://query/", { method: "POST", body: JSON.stringify({ sql, args }) });
   expect(response.status, await response.clone().text()).toBe(200);
   return await response.json() as { rows: Record<string, unknown>[]; reads: number; writes: number };
@@ -334,6 +335,38 @@ it("seeks only active rows, with a stable cursor and bounded pages", async () =>
   expect(second.reads).toBeLessThan(12);
 });
 
+
+it("seeks recovery duties by subject and preserves episode, repair and disposition matching", async () => {
+  await query("CREATE UNIQUE INDEX artefacts_fixture_id ON artefacts(id)");
+  await query(DUTY_LOOKUP_SCHEMA);
+  await query(`INSERT INTO artefacts(id,type,status,created_ts,meta) VALUES
+    ('repair','task','todo',10,'{"machine_duty":{"subject":"BR#42","kind":"task-recovery","wait_episode":"a"}}'),
+    ('tracking','task','blocked',20,'{"machine_duty":{"subject":"BR#42","kind":"task-recovery","wait_episode":"a","reason":"queue_binding"},"blocked":{"await_event":{"event":"pr_merged","repo":"owner/repo","n":42}}}'),
+    ('diagnostic','task','todo',30,'{"machine_duty":{"subject":"BR#42","kind":"diagnostic","wait_episode":"a"}}'),
+    ('done-duty','task','done',40,'{"machine_duty":{"subject":"BR#42","kind":"task-recovery","wait_episode":"a"},"execution_result":{"outcome":"stale"}}'),
+    ('other-episode','task','superseded',50,'{"machine_duty":{"subject":"BR#42","kind":"task-recovery","wait_episode":"b"}}'),
+    ('other-subject','task','done',60,'{"machine_duty":{"subject":"BR#420","kind":"task-recovery","wait_episode":"a"}}')`);
+  const cases = [
+    { reason: "conflict", repo: "owner/repo", pr: 42, expected: "repair" },
+    { reason: "conflict", repo: "owner/repo", pr: 43, expected: "tracking" },
+    { reason: "execution_environment", repo: null, pr: null, expected: "diagnostic" },
+  ];
+  for (const { reason, repo, pr, expected } of cases) {
+    const args = ["BR#42", reason, "a", reason, repo, pr];
+    const active = await query(ACTIVE_TASK_RECOVERY_SQL, args);
+    expect(active.rows).toEqual([{ id: expected }]);
+    expect((await query(ACTIVE_TASK_RECOVERY_BACKFILL_SQL, args)).rows).toEqual(active.rows);
+    expect(active.reads).toBeLessThan(40);
+  }
+  const terminal = await query(TERMINAL_TASK_RECOVERY_SQL, ["BR#42", "a"]);
+  expect(terminal.rows).toMatchObject([{ id: "done-duty", status: "done", created_ts: 40 }]);
+  expect(JSON.parse(String(terminal.rows[0].meta)).execution_result.outcome).toBe("stale");
+  expect(terminal.reads).toBeLessThan(40);
+  const legacy = await query(TERMINAL_TASK_RECOVERY_BACKFILL_SQL, ["BR#42", "a"]);
+  expect(legacy.rows).toEqual(terminal.rows);
+  expect(legacy.reads).toBeGreaterThan(12_000);
+  expect((await query(TERMINAL_TASK_RECOVERY_SQL, ["missing", "a"])).rows).toEqual([]);
+});
 
 it("migrates the old FTS trigger and indexes only effective title or body changes", async () => {
   await query(`ALTER TABLE artefacts ADD COLUMN body_md TEXT DEFAULT '';`);

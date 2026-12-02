@@ -21,6 +21,36 @@ export const DUTY_LOOKUP_SCHEMA = `
   END;
 `;
 
+// Use the existing projection only to find candidate IDs. The artefact
+// continues to own the duty's kind, episode, wait route and disposition.
+const subjectCards = `FROM machine_duty_subjects d INDEXED BY machine_duty_subject_lookup
+  CROSS JOIN artefacts a ON a.id=d.task_id WHERE d.subject=? AND a.type='task'
+    AND json_extract(a.meta,'$.machine_duty.subject')=d.subject`;
+const unindexedSubjectCards = `FROM artefacts a WHERE json_extract(a.meta,'$.machine_duty.subject')=? AND a.type='task'`;
+
+const activeTaskRecoverySql = (cards: string) => `SELECT a.id ${cards}
+  AND a.status NOT IN ('done','superseded')
+  AND (json_extract(a.meta,'$.machine_duty.kind')='task-recovery'
+    OR (?='execution_environment' AND json_extract(a.meta,'$.machine_duty.kind') IN ('diagnostic','line_recovery')))
+  AND coalesce(json_extract(a.meta,'$.machine_duty.wait_episode'),'')=?
+  AND NOT coalesce(?='conflict' AND a.status='blocked'
+    AND json_extract(a.meta,'$.machine_duty.reason')='queue_binding'
+    AND json_extract(a.meta,'$.blocked.await_event.event')='pr_merged'
+    AND json_extract(a.meta,'$.blocked.await_event.repo')=?
+    AND json_extract(a.meta,'$.blocked.await_event.n')=?,0)
+  ORDER BY a.created_ts DESC LIMIT 1`;
+
+const terminalTaskRecoverySql = (cards: string) => `SELECT a.id,a.status,a.created_ts,a.meta ${cards}
+  AND a.status IN ('done','superseded')
+  AND json_extract(a.meta,'$.machine_duty.kind')='task-recovery'
+  AND coalesce(json_extract(a.meta,'$.machine_duty.wait_episode'),'')=?
+  ORDER BY a.created_ts DESC LIMIT 1`;
+
+export const ACTIVE_TASK_RECOVERY_SQL = activeTaskRecoverySql(subjectCards);
+export const TERMINAL_TASK_RECOVERY_SQL = terminalTaskRecoverySql(subjectCards);
+export const ACTIVE_TASK_RECOVERY_BACKFILL_SQL = activeTaskRecoverySql(unindexedSubjectCards);
+export const TERMINAL_TASK_RECOVERY_BACKFILL_SQL = terminalTaskRecoverySql(unindexedSubjectCards);
+
 export async function backfillDutyLookup(sql: SqlStorage): Promise<void> {
   const key = 'machine_duty_subject_cursor_v1';
   const saved = sql.exec<{value: string}>(`SELECT value FROM settings WHERE key=?`, key).toArray()[0];
