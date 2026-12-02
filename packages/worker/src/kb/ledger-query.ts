@@ -14,6 +14,14 @@ export const LAST_ACTOR_SIGNAL_SQL = `SELECT MAX(ts) AS ts FROM events WHERE art
 export const LAST_NUDGE_SQL = `SELECT ts FROM events WHERE artefact_id = ? AND op = 'nudge' ORDER BY ts DESC LIMIT 1`;
 export const RECENT_PROGRESS_SQL = `SELECT actor, data FROM artefact_versions WHERE action = 'progress' AND ts >= ?`;
 
+// Drive the lookup from the ledger window even when the planner favors the
+// artefact type/status index. Task membership is checked by primary key.
+export const DONE_TRANSITIONS_SQL = `SELECT l.ts, l.artefact_id, l.data
+  FROM ledger l INDEXED BY idx_ledger_action_time
+  CROSS JOIN artefacts a ON a.id = l.artefact_id
+  WHERE l.kind = 'mutation' AND l.action = 'transition' AND l.ts >= ?
+    AND l.data LIKE '%"to":"done"%' AND a.type = 'task'`;
+
 export const STALL_SESSION_LOOKUP_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_session_name_ping ON sessions(name,last_seen_ts DESC,kind);
   CREATE INDEX IF NOT EXISTS idx_stall_sweep_active ON artefacts(type)

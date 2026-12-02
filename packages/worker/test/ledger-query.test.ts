@@ -1,7 +1,7 @@
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "../src/kb/artefact-search-schema";
-import { LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
+import { DONE_TRANSITIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
 
 let mf: Miniflare;
 let stub: { fetch(url: string, init: RequestInit): Promise<Response> };
@@ -96,6 +96,28 @@ describe("canonical ledger lookups with retained unrelated receipts", () => {
   });
 });
 
+
+it("seeks recent task completions without scanning unrelated tasks or ledger receipts", async () => {
+  await query(`CREATE TABLE artefacts(id TEXT PRIMARY KEY,type TEXT,status TEXT,owner TEXT,title TEXT,meta TEXT,status_ts INTEGER,created_ts INTEGER,updated_ts INTEGER);
+    CREATE INDEX idx_artefacts_type_status ON artefacts(type, status);
+    CREATE INDEX idx_ledger_action_ts ON ledger(action, ts);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
+    INSERT INTO artefacts(id,type,status) SELECT 'retained-'||i,'task','done' FROM n;
+    INSERT INTO artefacts(id,type,status) VALUES ('completed','task','todo'),('decision','decision','done');
+    INSERT INTO ledger(ts,actor,kind,action,artefact_id,data) VALUES
+      (300000,'worker','mutation','transition','completed','{"to":"done"}'),
+      (299999,'worker','mutation','transition','completed','{"to":"done"}'),
+      (300001,'worker','mutation','transition','decision','{"to":"done"}'),
+      (300002,'worker','mutation','transition','missing','{"to":"done"}'),
+      (300003,'worker','signal','transition','completed','{"to":"done"}'),
+      (300004,'worker','mutation','transition','completed','{"status":"done"}');`);
+  const tasks = await query("SELECT id FROM artefacts WHERE type = 'task'");
+  const completions = await query(DONE_TRANSITIONS_SQL, [300_000]);
+  expect(tasks.reads).toBeGreaterThanOrEqual(12_000);
+  expect(completions.rows).toEqual([{ ts: 300_000, artefact_id: "completed", data: '{"to":"done"}' }]);
+  expect(completions.reads).toBeLessThan(20);
+  await query("DROP TABLE artefacts;");
+});
 
 it("reads only the named session and preserves all-session and worker-only signals", async () => {
   await query(`CREATE TABLE artefacts(id TEXT,type TEXT,status TEXT,owner TEXT,title TEXT,meta TEXT,status_ts INTEGER,created_ts INTEGER,updated_ts INTEGER);

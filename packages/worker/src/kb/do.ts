@@ -731,7 +731,7 @@ import {
 
 import { RequestDiagnostics, type RequestTrace } from "./request-diagnostics";
 import { CURRENT_REVIEW_CANDIDATES_SQL, CURRENT_REVIEW_SQL, REVIEW_LOOKUP_SCHEMA, REVIEW_RECONCILE_BATCH_SIZE, REVIEW_RECONCILE_BATCH_SQL, REVIEW_BACKFILL_BATCH_SQL, WATCHDOG_REVIEW_LOOKUP_SCHEMA, HELD_MERGE_ADMISSIONS_SQL, RETIRE_COORDINATION_SWEEP_SQL, RETIRE_COORDINATION_FOR_TASK_SQL, DELIVERY_ADMISSION_REPLAY_SQL, LATEST_PR_MERGE_SQL } from "./review-query";
-import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL } from "./ledger-query";
+import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA, DONE_TRANSITIONS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL } from "./ledger-query";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "./artefact-search-schema";
 import { BOARD_INDEX_SCHEMA, BOARD_RECENT_IDS_SQL } from "./board-query";
 import { GRAPH_PAGE_SIZE, OPEN_GRAPH_CARD, workGraphChangeSchema } from "./work-graph";
@@ -5443,6 +5443,7 @@ export class KnowledgeHub {
         answered_ts: Number(m.ask?.answered_ts ?? 0),
       };
     });
+    let verifyDutyBacklog: number | undefined;
     for (const t of tokens) {
       const s = sig(t.label);
       const tags: string[] = parseTags(t.tags);
@@ -5457,17 +5458,23 @@ export class KnowledgeHub {
       // verification duty backlog: role:review agents carry the pool's stalled
       // verify rounds — each one is an implementer parked in in_review.
       if (tags.includes("role:review")) {
-        s.verify_duty_backlog = this.one(
-          `SELECT COUNT(*) AS n FROM relations r JOIN artefacts c ON c.id = r.src_id JOIN artefacts p ON p.id = r.dst_id
-           WHERE r.relation = 'child_of' AND c.type = 'task' AND c.status = 'todo' AND c.owner = ''
-           AND c.roles LIKE '%"review"%' AND p.status = 'in_review'`,
-        )?.n ?? 0;
+        verifyDutyBacklog ??= this.verifyDutyBacklog();
+        s.verify_duty_backlog = verifyDutyBacklog;
       }
     }
     return [...signals.entries()]
       .filter(([label]) => !/^(system:|web$)/.test(label))
       .map(([label, s]) => ({ label, ...s, ...scoreAgent(s) }))
       .sort((a, b) => b.score - a.score);
+  }
+
+  private verifyDutyBacklog(): number {
+    const row = this.one(
+      `SELECT COUNT(*) AS n FROM relations r JOIN artefacts c ON c.id = r.src_id JOIN artefacts p ON p.id = r.dst_id
+       WHERE r.relation = 'child_of' AND c.type = 'task' AND c.status = 'todo' AND c.owner = ''
+       AND c.roles LIKE '%"review"%' AND p.status = 'in_review'`,
+    );
+    return Number(row?.n ?? 0);
   }
 
   /** GH#492 — the EXPLAIN for the behaviour score. Returns the raw, deduped
@@ -5626,11 +5633,7 @@ export class KnowledgeHub {
       // verification duty backlog: live pool state, not an event — role:review only
       const tags: string[] = parseTags(t.tags);
       if (tags.includes("role:review")) {
-        signals.verify_duty_backlog = this.one(
-          `SELECT COUNT(*) AS n FROM relations r JOIN artefacts c ON c.id = r.src_id JOIN artefacts p ON p.id = r.dst_id
-           WHERE r.relation = 'child_of' AND c.type = 'task' AND c.status = 'todo' AND c.owner = ''
-           AND c.roles LIKE '%"review"%' AND p.status = 'in_review'`,
-        )?.n ?? 0;
+        signals.verify_duty_backlog = this.verifyDutyBacklog();
       }
     }
     events.sort((a, b) => b.ts - a.ts);
@@ -13696,21 +13699,13 @@ export class KnowledgeHub {
    *  tasks whose history has compacted. Shared by metrics.throughput (BR#2937)
    *  and metrics.reports (BR#5126). */
   private doneEventsInRange(from: number): { events: DoneEvent[]; fallback: FallbackDone[] } {
-    // task ids — only tasks count (decisions/goals have their own lifecycles)
-    const taskIds = new Set(
-      (this.state.storage.sql.exec(`SELECT id FROM artefacts WHERE type = 'task'`).toArray() as any[]).map((r) => String(r.id)),
-    );
-    // done transition events in range (LIKE prefilter, JSON.parse for truth —
-    // data carries {from, to}; ask-answer rows carry {status:'done'} instead)
+    // Seek transitions in the requested time window, then look up only the
+    // referenced tasks. JSON parsing rejects malformed rows and confirms .to.
     const events: DoneEvent[] = [];
-    for (const r of this.state.storage.sql.exec(
-      `SELECT ts, artefact_id, data FROM ledger
-       WHERE kind = 'mutation' AND action = 'transition' AND ts >= ? AND data LIKE '%"to":"done"%'`,
-      from,
-    ).toArray() as any[]) {
+    for (const r of this.state.storage.sql.exec(DONE_TRANSITIONS_SQL, from).toArray()) {
       let to = "";
-      try { to = String(JSON.parse(r.data ?? "{}").to ?? ""); } catch { continue; }
-      if (to !== "done" || !taskIds.has(String(r.artefact_id))) continue;
+      try { to = String(JSON.parse(String(r.data ?? "{}")).to ?? ""); } catch { continue; }
+      if (to !== "done") continue;
       events.push({ ts: Number(r.ts), artefact_id: String(r.artefact_id) });
     }
     // compaction fallback: currently-done tasks with no done-transition row
