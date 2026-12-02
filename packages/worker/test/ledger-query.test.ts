@@ -3,7 +3,7 @@ import { LATEST_PROGRESS_SQL, NEW_PROGRESS_SQL, ScoreProgressWindow } from "../s
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "../src/kb/artefact-search-schema";
-import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, EVENTS_AFTER_SQL, RECENT_EVENTS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
+import { DONE_TRANSITIONS_SQL, HISTORY_WINDOW_SCHEMA, RECENT_DONE_TASKS_SQL, RECENT_SCOREABLE_CREATIONS_SQL, RECENT_WATCHDOG_TRANSITIONS_SQL, EVENTS_AFTER_SQL, RECENT_EVENTS_SQL, CONSENSUS_PROGRESS_SQL, LEDGER_LOOKUP_SCHEMA, RECENT_TASK_MUTATIONS_SQL, TASK_HISTORY_SQL, LAST_ACTOR_SIGNAL_SQL, LAST_NUDGE_SQL, RECENT_PROGRESS_SQL, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, STALL_SESSION_LOOKUP_SCHEMA, BREACH_EVENTS_SQL, BREACH_CARDS_SQL, BREACH_CARD_LOOKUP_SCHEMA } from "../src/kb/ledger-query";
 
 let mf: Miniflare;
 let stub: { fetch(url: string, init: RequestInit): Promise<Response> };
@@ -202,6 +202,25 @@ it("seeks reporting and score windows without scanning unrelated retained histor
   expect(watchdog.rows).toEqual([{ owner: "worker", detail: '{"released_owner":"worker"}' }]);
   expect(watchdog.reads).toBeLessThan(20);
   await query("DROP TABLE artefacts;");
+});
+
+it("reads only one consensus round's progress in ledger order", async () => {
+  await query(`INSERT INTO ledger(ts,actor,kind,action,artefact_id,summary) VALUES
+    (300,'alpha','mutation','progress','round-fixture','first contribution'),
+    (400,'alpha','mutation','transition','round-fixture','not a contribution'),
+    (500,'alpha','signal','progress','round-fixture','not a mutation'),
+    (100,'beta','mutation','progress','round-fixture','second contribution');`);
+  const archive = await query(`SELECT actor,summary FROM ledger INDEXED BY idx_ledger_kind_action_seq
+    WHERE artefact_id=? AND kind='mutation' AND action='progress' ORDER BY seq ASC`, ["round-fixture"]);
+  const bounded = await query(CONSENSUS_PROGRESS_SQL, ["round-fixture"]);
+  expect(archive.reads).toBeGreaterThan(10_000);
+  expect(bounded.rows).toEqual(archive.rows);
+  expect(bounded.rows).toEqual([
+    { actor: "alpha", summary: "first contribution" },
+    { actor: "beta", summary: "second contribution" },
+  ]);
+  expect(bounded.reads).toBeLessThan(20);
+  expect((await query(CONSENSUS_PROGRESS_SQL, ["missing-round"])).reads).toBeLessThan(5);
 });
 
 it("seeks forward and backward event pages without sorting the signal archive", async () => {

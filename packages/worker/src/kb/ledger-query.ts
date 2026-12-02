@@ -21,6 +21,10 @@ const signalPage = `SELECT seq,ts,actor,action AS op,artefact_id,data AS detail
 export const EVENTS_AFTER_SQL = `${signalPage} AND seq > ? ORDER BY seq ASC LIMIT ?`;
 export const RECENT_EVENTS_SQL = `${signalPage} AND seq > 0 ORDER BY seq DESC LIMIT ?`;
 
+// The action-first index can scan all progress receipts to tally one round.
+export const CONSENSUS_PROGRESS_SQL = `SELECT actor,summary FROM ledger INDEXED BY idx_ledger_card_kind_seq
+  WHERE artefact_id=? AND kind='mutation' AND action='progress' ORDER BY seq ASC`;
+
 export const RECENT_TASK_MUTATIONS_SQL = `SELECT ts, actor, action, summary FROM artefact_versions WHERE artefact_id = ? ORDER BY seq DESC LIMIT 50`;
 export const TASK_HISTORY_SQL = `SELECT seq, ts, actor, action, summary, data FROM artefact_versions
   WHERE artefact_id = ? ORDER BY seq DESC LIMIT ?`;
