@@ -7,9 +7,17 @@ export const HubRequestTimingSchema = z.discriminatedUnion("phase", [
   Timing.extend({ phase: z.literal("active") }),
   Timing.extend({ phase: z.literal("completed"), status: z.number().int() }),
 ]);
+const SqlCountsSchema = z.object({
+  calls: z.number().int().nonnegative(), rows_read: z.number().int().nonnegative(), rows_written: z.number().int().nonnegative(),
+});
+const SqlQueryCountsSchema = SqlCountsSchema.extend({ site: z.string(), max_rows_read: z.number().int().nonnegative() });
 export const HubDiagnosticsSchema = z.object({
   observed_at: z.number(), instance_id: z.string(), started_at: z.number(),
   active: z.array(HubRequestTimingSchema), recent: z.array(HubRequestTimingSchema),
+  sql_meter: SqlCountsSchema.extend({
+    installed: z.boolean(), dropped_cursors: z.number().int().nonnegative(),
+    by_reads: z.array(SqlQueryCountsSchema), by_writes: z.array(SqlQueryCountsSchema),
+  }).optional(),
   sql_reads: z.array(z.object({
     operation: z.string(), calls: z.number().int().nonnegative(),
     rows_read: z.number().int().nonnegative(), max_rows_read: z.number().int().nonnegative(),

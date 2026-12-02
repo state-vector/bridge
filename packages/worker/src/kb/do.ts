@@ -735,6 +735,7 @@ import { STALL_SWEEP_PAGE_SIZE, STALL_SWEEP_PAGE_SQL, STALL_SESSION_PINGS_SQL, S
 import { ARTEFACT_SEARCH_SCHEMA, ARTEFACT_SEARCH_LEGACY_TRIGGER_SQL, ARTEFACT_SEARCH_MIGRATION_SQL } from "./artefact-search-schema";
 import { BOARD_INDEX_SCHEMA, BOARD_RECENT_IDS_SQL } from "./board-query";
 import { ScoreProgressWindow } from "./score-progress";
+import { SqlMeter } from "./sql-meter";
 import { GRAPH_PAGE_SIZE, OPEN_GRAPH_CARD, workGraphChangeSchema } from "./work-graph";
 import { LaneStore, LANE_REVISION, LANE_RUNTIME_KEYS, LANE_ROW_SQL, LANE_VIEW_SQL, TERMINAL_LANE_ROWS_SQL } from "./lane-store";
 import type { HubRequestStage } from "@bridge/contracts";
@@ -748,7 +749,12 @@ function managedReviewRouteKey(project: string, route: ProviderRoute & { tier: s
 }
 
 export class KnowledgeHub {
-  constructor(private state: DurableObjectState, private env: any) {}
+  private readonly sqlMeter = new SqlMeter();
+
+  constructor(private state: DurableObjectState, private env: any) {
+    const sql = state.storage?.sql;
+    if (sql) this.sqlMeter.install(sql);
+  }
   private readonly schemaInitialization = new SchemaInitialization();
   private dutyLookupReady: Promise<void> | undefined;
   private readonly requestDiagnostics = new RequestDiagnostics();
@@ -6932,7 +6938,7 @@ export class KnowledgeHub {
             if (this.ifNoneMatchHit(request.headers.get("if-none-match"), etag)) return this.notModified(etag);
             return this.json(await this.stats(), 200, { etag });
           }
-          case "/diagnostics": return this.json({ ...this.requestDiagnostics.snapshot(), sql_reads: this.sqlReadDiagnostics.snapshot(), ...(this.lastSchemaInitStages ? { schema_init: this.lastSchemaInitStages } : {}) });
+          case "/diagnostics": return this.json({ ...this.requestDiagnostics.snapshot(), sql_reads: this.sqlReadDiagnostics.snapshot(), sql_meter: this.sqlMeter.snapshot(), ...(this.lastSchemaInitStages ? { schema_init: this.lastSchemaInitStages } : {}) });
           case "/metrics.throughput": return this.json(await this.metricsThroughput(url.searchParams));
           case "/metrics.reports": return this.json(await this.metricsReports(url.searchParams));
           case "/provenance": { const b = await this.provenanceLookup(url.searchParams); return b ? this.json(b) : this.json({ error: "no bridge provenance for this sha" }, 404); }

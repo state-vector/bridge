@@ -40,6 +40,23 @@ beforeAll(async () => {
         await this.ensureSchema(); const body=await request.json();
         try {
           if(path==='/rig/sql') {try {const cursor=this.state.storage.sql.exec(body.query,...body.params);const rows=cursor.toArray();return Response.json({rows,reads:cursor.rowsRead});} catch(error){return Response.json({error:String(error),query:String(body.query).slice(0,240)},{status:500});}}
+          if(path==='/rig/native-meter') {
+            const sql=this.state.storage.sql;
+            let reads=0,writes=0;
+            const collect=cursor=>{reads+=cursor.rowsRead;writes+=cursor.rowsWritten;};
+            this.state.storage.transactionSync(()=>{
+              collect(sql.exec('CREATE TABLE IF NOT EXISTS meter_fixture(id INTEGER PRIMARY KEY)'));
+              collect(sql.exec('INSERT INTO meter_fixture VALUES (?)',body.id));
+            });
+            for(let i=0;i<270;i++) {
+              const cursor=sql.exec('SELECT id FROM meter_fixture WHERE id=?',body.id);
+              if(i%3===0) cursor.one();
+              else if(i%3===1) cursor.raw().toArray();
+              else for(const row of cursor) { if(row.id!==body.id) throw Error('wrong row'); }
+              collect(cursor);
+            }
+            return Response.json({reads,writes});
+          }
           return new Response('not found',{status:404});
         } catch(error) {return new Response(JSON.stringify({error:String(error)}),{status:500});}
       }
@@ -120,6 +137,28 @@ beforeAll(async () => {
 }, 300_000);
 
 describe("trainStatus at production scale (BR#16950 / GH#471)", () => {
+  it("counts shared SQL reads and writes without replacing cursors, bindings or transactions", async () => {
+    const snapshot = async () => {
+      const response = await stub.fetch("https://hub/diagnostics", { method: "GET" });
+      expect(response.status).toBe(200);
+      return (await response.json() as { sql_meter: {
+        installed: boolean; dropped_cursors: number; calls: number; rows_read: number; rows_written: number;
+        by_reads: Array<{ site: string; rows_read: number }>;
+      } }).sql_meter;
+    };
+    const before = await snapshot();
+    const native = await post("rig/native-meter", { id: 42 });
+    expect(native.status, JSON.stringify(native.body)).toBe(200);
+    const after = await snapshot();
+    expect(after.installed).toBe(true);
+    expect(after.dropped_cursors).toBe(0);
+    expect(after.calls - before.calls).toBeGreaterThanOrEqual(272);
+    expect(after.rows_read - before.rows_read).toBeGreaterThanOrEqual(native.body.reads);
+    expect(after.rows_written - before.rows_written).toBeGreaterThanOrEqual(native.body.writes);
+    expect(after.by_reads.some(row => row.site.includes("TrainScaleRig.fetch") && row.rows_read >= 270)).toBe(true);
+    expect(JSON.stringify(after)).not.toContain("meter_fixture");
+  });
+
   it("seeks a lane and its predecessors without scanning terminal task history", async () => {
     const key = `${repo}@main`;
     const before = await sql("SELECT id FROM lane_cards WHERE json_extract(meta,'$.lane.key')=?", key);
