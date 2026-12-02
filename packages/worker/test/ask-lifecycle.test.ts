@@ -39,8 +39,96 @@ describe("request audience and lifecycle", () => {
     expect(askRoute({ to: "human", route: { kind: "agent_coordination" } }).kind).toBe("agent_coordination");
   });
 
+  // 2026-12-02 Ray directive: an ask addressed to the POOL is nobody's
+  // personal question. It never lands in an agent's inbox claiming to be
+  // "yours" (that presentation is what made pool asks read as questions "on"
+  // Ray); it surfaces as separate pool inventory the agent may ANSWER.
+  it("pool asks are pool inventory, never a personal inbox item", async () => {
+    const poolAsk = await call("ask.create", { to: "any", question: "Should the pool drain this drill?", options: ["Drain it", "Leave it"] });
+    expect(poolAsk.status, JSON.stringify(poolAsk.body)).toBe(200);
+    const labelAsk = await call("ask.create", { to: "split-peer", question: "Should split-peer take this one?", options: ["Take it", "Pass"] });
+    expect(labelAsk.status, JSON.stringify(labelAsk.body)).toBe(200);
+    const sessionAsk = await call("ask.create", { to: "split-peer@ses-42", question: "Is the session-scoped ask mine?", options: ["Yes", "No"] });
+    expect(sessionAsk.status, JSON.stringify(sessionAsk.body)).toBe(200);
+    const tagAsk = await call("ask.create", { to: "tag:split-cap", question: "Is the capability ask mine?", options: ["Yes", "No"] });
+    expect(tagAsk.status, JSON.stringify(tagAsk.body)).toBe(200);
+    const mine = await call("ask.inbox", { label: "split-peer", tags: ["split-cap"] });
+    expect(mine.status, JSON.stringify(mine.body)).toBe(200);
+    const inboxIds = (mine.body.inbox ?? []).map((x: any) => String(x.id));
+    const poolIds = (mine.body.pool ?? []).map((x: any) => String(x.id));
+    expect(inboxIds).toContain(String(labelAsk.body.id));
+    expect(inboxIds).toContain(String(sessionAsk.body.id));
+    expect(inboxIds).toContain(String(tagAsk.body.id));
+    expect(inboxIds).not.toContain(String(poolAsk.body.id)); // the pool is nobody's personal question
+    expect(poolIds).toContain(String(poolAsk.body.id)); // but stays visible to answerers
+    expect(poolIds).not.toContain(String(labelAsk.body.id));
+    expect(poolIds).not.toContain(String(tagAsk.body.id));
+  });
+
+  it("a human-label caller's inbox is the human decision asks; the agent pool is empty", async () => {
+    const subject = (await call("create", { type: "task", title: "Human inversion drill" })).body.id;
+    const humanAsk = await call("ask.create", {
+      to: "ray", question: "Human inversion ruling?",
+      reason: "drill — a human-label caller mirrors the For Me plane",
+      details: "Audience-split drill: a ray-directed ask surfaces for a human-label caller, never in an agent inbox or pool.",
+      options: ["(Recommended) GO", "NO-GO"], decision: decisionFixture(subject, ["(Recommended) GO", "NO-GO"]),
+    });
+    expect(humanAsk.status, JSON.stringify(humanAsk.body)).toBe(200);
+    const poolAsk = await call("ask.create", { to: "any", question: "Should the pool answer this drill?", options: ["Yes", "No"] });
+    expect(poolAsk.status, JSON.stringify(poolAsk.body)).toBe(200);
+    const mine = await call("ask.inbox", { label: "ray" });
+    expect(mine.status, JSON.stringify(mine.body)).toBe(200);
+    const inboxIds = (mine.body.inbox ?? []).map((x: any) => String(x.id));
+    expect(inboxIds).toContain(String(humanAsk.body.id));
+    expect(inboxIds).not.toContain(String(poolAsk.body.id));
+    expect(mine.body.pool ?? []).toEqual([]);
+  });
+
+  it("agent-directed work-order phrasing is rejected at file time", async () => {
+    const bad = await call("ask.create", { to: "any", question: "Can you use the current ledger and identify the flip?", options: ["Investigate", "Wait"] });
+    expect(bad.status).toBe(400);
+    expect(String(bad.body.error)).toMatch(/rephrase|work order/i);
+    const peer = await call("ask.create", { to: "split-peer", question: "Could you record the canary dependency finding?", options: ["Record", "Skip"] });
+    expect(peer.status).toBe(400);
+    // decidable questions addressed to agents pass…
+    const decision = await call("ask.create", { to: "any", question: "Should we supersede the ledger flip now or park it?", options: ["Supersede now", "Park it"] });
+    expect(decision.status, JSON.stringify(decision.body)).toBe(200);
+    // …and so does a "can" whose subject is not the reader
+    const third = await call("ask.create", { to: "any", question: "Can the visitor-only policy ask a human by default?", options: ["Yes", "No"] });
+    expect(third.status, JSON.stringify(third.body)).toBe(200);
+    // "Can you approve X?" to a HUMAN is a legitimate decision ask
+    const subject = (await call("create", { type: "task", title: "Phrasing exemption drill" })).body.id;
+    const humanOk = await call("ask.create", {
+      to: "human", question: "Can you approve the phrasing-exemption drill?",
+      reason: "drill — human decision asks keep the plain 'Can you…' shape",
+      details: "Audience-split drill: the work-order gate applies to agent-directed asks only.",
+      options: ["(Recommended) Approve", "Reject"], decision: decisionFixture(subject, ["(Recommended) Approve", "Reject"]),
+    });
+    expect(humanOk.status, JSON.stringify(humanOk.body)).toBe(200);
+  });
+
+  it("agent asks with bare BR#/PR# references must carry details", async () => {
+    const bad = await call("ask.create", { to: "any", question: "Should BR#24587 be the source of truth here?", options: ["Yes", "No"] });
+    expect(bad.status).toBe(400);
+    expect(String(bad.body.error)).toMatch(/details|reference/i);
+    const good = await call("ask.create", { to: "any", question: "Should BR#24587 be the source of truth here?", options: ["Yes", "No"], details: "BR#24587 is the canonical-ledger measurement card; treating it as source of truth means its numbers win every tie." });
+    expect(good.status, JSON.stringify(good.body)).toBe(200);
+  });
+
+  it("orient pending_asks are yours only — pool asks never present as personal direction", async () => {
+    const labelAsk = await call("ask.create", { to: "orient-peer", question: "Should orient-peer answer this?", options: ["Yes", "No"] });
+    expect(labelAsk.status, JSON.stringify(labelAsk.body)).toBe(200);
+    const poolAsk = await call("ask.create", { to: "any", question: "Should the pool take the orient drill?", options: ["Yes", "No"] });
+    expect(poolAsk.status, JSON.stringify(poolAsk.body)).toBe(200);
+    const o = await call("orient", { actor: "orient-peer", label: "orient-peer" });
+    expect(o.status, JSON.stringify(o.body)).toBe(200);
+    const pendingIds = (o.body.pending_asks ?? []).map((x: any) => String(x.id));
+    expect(pendingIds).toContain(String(labelAsk.body.id));
+    expect(pendingIds).not.toContain(String(poolAsk.body.id));
+  });
+
   it("stores a complete 240-character question without chopping it to 200", async () => {
-    const question = `Can you confirm ${"x".repeat(222)}?`;
+    const question = `Is the record ${"x".repeat(222)}?`;
     const res = await call("ask.create", { to: "peer", question, options: ["No overlap", "Overlapping edits"] });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const get = await call("get", { id: res.body.id });
@@ -99,7 +187,7 @@ describe("request audience and lifecycle", () => {
     const review = (await call("get", { id: task.review })).body;
     expect(review.body_md).toContain(`/commit/${sha}`);
     expect(review.body_md).not.toContain("gh pr view");
-    const ask = await call("ask.create", { to: "peer", question: "Can you arrange the independent check?", options: ["Arrange review", "Wait"], artefact_id: task.id });
+    const ask = await call("ask.create", { to: "peer", question: "Should the independent check be arranged now?", options: ["Arrange review", "Wait"], artefact_id: task.id });
     expect(ask.status, JSON.stringify(ask.body)).toBe(200);
     await call("transition", { id: task.review, to: "in_progress", actor: "reviewer", session: "reviewer" });
     const done = await call("transition", { id: task.review, to: "done", actor: "reviewer", session: "reviewer", review_result: await reviewOutcome((path, body) => call(path.slice(1), body), task.review, { kind: "accepted_direct_main", repo: "state-vector/bridge", commit: sha, ci_run_url: ci }), note: `Verified https://github.com/state-vector/bridge/commit/${sha} ${ci}` });

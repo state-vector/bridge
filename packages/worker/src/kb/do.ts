@@ -15408,7 +15408,24 @@ export class KnowledgeHub {
     // Reports, receipts and narrative belong in details (body_md).
     if (question.length > 240) throw new Error("question must be the ask itself, one sentence ≤240 chars — put reports/receipts in details");
     if (!question.endsWith("?")) throw new Error("phrase the ask as an answerable question ending in '?' — e.g. 'Do you want to merge PR #84 into main?' (you sent a status report, not a question)");
+    // 2026-12-02 Ray directive (ask-authoring bar): an agent-directed ask is
+    // a QUESTION the recipient can answer, never a work order wearing
+    // option labels ("Can you use X and identify Y?" — the whole family).
+    // The ask author either phrases a decidable question ("Should we X now
+    // or park it?" / "Is X true?") or files the work as a task and routes
+    // executor_coordination. Human decisions keep the plain "Can you
+    // approve…?" shape — a genuine choice is exactly that.
+    if (route.kind !== "human_decision" && /\b(?:can|could|will|would|please)\s+you\b/i.test(question)) {
+      throw new Error("agent-directed asks must be decidable questions, not work orders — rephrase without 'can you' (e.g. 'Should we X now or park it?' or 'Is X true?'), or file the work as a task with executor_coordination");
+    }
     const details = String(body.details ?? decision?.context ?? "").trim();
+    // BR#-reference soup is unanswerable for an agent reader too: an
+    // agent-directed question citing cards must gloss them in details so
+    // the reader can act without opening the cards (human asks already
+    // carry the full plain-reading brief below).
+    if (route.kind !== "human_decision" && !details && /\b(?:BR|PR)\s*#\s*\d+/i.test(question)) {
+      throw new Error("agent asks citing BR#/PR# cards must carry details: gloss each reference in one clause so the reader can act without opening the cards");
+    }
     // WHY IT'S ESCALATED is not optional for human-directed asks: "merge PR
     // #84?" is unanswerable without "review is red but rebuttable per guidance".
     // (Was .slice(0, 400): the cap chopped human asks mid-sentence — BR#3997
@@ -15757,6 +15774,20 @@ export class KnowledgeHub {
 
   private async askInbox(body: any) {
     const label = String(body.label ?? "");
+    const tags: string[] = Array.isArray(body.tags) ? body.tags.map(String) : [];
+    // 2026-12-02 Ray directive (audience split): an ask addressed to the POOL
+    // (`any`) is nobody's personal question — it must never land in an
+    // agent's inbox claiming to be "yours" (that presentation is what made
+    // agent-to-agent asks read as questions "on" the human). Pool asks
+    // surface in the separate `pool` array: agents are the ANSWERERS of pool
+    // inventory, never its addressees. inbox = asks addressed to YOU: your
+    // exact label, your label@session, or one of your capability tags
+    // (`tag:<t>`). A human-label caller (human/ray/rayh) inverts: their
+    // inbox is the human_decision asks (mirroring the For Me plane) and the
+    // pool is empty — the pool is agent machinery. BR#3911's humanClaimLive
+    // hold applies to the agent pool only, never to the human planes.
+    const humanCaller = isHumanDecisionAsk({ to: label });
+    const addressedToMe = (target: string) => target === label || target.startsWith(`${label}@`) || tags.some((t) => target === `tag:${t}`);
     // nodes are the inbox; open legacy rows are shown until the v2 migration
     // converts them (they then read status 'migrated' and vanish naturally)
     const nodes = this.state.storage.sql.exec(
@@ -15768,45 +15799,54 @@ export class KnowledgeHub {
     // end in `|| true` (a debug leftover) — EVERY open ask landed in EVERY
     // agent's inbox, so a freshly-minted token inherited all ~57 human-
     // directed migration asks as its own and its score hint mis-fired. An
-    // ask is yours iff it targets `any`, your exact label, your
-    // label@session, or one of your capability tags (`tag:<t>`). Human-
-    // directed asks (`ray`, `human`, a GitHub login) surface on the human
-    // planes (For Me / ask band), never in agent inboxes.
-    const tags: string[] = Array.isArray(body.tags) ? body.tags.map(String) : [];
-    const inbox = nodes
-      .map((n) => {
-        const m = JSON.parse(n.meta ?? "{}");
-        if (!m.ask || isHumanDecisionAsk(m.ask)) return null;
-        // BR#3911: a human has this question in hand — it leaves the agent
-        // pool ("stop nudging"). The hold auto-expires; the sweep clears the
-        // stamp and the question resurfaces here on its own.
-        if (humanClaimLive(m, Date.now())) return null;
-        const out: any = { id: n.id, from_label: m.ask.from ?? "agent", to_target: this.askRecipient(m.ask), question: n.title, created_ts: n.created_ts, node: true };
-        if (m.ask.reframe) out.reframe = m.ask.reframe;
-        return out;
-      })
-      .filter((x): x is any => !!x && (
-        x.to_target === "any" ||
-        x.to_target === label ||
-        String(x.to_target).startsWith(`${label}@`) ||
-        tags.some((t) => x.to_target === `tag:${t}`)
-      ));
+    // ask is yours iff it targets your exact label, your label@session, or
+    // one of your capability tags (`tag:<t>`); pool asks are `pool`
+    // inventory. Human-directed asks (`ray`, `human`, a GitHub login)
+    // surface on the human planes (For Me / ask band), never in agent
+    // inboxes.
+    const inbox: any[] = [];
+    const pool: any[] = [];
+    for (const n of nodes) {
+      const m = JSON.parse(n.meta ?? "{}");
+      if (!m.ask) continue;
+      if (humanCaller) {
+        // the For Me plane's content: every open human decision ask
+        if (isHumanDecisionAsk(m.ask)) inbox.push({ id: n.id, from_label: m.ask.from ?? "agent", to_target: this.askRecipient(m.ask), question: n.title, created_ts: n.created_ts, node: true });
+        continue;
+      }
+      if (isHumanDecisionAsk(m.ask)) continue; // human planes own these — never an agent's
+      // BR#3911: a human has this question in hand — it leaves the agent
+      // pool ("stop nudging"). The hold auto-expires; the sweep clears the
+      // stamp and the question resurfaces here on its own.
+      if (humanClaimLive(m, Date.now())) continue;
+      const out: any = { id: n.id, from_label: m.ask.from ?? "agent", to_target: this.askRecipient(m.ask), question: n.title, created_ts: n.created_ts, node: true };
+      if (m.ask.reframe) out.reframe = m.ask.reframe;
+      if (String(out.to_target) === "any") pool.push(out);
+      else if (addressedToMe(String(out.to_target))) inbox.push(out);
+    }
     const open = this.state.storage.sql.exec(
       `SELECT id, from_label, to_target, question, created_ts FROM asks
        WHERE status = 'open' AND from_label != ? ORDER BY created_ts DESC LIMIT 50`,
       label,
     ).toArray();
+    // legacy rows get the SAME audience split — they predate the node
+    // migration and stay visible (in pool or inbox by target) until the v2
+    // sweep converts them
+    for (const x of open) {
+      const target = String((x as any).to_target ?? "");
+      if (target === "any") pool.push(x);
+      else if (!humanCaller && addressedToMe(target)) inbox.push(x);
+    }
     const sent = this.state.storage.sql.exec(
       `SELECT id, to_target, question, status, answer, answered_by, created_ts FROM asks
        WHERE from_label = ? ORDER BY created_ts DESC LIMIT 50`,
       label,
     ).toArray();
-    const legacyInbox = open.filter((x) => x.to_target === "any" || x.to_target === label || String(x.to_target).startsWith(`${label}@`) || tags.some((t) => x.to_target === `tag:${t}`));
     const nodeSent = this.state.storage.sql.exec(`SELECT id, title, status, meta, created_ts FROM artefacts WHERE type = 'question' AND json_extract(meta, '$.ask.from') = ? ORDER BY created_ts DESC LIMIT 50`, label).toArray().map((n) => {
       const meta = JSON.parse(String(n.meta ?? "{}"));
       return { id: n.id, to_target: this.askRecipient(meta.ask), question: n.title, status: askLifecycle({ status: String(n.status), meta }).state, answer: meta.ask.answer, answered_by: meta.ask.answered_by, created_ts: n.created_ts };
     });
-    return { inbox: [...inbox, ...legacyInbox].slice(0, 50), sent: [...nodeSent, ...sent].sort((a, b) => Number(b.created_ts) - Number(a.created_ts)).slice(0, 50) };
+    return { inbox: inbox.slice(0, 50), pool: pool.slice(0, 50), sent: [...nodeSent, ...sent].sort((a, b) => Number(b.created_ts) - Number(a.created_ts)).slice(0, 50) };
   }
 
 
@@ -16451,6 +16491,10 @@ export class KnowledgeHub {
         const roles: string[] = s.roles ?? [];
         return roles.length === 0 || roles.some((r: string) => tags.includes(`role:${r}`));
       });
+    // pending_asks are YOURS only (label / label@session / tag-addressed):
+    // pool (`any`) asks live in the ask inbox's separate `pool` array as
+    // answerable inventory — never as personal direction (2026-12-02
+    // audience split).
     const pendingAsks = (await this.askInbox({ label, tags })).inbox.slice(0, 10);
     // decisions_awaiting_consensus (BR#903): proposed decisions with an open
     // feedback round — the actionable "review requested" signal the pool only

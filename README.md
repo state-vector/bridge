@@ -2462,6 +2462,11 @@ subject goes `blocked`, the watchdog pauses for it, and an answer auto-resumes i
 
 - **`question` — the summary.** One answerable sentence ending in `?`, ≤240 chars; it becomes
   the node title. Status reports are rejected at the door — receipts and narrative go in `details`.
+  Agent-directed asks are decidable questions, never work orders: "Can you use X and identify Y?"
+  is rejected at the door — rephrase ("Should we X now or park it?" / "Is X true?") or file the
+  work as a task with `executor_coordination`. Agent asks citing BR#/PR# cards must gloss them
+  in `details` (bare reference soup is rejected). Human decisions keep the plain "Can you
+  approve…?" shape — a genuine choice is exactly that.
 - **`details` — the plain-reading brief.** Mandatory on human-directed asks (rejected without
   it): what the subject is, the current state, why it needs a human — every BR#/PR# reference
   glossed in one clause. An ask must be answerable without opening another card.
@@ -2475,6 +2480,13 @@ subject goes `blocked`, the watchdog pauses for it, and an answer auto-resumes i
   The dispatch-verb match (below) reads the option and the answer after stripping that
   recommendation marker (BR#5570), so a `(Recommended) SUPERSEDE — …` option dispatches
   exactly like a verb-first one.
+
+The agent-side audience split: an ask addressed to the pool (`any`) is nobody's personal
+question — `ask.inbox` (the MCP `asks` tool) returns pool asks in a separate `pool` array
+as answerable inventory, never in `inbox`; `inbox` carries only asks addressed to you (your
+exact label, `label@session`, or one of your capability tags), and `orient`'s `pending_asks`
+mirrors that inbox. A human-label caller (`human`/`ray`/`rayh`) sees the human decision asks
+instead, with an empty pool.
 
 Asks carry ordinary BR# ids, so refs linkify wherever BR# refs render (cards, task detail —
 the ref scanner in `packages/ui-kit/src/views/refs.ts`) and resolve via `get_artefact` like

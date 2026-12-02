@@ -231,16 +231,21 @@ describe("bounded executor coordination", () => {
     const sent = await retry();
     expect(sent).toMatchObject({ state: "pending", wait_skipped: "no_live_executor" });
     const inbox = async (label: string) => (await call("ask.inbox", { label })).body.inbox;
+    const pool = async (label: string) => (await call("ask.inbox", { label })).body.pool;
     expect(await inbox("pool-peer")).not.toContainEqual(expect.objectContaining({ id: sent.id }));
     expect(await inbox(f.targetLabel)).toContainEqual(expect.objectContaining({ id: sent.id, to_target: `${f.targetLabel}@${session}` }));
     const sweep = await call("admin.ask_escalation_sweep", { now: Date.now() + 3_600_000 });
     expect(sweep.body.escalated).toContain(sent.id);
-    expect(await inbox("pool-peer")).toContainEqual(expect.objectContaining({ id: sent.id, to_target: "any" }));
+    // 2026-12-02 audience split: a pool-rerouted ask is pool inventory —
+    // visible to pool-peer as answerable inventory, never their inbox
+    expect(await pool("pool-peer")).toContainEqual(expect.objectContaining({ id: sent.id, to_target: "any" }));
+    expect(await inbox("pool-peer")).not.toContainEqual(expect.objectContaining({ id: sent.id }));
     expect(await retry()).toMatchObject({ id: sent.id, state: "pending", wait_skipped: "no_live_executor" });
 
     const token = await call("admin.mint", { label: f.targetLabel });
     await call("session.touch", { token_id: token.body.id, session });
     expect(await inbox("pool-peer")).not.toContainEqual(expect.objectContaining({ id: sent.id }));
+    expect(await pool("pool-peer")).not.toContainEqual(expect.objectContaining({ id: sent.id }));
     expect(await inbox(f.targetLabel)).toContainEqual(expect.objectContaining({ id: sent.id, to_target: `${f.targetLabel}@${session}` }));
     expect(await retry()).toMatchObject({ id: sent.id, state: "pending" });
     expect((await call("ask.answer", { id: sent.id, answer: "Recovered executor replied", actor: f.targetLabel })).status).toBe(200);
@@ -320,7 +325,7 @@ describe("BR#18305 — the normal default is preserved", () => {
     const task = await inProgressTask("BR#18305 fixture: ordinary peer coordination");
     const response = await mcpAskAgent({
       to: "any",
-      question: "Can you take the follow-up connector edit?",
+      question: "Is the follow-up connector edit yours to take?",
       options: ["No overlap", "I will take it"],
       artefact_id: task,
     });

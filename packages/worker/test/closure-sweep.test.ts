@@ -519,7 +519,7 @@ describe("duplicate-executor fence (real DO)", () => {
 // ---------- ask inbox routing (the cody inbox dump) ----------
 
 describe("askInbox addressee routing (real DO)", () => {
-  it("an agent's inbox carries only asks addressed to it: any | label | label@session | tag:<capability> — never human-directed asks", async () => {
+  it("an agent's inbox carries only asks addressed to it: label | label@session | tag:<capability> — pool ('any') asks are separate pool inventory; human-directed asks never appear", async () => {
     const subject = (await kbJson("/create", { type: "task", title: "Human routing policy" })).body.id;
     // three asks: one to the human, one to any agent, one to a capability tag
     const toHuman = await kbJson("/ask.create", {
@@ -545,9 +545,13 @@ describe("askInbox addressee routing (real DO)", () => {
     const mine = await kbJson("/ask.inbox", { label: "_direct/cody" });
     expect(mine.status).toBe(200);
     const ids = (mine.body?.inbox ?? []).map((x: any) => x.id);
-    expect(ids).toContain(String(toAny.body.id)); // any = everyone's
+    const poolIds = (mine.body?.pool ?? []).map((x: any) => x.id);
+    expect(ids).not.toContain(String(toAny.body.id)); // pool asks are nobody's personal question (2026-12-02 audience split)
+    expect(poolIds).toContain(String(toAny.body.id)); // …but pool inventory stays visible to answerers
     expect(ids).not.toContain(String(toHuman.body.id)); // human-directed — never an agent's
+    expect(poolIds).not.toContain(String(toHuman.body.id)); // nor pool inventory
     expect(ids).not.toContain(String(toTag.body.id)); // tag not mine
+    expect(poolIds).not.toContain(String(toTag.body.id)); // an addressed tag is not pool inventory
 
     // tag routing: an agent carrying the tag sees the tagged ask
     const tagged = await kbJson("/ask.inbox", { label: "drill-dd-agent", tags: ["datadog-access"] });

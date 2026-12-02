@@ -1840,7 +1840,7 @@ describe("GH#492 score.explain — the raw events behind the score", () => {
     const art = await kbJson("/create", { type: "task", title: "GH#492 artefact specimen", body_md: "x".repeat(250), owner: label });
     expect(art.status).toBe(200);
     // an ask addressed to the label, answered on time by it
-    const ask = await kbJson("/ask.create", { to: label, question: "GH#492: can you take the follow-up?", options: ["GO", "NO-GO"], actor: "gh492-asker" });
+    const ask = await kbJson("/ask.create", { to: label, question: "GH#492: is the follow-up yours to take?", options: ["GO", "NO-GO"], actor: "gh492-asker" });
     expect(ask.status).toBe(200);
     const ans = await kbJson("/ask.answer", { id: ask.body.id, answer: "GO", actor: label });
     expect(ans.status).toBe(200);

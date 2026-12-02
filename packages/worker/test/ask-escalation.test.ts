@@ -114,7 +114,7 @@ describe("ask TTL escalation (real DO)", () => {
   it("escalates an ask to a never-seen agent identity past the default TTL — same node, options intact, human-visible on the board", async () => {
     const { askId, taskId } = await askOnInProgressTask(
       "escal-ghost-agent", // never connected: no auth token, no gateway edge
-      "Will you release the carrier task now that its unblock atom can never fire?",
+      "Should the carrier task be released now that its unblock atom can never fire?",
     );
     // bound task is blocked-on-ask (rule 6) before the escalation
     const before = await kbJson("/get", { id: taskId });
@@ -160,7 +160,7 @@ describe("ask TTL escalation (real DO)", () => {
   it("below the TTL nothing escalates — even a never-seen identity gets its window", async () => {
     const { askId } = await askOnInProgressTask(
       "escal-ghost-agent",
-      "Will you release the TTL-window carrier task before its window closes?",
+      "Should the TTL-window carrier task be released before its window closes?",
     );
     // +5 min with the default 30-min TTL: aged, offline, but inside its window
     const sweep = await kbJson("/admin.ask_escalation_sweep", { now: t0 + 5 * 60_000 });
@@ -212,7 +212,7 @@ describe("ask TTL escalation (real DO)", () => {
 
   it("a typed RELEASE choice on a human_decision ask releases the subject to the pool — the BR#3822 hand-release, now typed (BR#22008)", async () => {
     const { taskId } = await askOnInProgressTask(
-      "escal-ghost-agent-3", "Will you release the third carrier task now that its atom can never fire?",
+      "escal-ghost-agent-3", "Should the third carrier task be released now that its atom can never fire?",
     );
     // BR#22008: the one-click release rides a human_decision ask whose
     // choices carry the typed action — the free-text verb dispatch
@@ -272,14 +272,14 @@ describe("ask TTL escalation (real DO)", () => {
 
     // fresh pair at the tightened TTL: ghost (offline) vs live (online)
     const ghost = await askOnInProgressTask(
-      "escal-ghost-agent-2", "Will you release the second carrier task at the tightened TTL?",
+      "escal-ghost-agent-2", "Should the second carrier task be released at the tightened TTL?",
     );
     const mint = await kbJson("/admin.mint", { label: "escal-live-agent-2", tags: [] });
     expect(mint.status, JSON.stringify(mint.body)).toBe(200);
     const ident = await kbJson("/auth.identify", { bearer: mint.body.secret });
     expect(ident.status, JSON.stringify(ident.body)).toBe(200);
     const live = await askOnInProgressTask(
-      "escal-live-agent-2", "Will you release the second live carrier task at the tightened TTL?",
+      "escal-live-agent-2", "Should the second live carrier task be released at the tightened TTL?",
     );
 
     // +6 min past the ASK'S OWN created_ts (immune to test-runtime jitter):

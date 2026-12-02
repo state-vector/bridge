@@ -332,7 +332,7 @@ export const TOOL_TABLE: ToolTable = defineToolTable({
     },
   },
   asks: {
-    description: "Your ask inbox (open asks addressed to you) + asks you sent (with answers).",
+    description: "Your ask inbox: open asks addressed to YOU (your exact label, label@session, or one of your capability tags), plus `pool` — open asks addressed to any agent, listed as pool inventory you may answer (never personal direction) — plus asks you sent (with answers). Answer via answer_ask.",
     schema: TOOL_ARG_SCHEMAS.asks,
     handler: async (_args, ctx) => text(JSON.stringify(await ctx.call("ask.inbox", { label: ctx.identity.label, tags: ctx.identity.tags }), null, 1)),
   },
