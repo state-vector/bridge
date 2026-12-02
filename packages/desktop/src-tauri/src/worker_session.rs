@@ -137,6 +137,14 @@ pub fn launch(spec: Spec, cancel: Option<Arc<AtomicBool>>) -> Result<InFlight, S
         .arg(format!("--setenv=BRIDGE_EXECUTOR_SESSION={}", spec.owner.ticket().session))
         .arg(format!("--setenv=BRIDGE_EXECUTION_FENCE={}", serde_json::to_string(&spec.owner).map_err(|e| e.to_string())?))
         .arg(format!("--property=RuntimeMaxSec={}", spec.cfg.timeout_mins.saturating_mul(60).saturating_add(180)))
+        // BR#24530 — the per-workspace memory fence. MemoryMax arms the
+        // ceiling on THIS unit; OOMPolicy=continue keeps the unit alive when
+        // the memcg OOM killer reaps the oversized process inside it, so the
+        // failure happens INSIDE the session (agent sees it, worker writes
+        // the terminal receipt) instead of the unit-wide kill that silently
+        // erased whole sessions as preferred global OOM victims.
+        .arg(format!("--property=MemoryMax={}", resource::session_ceiling_bytes(&spec.cfg)))
+        .arg("--property=OOMPolicy=continue".to_string())
         .arg(format!("--unit=bridge-worker-{}", spec.record().name().trim_end_matches(".json")))
         .arg(std::env::current_exe().map_err(|e| e.to_string())?).arg("internal-worker").arg(&path);
     // An ambiguous systemd response must not launch a second writer. The unit
@@ -208,7 +216,7 @@ fn attach_with_stop(spec: Spec, cancelled: Option<Arc<AtomicBool>>) -> Result<In
                 let mut record = request.record();
                 record.process = launch.and_then(|r| r.process);
                 if record.process.is_some() {
-                    record.work = Work::Unproven { outcome: Outcome { kind: OutcomeKind::ResultUnavailable, exit_code: None, stdout_tail: String::new(), stderr_tail: "Independent worker exited without a durable result; preserve/check kernel identity before continuation".into(), acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: None, cause: None, background_yield: None }, worktree: request.worktree.clone() };
+                    record.work = Work::Unproven { outcome: Outcome { kind: OutcomeKind::ResultUnavailable, exit_code: None, stdout_tail: String::new(), stderr_tail: "Independent worker exited without a durable result; preserve/check kernel identity before continuation".into(), acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: None, cause: None, resource: None, background_yield: None }, worktree: request.worktree.clone() };
                 } else if ["started.json", "state.json"].iter().all(|name| {
                     matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                 }) {
@@ -371,6 +379,46 @@ pub fn entry(path: &Path) -> Result<(), String> {
 fn execute(spec: Spec) -> Result<(), String> {
     execute_every(spec, Duration::from_secs(20))
 }
+/// The unit's own cgroup fence (resource.rs owns the parsing). Test builds
+/// never observe one: the test binary does not run inside a bridge-worker
+/// systemd unit, and a CI container's own memory.max is NOT our fence —
+/// reading it there would fabricate resource causes.
+fn worker_unit_fence() -> Option<resource::MemoryFence> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    let observed = fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|groups| resource::unit_cgroup_dir(&groups, std::path::Path::new("/sys/fs/cgroup")))
+        .and_then(|dir| resource::unit_memory_fence(&dir));
+    #[cfg(any(not(target_os = "linux"), test))]
+    let observed: Option<resource::MemoryFence> = None;
+    observed
+}
+
+/// BR#24530 — compare the fence counters around the turn. `Some` only when
+/// the kernel's own oom/oom_kill counters moved under an ARMED memory.max:
+/// kernel evidence, never inferred from exit codes or prose. The after-side
+/// is a parameter so tests can drive the mapping without a real cgroup.
+fn resource_fence_cause(baseline: Option<&resource::MemoryFence>, after: Option<&resource::MemoryFence>) -> Option<crate::transport::ResourceCause> {
+    let before = baseline?;
+    let after = after?;
+    if !resource::fence_fired(before, after) { return None; }
+    let ceiling_bytes = before.max_bytes.or(after.max_bytes)?;
+    let total = resource::host_memory().map(|m| m.total_bytes.saturating_add(m.swap_bytes));
+    let evidence = resource::ResourceFenceEvidence {
+        ceiling_bytes,
+        oom_before: before.events.oom, oom_after: after.events.oom,
+        oom_kill_before: before.events.oom_kill, oom_kill_after: after.events.oom_kill,
+        total_memory_bytes: total,
+    };
+    Some(crate::transport::ResourceCause {
+        class: crate::transport::ResourceCauseClass::MemoryCeiling,
+        ceiling_bytes,
+        total_memory_bytes: total,
+        evidence_line: resource::fence_evidence_line(&evidence),
+        at_ms: now_ms(),
+    })
+}
+
 fn execute_every(spec: Spec, lease_interval: Duration) -> Result<(), String> {
     let root = spec.root()?;
     let Some(_lock) = Lock::acquire(&root.join("worker.lock"))? else { return Ok(()); };
@@ -432,8 +480,19 @@ fn execute_every(spec: Spec, lease_interval: Duration) -> Result<(), String> {
     };
     let publisher = LeaseMaintenance::start(Duration::from_secs(1), status); publisher.wake();
     if fs::read(root.join("stop.json")).ok().and_then(|bytes| serde_json::from_slice::<Ownership>(&bytes).ok()).as_ref() == Some(&spec.owner) { runtime.control.stop.store(true, Ordering::SeqCst); }
-    let out = opencode::run_task(&spec.agent.workdir, &spec.agent.bin, opencode::Backend::parse(Some(&spec.agent.backend)), spec.agent.agent.as_deref(), Some(&spec.agent.model), &spec.agent.prompt,
+    // BR#24530 — arm the fence observation INSIDE this exact unit (the unit
+    // check above already proved we are the bridge-worker systemd unit). The
+    // baseline is the kernel's own oom/oom_kill counters under the enforced
+    // memory.max; `None` means no ceiling is armed on this unit (hoster
+    // override, cgroup v1) and then NO resource cause can ever be named.
+    let fence_baseline = worker_unit_fence();
+    let mut out = opencode::run_task(&spec.agent.workdir, &spec.agent.bin, opencode::Backend::parse(Some(&spec.agent.backend)), spec.agent.agent.as_deref(), Some(&spec.agent.model), &spec.agent.prompt,
         Duration::from_secs(spec.cfg.timeout_mins * 60), Some(&format!("bridge-{}", ticket.task_id)), spec.agent.resume.as_deref(), spec.agent.config.as_deref(), spec.agent.mode.as_deref(), Some(live), Some(runtime.control.clone()));
+    // BR#24530 — the counters moved under MemoryMax while the turn ran: the
+    // memory wall fired INSIDE this fenced session. Stamp the typed cause so
+    // the hub routes the release to a typed resource wait with the kernel's
+    // numbers — never a silent death, never prose classification.
+    if let Some(cause) = resource_fence_cause(fence_baseline.as_ref(), worker_unit_fence().as_ref()) { out.resource = Some(cause); }
     runtime.stop_maintenance(); publisher.stop();
     loop {
         match gateway_pipeline::capture(&spec.cfg, &ticket.task_id, &runtime, &out, spec.worktree.clone()) {
@@ -458,7 +517,7 @@ fn unlaunched(spec: &Spec, reason: String) -> Result<(), String> {
 }
 
 fn unlaunched_work(spec: &Spec, reason: String) -> Work {
-    Work::Stopped { outcome: Outcome { kind: OutcomeKind::Interrupted, exit_code: None, stdout_tail: String::new(), stderr_tail: reason, acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: None, cause: None, background_yield: None },
+    Work::Stopped { outcome: Outcome { kind: OutcomeKind::Interrupted, exit_code: None, stdout_tail: String::new(), stderr_tail: reason, acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: None, cause: None, resource: None, background_yield: None },
         writers: WriterProof::ProcessGroupEmpty, worktree: spec.worktree.clone(), step: Step::Stop }
 }
 
@@ -467,6 +526,30 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use super::super::gateway_pipeline::tests::{Hub, fixture};
+
+    /// BR#24530 — the typed cause is stamped only from kernel counter deltas
+    /// under an ARMED fence: a quiet turn, an unarmed cgroup, and a missing
+    /// baseline all yield None (never a guessed resource cause).
+    #[test]
+    fn resource_fence_cause_requires_armed_fence_and_kernel_counter_deltas() {
+        let gib = 1024u64 * 1024 * 1024;
+        let armed = |oom: u64, kill: u64| resource::MemoryFence {
+            max_bytes: Some(8 * gib), events: resource::MemoryEvents { oom, oom_kill: kill },
+        };
+        // counters moved → the typed cause with the kernel's numbers
+        let cause = resource_fence_cause(Some(&armed(0, 0)), Some(&armed(3, 1))).unwrap();
+        assert!(matches!(cause.class, crate::transport::ResourceCauseClass::MemoryCeiling));
+        assert_eq!(cause.ceiling_bytes, 8 * gib);
+        assert!(cause.evidence_line.contains("oom_kill 0→1") && cause.evidence_line.contains("MemoryMax 8589934592"));
+        assert!(cause.at_ms > 0);
+        // quiet turn → never a cause
+        assert!(resource_fence_cause(Some(&armed(2, 1)), Some(&armed(2, 1))).is_none());
+        // no ceiling armed (hoster override / cgroup v1) → cannot name a fence
+        let unarmed = resource::MemoryFence { max_bytes: None, events: resource::MemoryEvents { oom: 0, oom_kill: 0 } };
+        assert!(resource_fence_cause(Some(&unarmed), Some(&unarmed)).is_none());
+        // no baseline (fence never observed) → never a cause
+        assert!(resource_fence_cause(None, Some(&armed(3, 1))).is_none());
+    }
 
     #[test]
     fn worker_recovery_requires_original_manifest_live_lock_and_complete_kernel_facts() {

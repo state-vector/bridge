@@ -443,6 +443,10 @@ fn run(cfg: Option<DispatchConfig>) {
                     agents: None,
                     report_minutes: std::env::var("BRIDGE_REPORT_MINUTES").ok().and_then(|v| v.parse().ok()),
                     max_sessions: v.max(1),
+                    session_memory_ceiling_mb: std::env::var("BRIDGE_SESSION_MEMORY_CEILING_MB")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|&n| n > 0),
                     isolate: !matches!(std::env::var("BRIDGE_ISOLATE").as_deref(), Ok("0") | Ok("false") | Ok("no")),
                     worktree_exempt_repos: std::env::var("BRIDGE_WORKTREE_EXEMPT_REPOS")
                         .unwrap_or_default()

@@ -144,6 +144,14 @@ pub struct RunOutcome {
     /// no adapter-typed provider discriminator (transport/process/timeout);
     /// `Some` provenance drives the canonical route incident end-to-end.
     pub cause: Option<ProviderCause>,
+    /// BR#24530 — typed resource-fence provenance. `Some` means the kernel's
+    /// memcg counters moved inside the unit's MemoryMax fence while this run
+    /// executed: the session hit its memory wall (the OOM kill or reclaim
+    /// pressure happened INSIDE the fenced unit, captured in the receipt,
+    /// not a silent global reaping of the session tree). Serialized only
+    /// when present so older journals parse unchanged; prose never
+    /// classifies — only the worker that armed the fence stamps it.
+    pub resource: Option<ResourceCause>,
     /// GH#481: end-of-turn background yield evidence. `Some` ⇒ `ok` is
     /// false — a turn that ends with live processes in the runner's process
     /// group is an incomplete attempt, never a delivered success.
@@ -220,6 +228,35 @@ impl ProviderCause {
         if let Some(code) = self.code { if !line.contains(&code.to_string()) { line = format!("(code {code}) {line}"); } }
         line
     }
+}
+
+/// BR#24530 — the closed resource-cause class. One class exists today: the
+/// per-workspace memory ceiling (systemd MemoryMax on the bridge-worker
+/// unit). The class names WHICH fence fired so a release carrying it routes
+/// to a typed resource wait (escalation/re-route), never plain todo churn —
+/// and never the account-action owner path (`ProviderCauseClass` owns that
+/// vocabulary; resources are not provider incidents).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceCauseClass {
+    MemoryCeiling,
+}
+
+/// Typed resource-fence provenance (BR#24530): kernel-evidenced memory-wall
+/// hit INSIDE the unit's MemoryMax fence. Mirrors the contracts'
+/// ResourceCauseSchema field-for-field (mixed-version safe on the wire).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResourceCause {
+    pub class: ResourceCauseClass,
+    /// The enforced per-workspace ceiling (bytes) — the number the hub's
+    /// escalation ask and a re-route matcher read.
+    pub ceiling_bytes: u64,
+    /// Host RAM+swap observed at the fence (bytes), when probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_memory_bytes: Option<u64>,
+    /// One-line kernel evidence (memcg counter deltas under MemoryMax).
+    pub evidence_line: String,
+    pub at_ms: u64,
 }
 
 /// Credential-shaped substrings are redacted before any provider evidence is
@@ -725,6 +762,7 @@ impl AgentTransport for OpencodeRun {
                     session_id: None,
                     acp_parent_prompt_observed_at: None,
                     cause: None,
+                    resource: None,
                     background_yield: None,
                 };
             }
@@ -806,6 +844,7 @@ impl AgentTransport for OpencodeRun {
             session_id: None,
             acp_parent_prompt_observed_at: None,
             cause: None,
+            resource: None,
             background_yield,
         }
     }
@@ -854,6 +893,7 @@ impl AgentTransport for OpencodeAcp {
                     session_id: None,
                     acp_parent_prompt_observed_at: None,
                     cause: None,
+                    resource: None,
                     background_yield: None,
                 };
             }
@@ -1108,6 +1148,7 @@ impl AgentTransport for OpencodeAcp {
                         .then_some(last_model_response_at).flatten(),
                     session_id,
                     cause: None,
+                    resource: None,
                     background_yield,
                 }
             }
@@ -1120,6 +1161,7 @@ impl AgentTransport for OpencodeAcp {
                 session_id,
                 acp_parent_prompt_observed_at: None,
                 cause: if e.origin == AcpFailureOrigin::Response { e.cause } else { e.cause.or(retry_cause) },
+                resource: None,
                 background_yield: None,
             },
             Err(e) => {
@@ -1136,6 +1178,7 @@ impl AgentTransport for OpencodeAcp {
                     session_id,
                     acp_parent_prompt_observed_at: observed,
                     cause: if e.origin == AcpFailureOrigin::Response { e.cause } else { e.cause.or(retry_cause) },
+                    resource: None,
                     background_yield: None,
                 }
             },
@@ -1156,6 +1199,7 @@ fn acp_fail(mut child: Child, msg: String, cause: Option<ProviderCause>) -> RunO
         session_id: None,
         acp_parent_prompt_observed_at: None,
         cause,
+        resource: None,
         background_yield: None,
     }
 }
@@ -1288,6 +1332,7 @@ impl AgentTransport for KiroChat {
                     session_id: None,
                     acp_parent_prompt_observed_at: None,
                     cause: None,
+                    resource: None,
                     background_yield: None,
                 };
             }
@@ -1319,6 +1364,7 @@ impl AgentTransport for KiroChat {
             session_id,
             acp_parent_prompt_observed_at: None,
             cause: None,
+            resource: None,
             background_yield,
         }
     }

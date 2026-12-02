@@ -167,6 +167,29 @@ host per 30 minutes on the gateway-capability lane instead of silent retries, an
 `admission_cap` is published on worker status and schedule status. A capacity-1
 host has no slot to donate and stays exempt.
 
+Admission capacity itself is memory-derived (BR#24530): the effective cap is
+`min(explicit max_sessions, floor((RAM − max(RAM/4, 4GiB) + swap) / ceiling))`
+clamped to 1–64, so a 32 GB host with 16 GiB swap and the default 8 GiB
+per-session ceiling admits ~5 builders instead of a flat number that would
+thrash the host into the kernel OOM killer. The per-session ceiling is set by
+`BRIDGE_SESSION_MEMORY_CEILING_MB` (default 8192, floored at 64) and enforced
+as `MemoryMax` plus `OOMPolicy=continue` on every systemd-run worker unit —
+an oversized build dies *inside* its own fence with the kernel's memcg
+oom/oom_kill counter deltas recorded on the terminal receipt as a typed
+resource cause (`memory_ceiling`, ceiling bytes, host memory, evidence line),
+never as a silent SIGKILL. The hub routes on that cause: the release is a
+`resource_fence_release` (no failure charge — a larger model under the same
+wall changes nothing), the card parks on the typed resource wait instead of
+todo churn, retries re-enter one generation per 15-minute window, and once
+the three-attempt budget is spent the hub mints one human_decision escalation
+ask carrying the ceiling, host memory and kernel evidence — raising the
+ceiling is host configuration (`BRIDGE_SESSION_MEMORY_CEILING_MB` + gateway
+restart), which only the host operator can perform. Resource fences also
+count as launch-circuit evidence, so a host whose launches repeatedly die at
+the memory wall trips the same pause as one whose launches die at startup,
+and the wait is visible in the hold census (`independent_wait` /
+`resource_wait`) and its own `scheduler.resource_wait_census`.
+
 Review recovery follows the same foreground-first rule: historical backfill and
 current-verdict repair rotate over at most 25 cards per pass, with durable cursors
 that survive a hub restart. Admission replay and closure repair yield **between

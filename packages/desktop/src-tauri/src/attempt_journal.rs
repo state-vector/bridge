@@ -40,6 +40,11 @@ pub struct Outcome { pub kind: OutcomeKind, pub exit_code: Option<i32>, pub stdo
     /// older hubs/recovery paths parse unchanged records identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<crate::transport::ProviderCause>,
+    /// BR#24530 — typed resource-fence provenance (memory ceiling). Serialized
+    /// only when present: mixed-version journals parse unchanged, and absence
+    /// stays "no fence fired" (never guessed from prose).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<crate::transport::ResourceCause>,
     /// GH#481: end-of-turn background yield — the agent ended its turn with
     /// processes still live in the runner's process group. Serialized only
     /// when present; an absent field is a drained turn.

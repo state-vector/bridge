@@ -274,7 +274,7 @@ import { decideTakeover, type TakenOverStamp } from "./takeover.ts";
 import { CompletionContractSchema, ExecutionResultSchema, DispositionRequestSchema, ReviewSubjectSchema, HumanDeliveryApprovalSchema, completionContract, mergeCompletesTask, planTaskRecovery, HumanDecisionSchema, resolveChoice, legacyOptionAction, dutyOutcome, AcceptanceCriteriaSchema, AcceptanceCriterionSchema, type AcceptanceCriterion, type AcceptanceCriteria, type CriterionVerdict, type RecoveryReason, type CurrentTaskReview } from "@bridge/contracts";
 import { DeployCoverageStateSchema, DeployObservationSchema, TrainBranchPreparationSchema, TrainExecutionHoldSchema, TrainBranchUpdateFenceSchema, TrainQueueScanSchema, TrainCarReadinessSchema, TrainLineFactsSchema, projectTrainLine, trainBaseObservedAt, repairProgressText, taskRemediation, RecoveryOwnerMergeSchema, RecoveryMergeGateSchema, recoveryRepairScope, type RecoveryRepairScope, ReviewResultSchema, parseReviewResult, askRoute, askLifecycle, isHumanDecisionAsk, requireHumanDecision, AskTemplateSchema, composeTemplateAsk, deployCoverageReceipt, type TrainLineProjection, type ReviewResult, type IndependentReviewReceipt } from "@bridge/contracts";
 import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, recoveryEpisodeKey, recoveryIsOpen, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
-import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause } from "@bridge/contracts";
+import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, typedResourceFailure, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause, type ResourceCause } from "@bridge/contracts";
 import { continueRecoveryLineage, recoveryCauseKey } from "@bridge/contracts";
 import { StartupWaitSchema, startupWaitReason, startupProofChanged, startupPrerequisiteFingerprint, executorStartupFingerprint, type StartupWait } from "@bridge/contracts";
 import { HandoffCheckpointSchema } from "@bridge/contracts";
@@ -362,6 +362,17 @@ const LAUNCH_HEALTHY_LAUNCH_WINDOW_MS = 60 * 60_000;
  *  registration, not a signal from the launched run: signals within this skew
  *  of the claim are not "first signal since claim" (clock-skew tolerant). */
 const LAUNCH_SIGNAL_SKEW_MS = 10_000;
+/** BR#24530 — the typed resource wait's bounded retry cadence: a release whose
+ *  terminal receipt names a host resource (memory ceiling, kernel memcg
+ *  evidence) re-enters dispatch on this cadence, never as a hot loop against
+ *  the same starved host. The window is the pacing authority for retries;
+ *  sweepResourceWaits owns the exit. */
+const RESOURCE_WAIT_RETRY_MS = 15 * 60_000;
+/** BR#24530 — retries through the typed resource wait before the escalation
+ *  ask is minted (one human_decision ask with the ceiling/headroom numbers,
+ *  deduped while open; a fence AFTER an answer is new evidence and re-mints
+ *  like the provider-account churn guard). */
+const RESOURCE_WAIT_ATTEMPT_BUDGET = 3;
 /** BR#5916: the machine re-arm window for unclaimable infra anchors — when a
  *  do-not-claim anchor's typed time await expires, the sweep re-parks it on a
  *  fresh wait of this length instead of leaving an expired atom in place
@@ -1610,6 +1621,15 @@ export class KnowledgeHub {
       this.sweepExternalWaits(now);
     } catch (e) {
       this.audit("hub:proxy-watch", "sweep_error", "external_waits_sweep", { error: String((e as Error).message ?? e).slice(0, 300) });
+    }
+
+    // (F2b) BR#24530 — the typed resource-wait evaluator: resource-fenced
+    // releases re-enter on the bounded cadence, escalate to a ceiling
+    // decision once the retry budget is spent, and hold on the ask's answer.
+    try {
+      await this.sweepResourceWaits(now);
+    } catch (e) {
+      this.audit("system:scheduler", "sweep_error", "resource_waits_sweep", { error: String((e as Error).message ?? e).slice(0, 300) });
     }
 
     // (G) train-watch (BR#3516): the hub's credential-free half of the merge
@@ -3136,6 +3156,147 @@ export class KnowledgeHub {
     }
   }
 
+  /** BR#24530 — the wake/pacing evaluator for typed resource waits. A card
+   *  whose terminal receipt named a host resource (memory ceiling, kernel
+   *  memcg evidence under the unit's armed MemoryMax) parks on
+   *  meta.execution_wait {kind:"resource"}; this sweep is the wait's ONE
+   *  owner and its every exit is typed:
+   *  - before retry_at: held (bounded cadence — the starved host is never
+   *    hot-looped; the census makes the wait visible).
+   *  - past retry_at, budget not spent: the wait clears — ONE fresh dispatch
+   *    generation against the (possibly recovered) host.
+   *  - past retry_at, budget spent: ONE human_decision escalation ask with
+   *    the ceiling/headroom numbers, bound to the card (its open question
+   *    child holds dispatch); while the ask is open this sweep holds.
+   *  - the ask answered: the typed choice owns the exit — resume releases
+   *    for dispatch now; hold/local_handoff re-arm the cadence (one more
+   *    window, the human's change lands on the host) and a genuinely NEW
+   *    fence re-escalates through the new-evidence churn guard.
+   *  Never a plain todo release, never a charge, never a second sweep. */
+  private async sweepResourceWaits(now: number): Promise<Record<string, unknown>> {
+    const rows = this.state.storage.sql.exec(
+      `SELECT id, title, meta FROM artefacts WHERE type='task' AND status='todo' AND owner=''
+        AND json_extract(meta,'$.execution_wait.kind')='resource' LIMIT 50`,
+    ).toArray() as any[];
+    const census = { held_waiting_retry: 0, held_escalated: 0, released_retry: 0, released_answered: 0, rearmed_hold: 0, ids: [] as string[] };
+    for (const row of rows) {
+      const id = String(row.id);
+      let meta: any;
+      try { meta = JSON.parse(String(row.meta ?? "{}")); } catch { continue; }
+      const wait = meta?.execution_wait;
+      if (wait?.kind !== "resource") continue;
+      const fence = meta.resource_fence ?? {};
+      const attempts = Math.max(0, Number(fence.attempts ?? 0));
+      const budget = Math.max(1, Number(wait.budget ?? RESOURCE_WAIT_ATTEMPT_BUDGET));
+      const persist = () => this.state.storage.sql.exec(`UPDATE artefacts SET updated_ts=?, meta=? WHERE id=?`, now, JSON.stringify(meta), id);
+      // The escalated ask is the exit owner while open/answered.
+      const askId = typeof wait.escalated_ask_id === "string" ? wait.escalated_ask_id
+        : typeof fence.ask_id === "string" ? fence.ask_id : null;
+      if (askId) {
+        const ask = this.one(`SELECT status, meta FROM artefacts WHERE id=?`, askId) as any;
+        const askMeta = ask ? (() => { try { return JSON.parse(String(ask.meta ?? "{}")); } catch { return null; } })() : null;
+        const answer = ask && String(ask.status) === "done" ? String(askMeta?.ask?.answer ?? "").trim() : "";
+        if (!answer) {
+          census.held_escalated++; if (census.ids.length < 12) census.ids.push(id);
+          if (!ask) { // the ask row vanished (restore/migration): re-mint next pass
+            delete meta.execution_wait; persist();
+          }
+          continue;
+        }
+        // Answered: the typed choice owns the exit (BR#22008 exact-label law).
+        const decision = askMeta?.ask?.decision ?? null;
+        const choice = decision?.choices?.find((c: any) => String(c.label).trim() === answer) ?? null;
+        const action = choice?.action ?? "resume";
+        fence.answered_ts = Number(askMeta?.ask?.answered_ts ?? now);
+        meta.resource_fence = { ...fence, answered_ts: fence.answered_ts };
+        if (action === "hold" || action === "local_handoff") {
+          wait.retry_at = now + RESOURCE_WAIT_RETRY_MS;
+          meta.execution_wait = wait;
+          persist();
+          census.rearmed_hold++;
+          this.version(id, "system:scheduler", "resource_wait_rearmed",
+            `Resource escalation answered with a hold — the card stays parked on the typed resource wait for one more ${RESOURCE_WAIT_RETRY_MS / 60_000}m window; a genuinely new fence re-escalates (BR#24530)`, { ask_id: askId, answer: answer.slice(0, 120) });
+          continue;
+        }
+        delete meta.execution_wait;
+        persist();
+        census.released_answered++;
+        this.version(id, "system:scheduler", "resource_wait_released",
+          `Resource escalation answered — the typed resource wait released for dispatch (BR#24530)`, { ask_id: askId, answer: answer.slice(0, 120), released: "ask_answered" });
+        continue;
+      }
+      if (now < Number(wait.retry_at ?? 0)) { census.held_waiting_retry++; if (census.ids.length < 12) census.ids.push(id); continue; }
+      if (attempts <= budget) {
+        // One fresh dispatch generation: the cadence window exists precisely
+        // so a recovered host (freed memory, raised ceiling) gets exactly one
+        // launch per window — never a hot loop.
+        delete meta.execution_wait;
+        meta.resource_retry = { released: "retry_cadence", attempts, at: now };
+        persist();
+        census.released_retry++;
+        this.version(id, "system:scheduler", "resource_wait_released",
+          `Resource wait retry window elapsed (attempt ${attempts}/${budget}) — the card re-enters dispatch for ONE fresh generation (BR#24530)`, { released: "retry_cadence", attempts });
+        continue;
+      }
+      // Budget spent: mint the escalation ask (ceiling/headroom numbers, the
+      // live single-host path). The open question child holds the card.
+      try {
+        const ceiling = Number(fence.ceiling_bytes ?? 0);
+        const total = Number(fence.total_memory_bytes ?? 0);
+        const gib = (n: number) => `${(n / (1024 ** 3)).toFixed(1)} GiB`;
+        const question = `BR#24530: ${String(row.title ?? id).slice(0, 80)} cannot complete for memory on this host — raise the per-workspace ceiling?`;
+        const details = [
+          `A dispatched task hit the per-workspace MEMORY CEILING — the task says so instead of dying silently (Ray directive 2026-12-01).`,
+          ``,
+          `**Current state**`,
+          `- Ceiling enforced on every worker session (systemd MemoryMax): ${gib(ceiling)} (${ceiling} bytes)`,
+          `- Host memory observed at the fence: ${total > 0 ? `${gib(total)} (${total} bytes)` : "not probed"}`,
+          `- Kernel evidence: ${String(fence.evidence_line ?? "")}`,
+          `- Fence episodes on this card: ${attempts} (budget ${budget}); retries re-fired against the same ceiling.`,
+          ``,
+          `**Why a human decides**`,
+          `The ceiling is host configuration only the host operator can change: it is set by BRIDGE_SESSION_MEMORY_CEILING_MB on the gateway host (default 8192 = 8 GiB) and takes effect on gateway restart. Bridge cannot raise it.`,
+          ``,
+          `**To raise it (the recommended path)**`,
+          `1. On the gateway host, set BRIDGE_SESSION_MEMORY_CEILING_MB=16384 (16 GiB) in the gateway service environment.`,
+          `2. Restart the gateway (its systemd unit). It re-advertises the new ceiling with its capacity.`,
+          `3. Choose the first option below — the task re-enters dispatch with the new headroom.`,
+          ``,
+          `The card is parked on a typed resource wait; it does not churn the pool while you decide.`,
+        ].join("\n");
+        const decision = {
+          kind: "authority", task_id: id,
+          context: `The task cannot complete for memory: its worker sessions are fenced at ${gib(ceiling)} and the kernel OOM-killed work inside that fence ${attempts} times. Retry budget ${budget} spent; dispatch is parked on the typed resource wait.`,
+          why_human: `Raising the per-workspace memory ceiling is host configuration (BRIDGE_SESSION_MEMORY_CEILING_MB on the gateway host) — Bridge has no credential to change it, and silently retrying against the same wall is the hot loop this wait exists to prevent.`,
+          choices: [
+            { label: "(Recommended) Raised the ceiling on the host — retry now", executor: "bridge", consequence: "Bridge clears the resource wait immediately; the task re-enters dispatch against the re-advertised, higher ceiling.", action: "resume" },
+            { label: "Retry now at the current ceiling", executor: "bridge", consequence: "Bridge clears the wait and the task re-dispatches under the same ceiling — useful when the pressure was transient.", action: "resume" },
+            { label: "Hold one more window", executor: "bridge", consequence: "The card stays parked on the resource wait for one more 15m window, then retries automatically.", action: "hold" },
+          ],
+        };
+        const created = await this.askCreate({ to: "human", route: { kind: "human_decision" }, question, decision, details, artefact_id: id, urgency: "time-sensitive" }, "system:scheduler");
+        wait.escalated_ask_id = String(created.id);
+        meta.execution_wait = wait;
+        meta.resource_fence = { ...fence, ask_id: String(created.id) };
+        persist();
+        census.held_escalated++; if (census.ids.length < 12) census.ids.push(id);
+        this.version(id, "system:scheduler", "resource_escalation_ask_opened",
+          `Resource escalation ask opened after the retry budget — the card holds on the typed resource wait while the ceiling decision is made (BR#24530)`, { ask_id: String(created.id), ceiling_bytes: ceiling, total_memory_bytes: total, attempts });
+        this.audit("system:scheduler", "resource_escalation_ask_opened", id, { ask: String(created.id), ceiling_bytes: ceiling, total_memory_bytes: total, attempts, budget });
+      } catch (e) {
+        // The ask is the outbox row: a failed mint is audited, the wait stays
+        // and the next pass retries (never swallowed, never released).
+        this.audit("system:scheduler", "resource_ask_error", id, { error: String((e as Error).message ?? e).slice(0, 300) });
+      }
+    }
+    this.state.storage.sql.exec(
+      `INSERT OR REPLACE INTO settings (key, value) VALUES ('scheduler.resource_wait_census', ?)`,
+      JSON.stringify({ ts: now, ...census }),
+    );
+    if (rows.length) this.audit("system:scheduler", "resource_wait_sweep", "watchdog", { ...census });
+    return { ts: now, ...census };
+  }
+
   private async unblockProxySweep(now: number): Promise<void> {
     const periodMin = Math.max(0, Math.min(120, parseInt(this.settingValue("unblock_proxy_sweep_minutes", "15"), 10) || 15));
     if (periodMin === 0) return; // explicitly disabled
@@ -3721,6 +3882,7 @@ export class KnowledgeHub {
           // unowned todo card (nothing in flight can still resolve them);
           // handoff/lifecycle/open-ask pins keep their own owners (audited)
           const pin: string | null = this.startupWait(id) ? "startup_wait"
+            : meta.execution_wait?.kind === "resource" ? "resource_wait"
             : isExecutionWait(meta) ? "external_checks_wait"
             : openAskIds.has(id) ? "open_ask" : this.todoLifecycleHold(id, meta) ? "lifecycle_hold" : null;
           if (pin === "startup_wait" || pin === "external_checks_wait") {
@@ -3736,7 +3898,7 @@ export class KnowledgeHub {
               `dispatch hold expired (BR#23808 no-languish law): ${klass}/${pin} held ${Math.round((now - holdSince) / 3_600_000)}h past its ${ttls[klass]}m TTL — the stale pin released, the card re-enters dispatchability`, { class: klass, pin, released: true });
           } else {
             census.expired_audited++;
-            this.audit("system:scheduler", "hold_expired", id, { class: klass, released: false, pin, held_since: holdSince, ttl_minutes: ttls[klass], reason: "the pin's own owner (handoff/lifecycle/ask SLA) holds the exit" });
+            this.audit("system:scheduler", "hold_expired", id, { class: klass, released: false, pin, held_since: holdSince, ttl_minutes: ttls[klass], reason: "the pin's own owner (handoff/lifecycle/ask SLA/resource retry cadence) holds the exit" });
           }
         } else {
           // qualification (age is not evidence) + decayed execution classes:
@@ -7161,6 +7323,7 @@ export class KnowledgeHub {
         case "admin.startup_sweep":
         case "admin.awaiting_requeue_sweep":
         case "admin.external_waits_sweep":
+        case "admin.resource_waits_sweep":
         case "admin.verify_verdict_sweep":
         case "admin.ask_escalation_sweep":
         case "admin.question_claim_sweep":
@@ -7241,6 +7404,15 @@ export class KnowledgeHub {
             // their settle bound.
             this.sweepExternalWaits(Number(body.now ?? Date.now()));
             return this.json({ ok: true });
+          }
+          if (op === "admin.resource_waits_sweep") {
+            // BR#24530 drill/liveness path: runs ONLY the typed resource-wait
+            // evaluator (retry cadence → one fresh dispatch generation, or
+            // the escalation ask once the budget is spent; the ask's typed
+            // answer owns the exit). Pass now=<future epoch ms> to place the
+            // retry window deterministically.
+            const census = await this.sweepResourceWaits(Number(body.now ?? Date.now()));
+            return this.json({ ok: true, census });
           }
           if (op === "admin.verify_verdict_sweep") {
             // drill/liveness path for the BR#5377 F4 adoption pass: runs ONLY
@@ -10755,7 +10927,23 @@ export class KnowledgeHub {
         AND json_extract(request,'$.command.attempt_id')=?
         AND json_extract(request,'$.session')=? LIMIT 1`, req.id, command.generation, command.attempt_id, session);
     const finalizedLocalHandoff = command.kind === "finalize" && ["in_progress", "blocked"].includes(row.status) && meta.session === session && next.handoff.phase === "waiting";
-    const canRescheduleFinalized = (finalizeCurrentClaim || reconcileFinalizedClaim) && !this.protectedExecution(req.id, meta, true)
+    // BR#24530 — the typed resource hold. A terminal receipt whose outcome
+    // carries a resource cause (kernel memcg evidence under the unit's armed
+    // MemoryMax) says the task could not complete FOR MEMORY — not that the
+    // task failed. The release never re-enters plain todo churn: the card
+    // parks on the typed resource wait (bounded retry cadence, escalation ask
+    // after the budget) exactly where the plain release would have fired.
+    // finalize carries the outcome object; the result reconcile path reads
+    // the persisted terminal receipt's outcome (reduceExecution kept it).
+    const releaseOutcome = command.kind === "finalize" ? command.outcome
+      : command.kind === "result" ? next.terminal?.outcome : undefined;
+    const resourceFence = (finalizeCurrentClaim || reconcileFinalizedClaim)
+      && ["none", "returned"].includes(next.handoff.phase)
+      && !next.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown")
+      && typedResourceFailure(releaseOutcome) ? (releaseOutcome?.resource as ResourceCause) : null;
+    const releaseAttemptId = command.kind === "finalize" || command.kind === "result" ? command.attempt_id : undefined;
+    const canRescheduleFinalized = (finalizeCurrentClaim || reconcileFinalizedClaim) && !resourceFence
+      && !this.protectedExecution(req.id, meta, true)
       && !meta.operator_gated && !this.startupHasAsk(req.id) && !releaseHold(meta)
       && ["none", "returned"].includes(next.handoff.phase)
       && !next.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown");
@@ -10768,7 +10956,11 @@ export class KnowledgeHub {
       // same blocked account changes nothing). The provider_account
       // admission hold + the deduplicated For Me incident ask own pacing
       // instead; lifetime failure history stays immutable (untouched rows).
-      && !isAccountActionCause(command.outcome.cause)) chargeExecutionFailure(next,command.generation);
+      // BR#24530 — same law for a typed resource cause: a bigger model under
+      // the SAME MemoryMax wall changes nothing, and charging would escalate
+      // tiers on a memory starvation. The typed resource wait + escalation
+      // ask own pacing instead.
+      && !isAccountActionCause(command.outcome.cause) && !typedResourceFailure(command.outcome)) chargeExecutionFailure(next,command.generation);
     if (begunExecutor && next.attempt) {
       const resume = meta.execution_resume;
       if (resume?.kind === "coordination_checkpoint") {
@@ -10789,15 +10981,17 @@ export class KnowledgeHub {
     if (command.kind === "yield" && ((!localYield && row.status !== "in_progress") || meta.session !== session)) throw new Error("gate: yield requires the still-current task claim");
     const response = command.kind === "finalize" || reconcileFinalizedClaim ? { ...next, task_status: coordinationStop
       ? coordinationStop.outcome.state === "open" ? "blocked" : "todo"
-      : canRescheduleFinalized ? "todo" : finalizedLocalHandoff ? "blocked" : String(row.status) }
+      : resourceFence ? "todo" : canRescheduleFinalized ? "todo" : finalizedLocalHandoff ? "blocked" : String(row.status) }
       : command.kind === "await_external" ? { ...next, task_status: awaitExternalClaim ? "todo" : String(row.status) }
       : next;
     this.state.storage.transactionSync(() => {
       if (command.kind === "begin") {
         this.state.storage.sql.exec(`DELETE FROM dispatch_reservations WHERE task_id=?`, req.id);
         // BR#18328 — a new attempt invalidates any standing external wait:
-        // the intent was scoped to the attempt that declared it.
-        if (meta.execution_wait?.kind === "external_checks") delete meta.execution_wait;
+        // the intent was scoped to the attempt that declared it. BR#24530 —
+        // same law for the typed resource wait: a new attempt (human resume,
+        // fresh claim) IS a retry decision; the cadence no longer holds it.
+        if (meta.execution_wait?.kind === "external_checks" || meta.execution_wait?.kind === "resource") delete meta.execution_wait;
         // BR#14525 — the bounded resume-over-new preference: every begin whose
         // PRIOR attempt stopped interrupted consumes one unit of the task's
         // resume-priority budget. At RESUME_PRIORITY_BOUND the dispatch band
@@ -10872,6 +11066,61 @@ export class KnowledgeHub {
         this.state.storage.sql.exec(`DELETE FROM dispatch_reservations WHERE task_id=?`, req.id);
         this.version(req.id, actor, "transition", open ? "Stopped at a fenced checkpoint to wait for coordination" : "Coordination resolved while stopping; checkpoint retained for continuation",
           { from: row.status, to: open ? "blocked" : "todo", ask_id: intent.ask_id, checkpoint: intent.checkpoint_commit, state: outcome.state });
+      } else if (resourceFence) {
+        // BR#24530 — the typed resource park. The receipt names the resource
+        // (kernel evidence_line + ceiling), so the hub says so and escalates
+        // instead of re-looping the task onto the same starved host: the card
+        // parks todo on the typed resource wait (held from dispatch by
+        // isExecutionWait), re-enters on the bounded cadence via
+        // sweepResourceWaits, and the escalation ask (ceiling/headroom
+        // numbers, bound to this card) is minted once the retry budget is
+        // spent. The evidence is immutable on the card; the terminal receipt
+        // stays in execution_state for the reconciling fresh session.
+        const prior = (meta.resource_fence ?? {}) as { attempts?: unknown; first_seen?: unknown; ask_id?: unknown; answered_ts?: unknown };
+        const attempts = Math.max(0, Number(prior.attempts ?? 0)) + 1;
+        // New-evidence churn guard (the provider-account law): a fence after
+        // the escalation ask was ANSWERED is new evidence; within 60s of an
+        // answer it is the same episode re-receipted.
+        const freshAfterAnswer = typeof prior.answered_ts === "number" && resourceFence.at_ms <= prior.answered_ts + 60_000;
+        const evidence = {
+          class: resourceFence.class, ceiling_bytes: resourceFence.ceiling_bytes,
+          total_memory_bytes: resourceFence.total_memory_bytes ?? null,
+          evidence_line: resourceFence.evidence_line,
+          at_ms: resourceFence.at_ms,
+          attempts,
+          first_seen: typeof prior.first_seen === "number" && prior.first_seen > 0 ? prior.first_seen : now,
+          host: next.attempt?.host ?? null,
+          generation: next.generation, attempt_id: releaseAttemptId ?? next.attempt?.attempt_id ?? null,
+        };
+        meta.resource_fence = freshAfterAnswer ? evidence : { ...evidence, ask_id: typeof prior.ask_id === "string" ? prior.ask_id : undefined };
+        meta.execution_wait = { kind: "resource", retry_at: now + RESOURCE_WAIT_RETRY_MS, budget: RESOURCE_WAIT_ATTEMPT_BUDGET, declared_at: now };
+        if (meta.execution_resume?.kind !== "coordination_checkpoint") {
+          meta.execution_resume = { kind: "terminal_result", generation: next.generation, attempt_id: next.attempt?.attempt_id };
+        }
+        delete meta.session; delete meta.session_alive_ts; delete meta.grace_until;
+        // Launch-circuit evidence (BR#14696's own table, read BEFORE the claim
+        // delete): repeated resource fences with no healthy launch in between
+        // trip the same host-level circuit — a starved host stops being fed.
+        const fenceToken = String(this.one(`SELECT token_id FROM executor_start_claims WHERE task_id = ?`, req.id)?.token_id ?? "");
+        if (fenceToken) {
+          const circuit = this.launchFenceState();
+          this.saveLaunchFenceState({
+            consecutive: circuit.consecutive + 1, trip: circuit.trip, trip_at: circuit.trip_at,
+            tokens: [...new Set([...(circuit.tokens ?? []), fenceToken])].filter(Boolean),
+            last_failed_ts: now,
+          }, now);
+        }
+        this.state.storage.sql.exec(`UPDATE artefacts SET status='todo',owner='',status_ts=?,updated_ts=?,meta=? WHERE id=?`, now, now, JSON.stringify(meta), req.id);
+        this.state.storage.sql.exec(`DELETE FROM executor_start_claims WHERE task_id=?`, req.id);
+        this.state.storage.sql.exec(`DELETE FROM dispatch_reservations WHERE task_id=?`, req.id);
+        this.version(req.id, actor, "resource_fence_release",
+          `Resource fence named by the terminal receipt — the task could not complete for memory (${resourceFence.evidence_line}). Parked on the typed resource wait: retry ${RESOURCE_WAIT_RETRY_MS / 60_000}m cadence, attempt ${attempts}/${RESOURCE_WAIT_ATTEMPT_BUDGET}, then escalation. Never re-looped as a plain todo release.`,
+          { class: resourceFence.class, ceiling_bytes: resourceFence.ceiling_bytes, total_memory_bytes: evidence.total_memory_bytes, attempts, host: evidence.host, generation: next.generation });
+        this.audit(actor, "resource_fence_release", req.id, {
+          command_id: req.command_id, class: resourceFence.class,
+          ceiling_bytes: resourceFence.ceiling_bytes, total_memory_bytes: evidence.total_memory_bytes,
+          attempts, retry_at: now + RESOURCE_WAIT_RETRY_MS, host: evidence.host,
+        });
       } else if (canRescheduleFinalized) {
         // One scheduling path for both fresh work and terminal reconciliation.
         // Keep the exact captured outcome in execution_state; a fresh session

@@ -43,6 +43,23 @@ BR#23808 `eligible_zero_with_demand` invariant fires
 through the advertised fence itself — a parked gateway never reaches the
 schedule call, so the fence is the demand signal; same alarm, same throttle,
 composed, never forked.
+Disk is one resource class; memory is the other (BR#24530, the 2026-12-01
+directive: a task that cannot complete for resources must say so and
+escalate). Every worker session runs under a systemd `MemoryMax` ceiling
+(`BRIDGE_SESSION_MEMORY_CEILING_MB`, default 8 GiB) with `OOMPolicy=continue`,
+and the worker reads its own cgroup's `memory.events` oom/oom_kill counters
+around each run — an oversized build stamps a typed `memory_ceiling` cause
+(ceiling bytes, host memory, the kernel counter line) on its terminal receipt
+instead of dying to an unexplained SIGKILL. The hub never charges such a
+release or re-loops it as plain todo churn: the card parks on a typed
+resource wait, re-enters one dispatch generation per 15-minute window, and
+after three fenced attempts mints one human_decision escalation ask with the
+ceiling, host memory and kernel evidence — raising the ceiling is host
+configuration only the operator can change. Session admission is derived from
+the same numbers (`min(explicit cap, floor((RAM − max(RAM/4, 4 GiB) + swap) /
+ceiling))`), so a 32 GB + 16 GiB-swap host admits ~5 eight-GiB builders, and
+repeated memory fences trip the launch circuit that pauses a starved host's
+claims.
 An over-budget hold that cannot drain is an absorbing deadlock when the
 admissible bytes are open-task worktrees (BR#6992): the ladder's
 task-liveness grace holds them, and dispatch — the only thing that closes

@@ -158,6 +158,37 @@ export function providerIncidentText(cause: Pick<ProviderCause, "class" | "backe
     case "diagnostic": return `${route}: unclassified provider error — evidence preserved`;
   }
 }
+/** BR#24530 — the closed resource-cause vocabulary. One class exists today:
+ * `memory_ceiling`, the per-workspace systemd MemoryMax fence on the
+ * bridge-worker unit. A terminal receipt carrying a resource cause says the
+ * task could NOT complete for a named host resource (Ray directive
+ * 2026-12-01: say so and escalate) — the release routes to a typed resource
+ * wait, never plain todo churn, never the provider account-action owner
+ * (resources are not provider incidents; ProviderCauseClass owns that set).
+ */
+export const ResourceCauseClassSchema = z.enum(["memory_ceiling"]);
+export type ResourceCauseClass = z.infer<typeof ResourceCauseClassSchema>;
+export const ResourceCauseSchema = z.object({
+  class: ResourceCauseClassSchema,
+  /** The enforced per-workspace ceiling (bytes) — kernel-read from the unit's
+   *  own cgroup memory.max, never re-derived from config guesses. The number
+   *  an escalation ask and any re-route matcher reads. */
+  ceiling_bytes: z.number().int().positive(),
+  /** Host RAM+swap observed at the fence (bytes), when probed. */
+  total_memory_bytes: z.number().int().nonnegative().optional(),
+  /** One-line kernel evidence: memcg oom/oom_kill counter deltas under the
+   *  armed MemoryMax. Counters and a ceiling only — no secrets, no prose
+   *  classification. */
+  evidence_line: text,
+  at_ms: z.number().int().nonnegative(),
+});
+export type ResourceCause = z.infer<typeof ResourceCauseSchema>;
+/** A resource cause is always a host-resource failure demanding escalation
+ *  (ask or re-route), independent of provider incidents: any class in the
+ *  closed set means "this task cannot complete where it currently runs". */
+export function isResourceCause(resource: ResourceCause | null | undefined): boolean {
+  return resource != null;
+}
 export const ModelCapabilitySchema = z.object({
   tier: ReasoningTierSchema,
   tools: z.array(text),
@@ -191,6 +222,17 @@ export const ExecutorCapabilitiesSchema = ModelCapabilitySchema.extend({ alterna
    * surfaces this as ExecutorReadiness `resource_held` with this reason
    * instead of reading the host as silently starved. */
   resource_hold: z.object({ reason: text }).optional(),
+  /** BR#24530 — additive memory-fence facts the host advertises with its
+   * capacity: total/swap bytes observed and the per-session ceiling. The
+   * hub's resource escalation ask cites these numbers; a multi-host
+   * scheduler matches a resource wait against them (single-host today).
+   * Absent on older gateways (mixed-version safe); zero total_bytes means
+   * the host could not probe. */
+  memory: z.object({
+    total_bytes: z.number().int().nonnegative(),
+    swap_bytes: z.number().int().nonnegative(),
+    session_ceiling_bytes: z.number().int().positive(),
+  }).optional(),
 });
 export type ExecutorCapabilities = z.infer<typeof ExecutorCapabilitiesSchema>;
 export function capabilityBlockers(required: ExecutionRequirements, actual: Pick<ExecutorCapabilities, "tier" | "tools" | "environment">, host: string): string[] {
@@ -356,6 +398,11 @@ export const TerminalOutcomeSchema = z.object({
    * `default` keeps old records parseable, and the authenticated failure
    * provenance + raw sanitized evidence ride ONLY on this field (BR#8821). */
   cause: ProviderCauseSchema.optional(),
+  /** BR#24530 — typed resource-fence cause when the kernel's own memcg
+   * counters moved under the unit's armed MemoryMax during the turn. Absent
+   * on every older journal and on every unfenced host (mixed-version safe).
+   * Only the worker that armed the fence stamps it; prose never classifies. */
+  resource: ResourceCauseSchema.optional(),
   // Retain old terminal evidence for replay. Only the versioned producer
   // field certifies a parent prompt for managed review recovery.
   acp_prompt_observed_at: z.number().int().positive().optional(),
@@ -1005,6 +1052,16 @@ export function typedProviderFailure(outcome: z.infer<typeof TerminalOutcomeSche
   return cause.code === -32603 && data?.service === "session" && data.errorName === cause.error_name
     && ["provider.quota", "provider.rate-limit", "provider.no-route", "provider.transport", "provider.internal"].includes(cause.error_name ?? "")
     && cause.class !== "diagnostic";
+}
+
+/** BR#24530 — the terminal receipt names a host-resource failure: the
+ * kernel's memcg counters moved under the unit's ARMED MemoryMax while the
+ * turn ran, so the task could not complete for memory (Ray directive
+ * 2026-12-01: say so and escalate). The shape is zod-guaranteed at the
+ * execution door; this predicate is the routing authority shared by every
+ * hub consumer (release hold, audit, launch-circuit evidence, census). */
+export function typedResourceFailure(outcome: z.infer<typeof TerminalOutcomeSchema>): boolean {
+  return outcome.resource != null;
 }
 
 /** Recognize exact archived ACP failure envelopes, not empty stdout or prose

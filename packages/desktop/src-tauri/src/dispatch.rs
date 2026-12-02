@@ -27,6 +27,8 @@ mod lifecycle;
 mod attempt_journal;
 #[path = "gateway_pipeline.rs"]
 mod gateway_pipeline;
+#[path = "resource.rs"]
+mod resource;
 #[path = "worker_session.rs"]
 mod worker_session;
 #[path = "writer_scan.rs"]
@@ -142,6 +144,14 @@ pub struct DispatchConfig {
     pub gateway: Option<bool>, // Some(true): paired as gateway-class — set by pairing from the vended tags (the secret is opaque; class is a trait)
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize, // WIP limit for this node
+    /// BR#24530 — per-workspace memory ceiling (MiB) enforced on every
+    /// bridge-worker systemd unit (MemoryMax + OOMPolicy=continue) so an
+    /// oversized build fails INSIDE the session with a named typed resource
+    /// cause instead of a silent global OOM kill. Absent → the 8-GiB default
+    /// (resource::DEFAULT_SESSION_CEILING_MB). Also derives the admission cap
+    /// (effective_session_capacity) from host RAM+swap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_memory_ceiling_mb: Option<u64>,
     #[serde(default)]
     pub report_minutes: Option<u64>, // Some(n): periodic heartbeat cadence for agents; None: report like a human (meaningful steps only)
     #[serde(default = "default_isolate")] // BR#3204: enforced by default — a config
@@ -667,7 +677,13 @@ fn backend_capabilities(cfg: &DispatchConfig, name: &str, runnable: bool, worker
         else if model.as_deref().unwrap_or("").is_empty() { ModelAvailability::Unavailable { reason: "Actual configured model identity is unreported; configure it explicitly".into() } }
         else { ModelAvailability::Usable };
     facts["backend"] = json!(name); facts["model"] = json!(model); facts["projects"] = json!(bc.projects);
-    facts["availability"] = json!(availability); facts["capacity"] = json!(cfg.max_sessions.clamp(1, 64));
+    facts["availability"] = json!(availability);
+    facts["capacity"] = json!(resource::effective_session_capacity(cfg));
+    // BR#24530 — the advertised memory fence facts (headroom for a resource
+    // wait to route against, and the numbers the escalation ask cites).
+    // Additive: older hubs strip the field; a host that cannot probe keeps
+    // zeros rather than a missing shape.
+    facts["memory"] = resource::advertised_memory(cfg);
     facts["inventory_revision"] = json!(2);
     facts["config_revision"] = json!(worker_config_revision(cfg));
     facts
@@ -1231,6 +1247,10 @@ impl DispatchConfig {
                 .and_then(|v| v.parse().ok())
                 .filter(|&n| n > 0)
                 .unwrap_or_else(default_max_sessions),
+            session_memory_ceiling_mb: std::env::var("BRIDGE_SESSION_MEMORY_CEILING_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| n > 0),
             report_minutes: std::env::var("BRIDGE_REPORT_MINUTES")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1482,6 +1502,7 @@ pub fn default_config() -> DispatchConfig {
         ws: None,
         gateway: None,
         max_sessions: default_max_sessions(),
+        session_memory_ceiling_mb: None,
         report_minutes: None,
         isolate: default_isolate(),
         worktree_exempt_repos: Vec::new(),
@@ -5405,6 +5426,7 @@ mod tests {
             ws: None,
             gateway: Some(true),
             max_sessions: default_max_sessions(),
+            session_memory_ceiling_mb: None,
             report_minutes: None,
             isolate: true,
             worktree_exempt_repos: vec![],
