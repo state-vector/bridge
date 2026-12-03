@@ -3484,6 +3484,68 @@ export function admittedCloseParkBrief(input: {
 export const TRAIN_CI_BOUND_MULTIPLIER = 3;
 export const TRAIN_CI_TYPICAL_MINUTES = 20;
 
+// ---- managed lane registry (BR#25054) ----
+
+/** BR#25054 — the managed lane registry: the merge train may only operate
+ *  on repos this hub deployment manages. Before this gate the only creation
+ *  guard validated lane CONFIG (BR#4691's required-workflows refusal) but
+ *  never repo AUTHORITY — any valid owner/name minted a lane the moment a
+ *  caller acknowledged the empty-config override, which is how a corpus/
+ *  eval session's foreign merge stamp (drizzle-team/drizzle-orm, 2026-12-03)
+ *  grew two foreign lanes with full stop-the-line machinery, a dispatched
+ *  line-recovery duty and train_events rows behind them. Fail-closed shape:
+ *  a repo is managed iff its owner is the deployment org
+ *  (TRAIN_REGISTRY_DEFAULT_ORG) or it is granted by the `train_managed_repos`
+ *  setting (comma-separated; a bare `owner` admits the whole owner, an
+ *  `owner/name` admits that repo — additive, no removal form: narrowing the
+ *  registry is a deliberate deploy-time change, never a runtime one).
+ *  Everything else is refused with a named error at laneEnsure's choke
+ *  point, which every train op funnels through — so an unmanaged repo can
+ *  grow no lane, no lease, no reseed/resurrection, and no train_events row
+ *  of any kind. Foreign subjects still close through the sanctioned
+ *  observation path (pr_merged probes → delivery_pr_outcomes →
+ *  merged-provenance admission), which never touches the train. */
+export const TRAIN_REGISTRY_DEFAULT_ORG = "state-vector";
+export const TRAIN_REGISTRY_SETTING = "train_managed_repos";
+
+export type TrainRepoRegistry = { orgs: string[]; repos: string[] };
+
+/** Parse the `train_managed_repos` setting (comma-separated grants; bare
+ *  `owner` = org grant, `owner/name` = repo grant). Case-insensitive;
+ *  malformed entries drop (never widen the registry). Pure. */
+export function parseTrainRegistry(raw: string | null | undefined): TrainRepoRegistry {
+  const orgs = new Set<string>([TRAIN_REGISTRY_DEFAULT_ORG.toLowerCase()]);
+  const repos = new Set<string>();
+  for (const entry of String(raw ?? "").split(",")) {
+    const e = entry.trim().toLowerCase();
+    if (!e || /\s/.test(e)) continue;
+    // an empty segment ("/x", "x/", "a//b") is malformed, never a grant —
+    // dropped, never filtered-away to shape a wider registry.
+    const parts = e.split("/");
+    if (parts.some((p) => !p)) continue;
+    if (parts.length === 1 && /^[a-z0-9-]+$/.test(parts[0])) orgs.add(parts[0]);
+    else if (parts.length === 2 && parts.every((p) => /^[a-z0-9_.-]+$/.test(p))) repos.add(`${parts[0]}/${parts[1]}`);
+  }
+  return { orgs: [...orgs], repos: [...repos] };
+}
+
+/** Does the registry admit this repo to the train? Pure. */
+export function trainRegistryAllowsLane(registry: TrainRepoRegistry, repo: string): boolean {
+  const r = String(repo ?? "").trim().toLowerCase();
+  const parts = r.split("/").filter(Boolean);
+  if (parts.length !== 2) return false;
+  return registry.orgs.includes(parts[0]) || registry.repos.includes(r);
+}
+
+/** The named refusal — spelling deliberately DISTINCT from the BR#4691
+ *  "lane config refused" and BR#4977 "lane retired" markers: trainEvent's
+ *  catch and the verify-queue catch discriminate on those substrings, so
+ *  this error must never contain either. Consumers match on the stable
+ *  prefix "lane registry refused". */
+export function trainRegistryRefusal(repo: string): string {
+  return `lane registry refused — "${repo}" is not managed by this hub (BR#25054): lanes and train events are fail-closed to managed repos (org "${TRAIN_REGISTRY_DEFAULT_ORG}" plus "${TRAIN_REGISTRY_SETTING}" entries); foreign subjects close via observed-merge provenance, never the train`;
+}
+
 /** BR#25026 — the superseding-tip settle feed. When a merge commit's own
  *  deploy wrapper is CANCELLED-AS-SUPERSEDED (its sha is an ancestor of a
  *  newer tip that deployed green), the in-flight merge must settle on the

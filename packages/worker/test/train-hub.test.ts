@@ -5622,7 +5622,9 @@ describe("BR#5186: all-terminal reseed (real bundled worker)", () => {
 
 describe("train escalation census", () => {
   it("shows open escalations and ignores retained escalation stamps on closed work", async () => {
-    const repo = "probe/escalation-census";
+    // BR#25054: managed fixture repo — the registry is fail-closed to
+    // unmanaged repos; this drill pins the escalation census, not authority.
+    const repo = "state-vector/escalation-census";
     expect((await acquire(repo, "gw-census", { required_workflows: ["Test"] })).status).toBe(200);
     const ids: string[] = [];
     for (const status of ["todo", "superseded"]) {

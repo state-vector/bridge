@@ -4434,6 +4434,27 @@ queued for a repo whose lane is not configured stays queued on its stamps (the v
 close never fails on lane config) and becomes leasable the moment the operator seeds the
 lane; the refusal is audited at queue time.
 
+**The train only operates on managed repos (BR#25054).** A repo is managed iff
+its owner is the deployment org (`state-vector`) or it is granted via the
+`train_managed_repos` setting (comma-separated; a bare `owner` admits the whole
+owner, an `owner/name` admits that repo — additive, no removal form; narrowing
+the registry is a deliberate deploy-time change, never a runtime one). Every
+other repo is refused with the named `lane registry refused` error at
+`laneEnsure` — the single choke point every train op funnels through
+(train.lane, lease acquire, train.event, train.ci, bisect, carry, queue_facts,
+verify-queue) — BEFORE the terminal-lane/reseed block, so an unmanaged repo can
+neither be created nor resurrected, and no `allow_empty_workflows` override can
+buy authority it never had: the 2026-12-03 incident (drizzle-team/drizzle-orm)
+minted two foreign lanes, a dispatched line-recovery duty and train_events rows
+through exactly this hole — the config guard validated required-workflows,
+never repo authority. The verify close never fails on the refusal either: the
+queue-time catch audits `train_queued_lane_unmanaged` and the card stays queued
+on its stamps. Foreign subjects still close through the sanctioned observation
+path — `pr_merged` probes → `delivery_pr_outcomes` → merged-provenance
+admission — which never touches the train; provenance and outcome rows stay
+repo-agnostic by design (they are the evidence store, not the train ledger, and
+the hub-side `merged`/`landed` ledger stamps are registry-guarded too).
+
 ## The knowledge channel: typed faults, never HTML (BR#4212)
 
 Every arm of the knowledge channel — the DO fetch entry, the worker's

@@ -172,37 +172,41 @@ describe("BR#5751: the direct 'merge-train: queued' parent park rides trainQueue
 
 describe("BR#5751: the awaiting lane is base-scoped (BR#4977 law on the awaiting leg)", () => {
   it("fix 3 — another base's awaiting card never lists on this lane; pr_stats excludes it too", async () => {
-    const lane = await post("/train.lane", { repo: "o/r", base: "main", spec: { required_workflows: ["Test"] } });
+    // BR#25054: the fixture repo must be managed (state-vector org) — the
+    // lane registry is fail-closed to unmanaged repos now; this drill pins
+    // base-scoping, not repo authority.
+    const REPO = "state-vector/base-scope-fixture";
+    const lane = await post("/train.lane", { repo: REPO, base: "main", spec: { required_workflows: ["Test"] } });
     expect(lane.status).toBe(200);
 
     // awaiting card on THIS lane's base
-    const aid = await awaitingCard("BR#5751 awaiting main-base leg", 11, OLD, "main", "o/r");
+    const aid = await awaitingCard("BR#5751 awaiting main-base leg", 11, OLD, "main", REPO);
     await post("/transition", {
       id: aid, to: "blocked",
       note: `Awaiting review (verdict BR#1, anchored at head ${OLD.slice(0, 9)}) — rig park`,
-      await_event: { event: "pr_merged", repo: "o/r", n: 11 },
+      await_event: { event: "pr_merged", repo: REPO, n: 11 },
     });
     // awaiting card on ANOTHER base of the same repo — the ghost row class
-    const bid = await awaitingCard("BR#5751 awaiting release-base leg", 12, OLD, "release/1", "o/r");
+    const bid = await awaitingCard("BR#5751 awaiting release-base leg", 12, OLD, "release/1", REPO);
     await post("/transition", {
       id: bid, to: "blocked",
       note: `Awaiting review (verdict BR#2, anchored at head ${OLD.slice(0, 9)}) — rig park`,
-      await_event: { event: "pr_merged", repo: "o/r", n: 12 },
+      await_event: { event: "pr_merged", repo: REPO, n: 12 },
     });
     // an in_progress impl card riding the other base — not this lane's impl work
     const c = await post("/create", {
       type: "task",
       title: "BR#5751 release-base impl",
-      meta: { ...prCard("o/r", 13, OLD, "release/1"), merge_train: { state: "queued", pr: 13, repo: "o/r" } },
+      meta: { ...prCard(REPO, 13, OLD, "release/1"), merge_train: { state: "queued", pr: 13, repo: REPO } },
     });
     const cid = ((await c.json()) as any).id as string;
     expect((await post("/transition", { id: cid, to: "in_progress", note: "impl on release/1" })).status).toBe(200);
 
-    const st = await post("/train.status", { repo: "o/r" });
+    const st = await post("/train.status", { repo: REPO });
     expect(st.status).toBe(200);
     const lanes = ((await st.json()) as any).lanes as any[];
-    const main = lanes.find((l) => l.lane === "o/r@main");
-    expect(main, "the o/r@main lane row").toBeTruthy();
+    const main = lanes.find((l) => l.lane === `${REPO}@main`);
+    expect(main, `the ${REPO}@main lane row`).toBeTruthy();
     const awaitingIds = (main.awaiting ?? []).map((r: any) => String(r.task));
     expect(awaitingIds).toContain(aid);
     expect(awaitingIds).not.toContain(bid);

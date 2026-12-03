@@ -240,7 +240,11 @@ describe("BR#24343 — the stale-true dedup re-arms when the referenced spawn cl
   });
 
   it("BR#21136 shape: pr_merged the provenance ledger stamps merged + the queued train owns the exit ⇒ a fresh spawn fires", async () => {
-    const REPO = "honojs/hono";
+    // BR#25054: managed fixture repo — the hub-side train.event merged stamp
+    // is fail-closed to unmanaged repos now (the 2026-12-03 drizzle leak was
+    // exactly a foreign-repo stamp); this drill pins the dedup re-arm on
+    // merged provenance, not repo authority.
+    const REPO = "state-vector/hono-drill";
     const N = 5063;
     // the ledger fact the hub owns (BR#3620): train.event merged stamps provenance
     const lane = await kbJson("/train.lane", { repo: REPO, base: "main", actor: "drill", spec: { required_workflows: ["Test"] } });

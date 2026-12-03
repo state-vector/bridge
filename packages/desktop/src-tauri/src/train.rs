@@ -6678,6 +6678,15 @@ fn probe_report_body(key: &str, observed: Result<ProbeVerdict, String>) -> Value
             if !contexts.is_empty() {
                 body["contexts"] = json!(contexts);
             }
+            // BR#25054 — a merged pr_merged verdict rides the mergeCommit as
+            // head_sha (BR#6384: the merge IS the awaited fact); cite it as
+            // merge_sha too so the hub's delivery_pr_outcomes row carries the
+            // merge half first-hand instead of leaving it NULL for the walk
+            // or reconcile cycle (older hubs ignore the extra field, same
+            // as contexts above).
+            if conclusion == "merged" {
+                body["merge_sha"] = json!(head_sha);
+            }
         }
         Ok(ProbeVerdict::Conclusive { error, receipt, conclusion }) => {
             body["ok"] = json!(false);
@@ -7377,6 +7386,36 @@ mod tests {
             }
             other => panic!("expected Satisfied, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pr_merged_report_cites_merge_sha_br25054() {
+        // BR#25054 — the merged verdict's report carries the mergeCommit as
+        // merge_sha (alongside head_sha per BR#6384) so the hub's
+        // delivery_pr_outcomes row gets its merge half first-hand.
+        let sha = "a".repeat(40);
+        let merged = probe_report_body(
+            "pr:o/r#9",
+            Ok(ProbeVerdict::Satisfied {
+                receipt: "https://github.com/o/r/pull/9".into(),
+                head_sha: sha.clone(),
+                conclusion: "merged".into(),
+                contexts: Vec::new(),
+            }),
+        );
+        assert_eq!(merged["merge_sha"].as_str().unwrap(), sha);
+        assert_eq!(merged["head_sha"].as_str().unwrap(), sha);
+        // a run-success satisfaction (checks green) never fabricates a merge sha
+        let run = probe_report_body(
+            "checks:o/r#9",
+            Ok(ProbeVerdict::Satisfied {
+                receipt: "https://github.com/o/r/actions/runs/1".into(),
+                head_sha: sha.clone(),
+                conclusion: "success".into(),
+                contexts: Vec::new(),
+            }),
+        );
+        assert!(run.get("merge_sha").is_none(), "run verdicts carry no merge sha");
     }
 
     #[test]

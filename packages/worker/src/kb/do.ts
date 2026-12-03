@@ -196,6 +196,11 @@ import {
   trainCloseBounceBrief,
   TRAIN_LANDED_CLOSE_MAX_RETRIES,
   admissionMergedTerminal,
+  TRAIN_REGISTRY_SETTING,
+  parseTrainRegistry,
+  trainRegistryAllowsLane,
+  trainRegistryRefusal,
+  type TrainRepoRegistry,
   admissionLandedCloseNote,
   admittedCloseRefusalLadder,
   admittedCloseParkBrief,
@@ -3065,9 +3070,17 @@ export class KnowledgeHub {
         && receipt === `https://github.com/${probe.repo}/pull/${probe.pr}`) {
         // BR#15528: record the verified PR head, not null — the outcome row
         // is the merge fact the land flow head-checks against the accepted
-        // leg stamp (the probe grammar carries no merge sha; the walk or the
-        // reconcile cycle stamps that half when it observes the merge).
-        this.recordDeliveryPrOutcome(String(probe.repo), Number(probe.pr), "MERGED", headSha, null, now);
+        // leg stamp. BR#25054: the executor may now cite the merge commit
+        // explicitly (merge_sha, 40-hex) — completing the outcome row's
+        // merge half first-hand; the coalesce upsert keeps any prior merge
+        // sha when this report carries none, and the walk or the reconcile
+        // cycle still stamps that half when it observes the merge (the
+        // 2026-12-03 incident's malformed rows carried head=mergeCommit
+        // with merge_sha NULL, mis-shaping the observed-merge close).
+        const mergeSha = typeof body?.merge_sha === "string" && /^[0-9a-f]{40}$/.test(body.merge_sha.trim())
+          ? body.merge_sha.trim().toLowerCase()
+          : null;
+        this.recordDeliveryPrOutcome(String(probe.repo), Number(probe.pr), "MERGED", headSha, mergeSha, now);
       }
       const note = `proxy_verified: ${probe.kind} SATISFIED — ${receipt}${headSha ? ` (head ${headSha.slice(0, 9)})` : ""} (worker-executor ${actor}, BR#4658)`;
       this.version(probe.card_id, "hub:proxy-watch", "proxy_verified", note, { key, ok: 1, receipt: receipt.slice(0, 300), head_sha: headSha || null });
@@ -18253,11 +18266,42 @@ export class KnowledgeHub {
     *  close (the BR#5130 class that killed BR#3648 and BR#5050), not a
     *  retirement — the lane auto-reseeds v(N+1) and rebinds. Without the
     *  flag the refusal stands exactly as before. */
+  /** BR#25054 — the managed lane registry accessor. Setting
+   *  `train_managed_repos` (admin.settings_set): comma-separated grants — a
+   *  bare `owner` entry admits every repo under that owner, an `owner/name`
+   *  entry admits that repo exactly. Additive over the deployment org
+   *  (TRAIN_REGISTRY_DEFAULT_ORG); there is no removal form — narrowing the
+   *  registry is a deliberate deploy-time change, never a runtime one. */
+  private trainRepoRegistry(): TrainRepoRegistry {
+    return parseTrainRegistry(this.settingValue(TRAIN_REGISTRY_SETTING, ""));
+  }
+
+  /** BR#25054 — null when the repo is managed, the named refusal otherwise.
+   *  Spelling is deliberately distinct from the BR#4691 "lane config
+   *  refused" and BR#4977 "lane retired" markers: trainEvent's catch and
+   *  the verify-queue catch discriminate on those substrings. */
+  private laneRegistryRefusal(repo: string): string | null {
+    return trainRegistryAllowsLane(this.trainRepoRegistry(), repo) ? null : trainRegistryRefusal(repo);
+  }
+
   private async laneEnsure(repo: string, base: string, actor: string, cfg?: Partial<LaneSpec>, opts?: { base_live?: boolean; allow_empty_workflows?: boolean }): Promise<any> {
     const allowEmpty = opts?.allow_empty_workflows === true;
     if (!isValidGitHubRepo(repo)) {
       throw new Error(`invalid lane repo "${repo}" — must be a valid GitHub owner/name (never a BR#/GH# cross-reference or numeric fragment)`);
     }
+    // BR#25054 — repo AUTHORITY, not just config shape: the 2026-12-03
+    // drizzle incident showed the config guard (BR#4691) validates
+    // required-workflows but never WHO owns the repo, so a foreign
+    // eval-subject repo minted lanes (and full stop-the-line machinery)
+    // the moment a caller acknowledged the empty-config override. This
+    // gate sits at the single choke point every train op funnels through
+    // (train.lane / lease acquire / train.event / train.ci / bisect /
+    // carry / queue_facts / verify-queue), BEFORE the terminal-lane
+    // block — an unmanaged repo can neither be created nor RESURRECTED
+    // (the base_live reseed path), and no allow_empty_workflows override
+    // can buy authority it never had.
+    const registryRefusal = this.laneRegistryRefusal(repo);
+    if (registryRefusal) throw new Error(registryRefusal);
     const key = laneKey(repo, base);
     let existing = this.laneRow(key);
     const terminals = this.laneTerminalRows(key);
@@ -22321,14 +22365,22 @@ export class KnowledgeHub {
       const legBase = String(legs.find((l) => l.number === r.number)?.base ?? meta.pr?.base ?? "main");
       const observedAt = Number(this.one(`SELECT observed_at FROM delivery_pr_outcomes WHERE repo = ? AND pr = ?`, r.repo, r.number)?.observed_at ?? 0) || now;
       this.trainStampProvenance({ repo: r.repo, pr: r.number, merge_sha: r.mergeSha, head_sha: r.head || null, task_id: parentId, verdict_id: reviewId ?? null, session: null, signer: "hub:land-flow", merged_at: Math.min(observedAt, now) });
-      this.state.storage.sql.exec(
-        `INSERT INTO train_events (ts, kind, repo, base, gateway, pr, task_id, merge_sha, head_sha, detail)
-         SELECT ?, 'merged', ?, ?, ?, ?, ?, ?, ?, ?
-         WHERE NOT EXISTS (SELECT 1 FROM train_events WHERE repo = ? AND pr = ? AND kind = 'merged' AND merge_sha = ?)`,
-        Math.min(observedAt, now), r.repo, legBase, actor, r.number, parentId, r.mergeSha, r.head || null,
-        JSON.stringify({ historical: true, via, observed_receipt: `https://github.com/${r.repo}/pull/${r.number}`, land_flow_stamp: true, br: "BR#15528" }),
-        r.repo, r.number, r.mergeSha,
-      );
+      // BR#25054 — provenance is the evidence store and stays repo-agnostic;
+      // the TRAIN ledger is not: an unmanaged repo gets no train_events row
+      // of any kind (the 2026-12-03 incident's foreign 'merged' row is what
+      // fed the merged-admission scan and re-created the foreign lane from
+      // the hub side). Provenance + outcome rows still close the card via
+      // the observed-merge path — the train is simply not involved.
+      if (trainRegistryAllowsLane(this.trainRepoRegistry(), r.repo)) {
+        this.state.storage.sql.exec(
+          `INSERT INTO train_events (ts, kind, repo, base, gateway, pr, task_id, merge_sha, head_sha, detail)
+           SELECT ?, 'merged', ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM train_events WHERE repo = ? AND pr = ? AND kind = 'merged' AND merge_sha = ?)`,
+          Math.min(observedAt, now), r.repo, legBase, actor, r.number, parentId, r.mergeSha, r.head || null,
+          JSON.stringify({ historical: true, via, observed_receipt: `https://github.com/${r.repo}/pull/${r.number}`, land_flow_stamp: true, br: "BR#15528" }),
+          r.repo, r.number, r.mergeSha,
+        );
+      }
       this.audit(actor, "observed_merge_stamp_provenance", parentId, { repo: r.repo, pr: r.number, merge_sha: r.mergeSha.slice(0, 9), via });
       this.version(parentId, actor, "merged_admission_ledger_stamp", `land flow stamped the missing merge-ledger row hub-side: ${r.repo}#${r.number} merged as ${r.mergeSha.slice(0, 9)} (observed receipt, BR#15528)`, { repo: r.repo, pr: r.number, merge_sha: r.mergeSha });
     }
@@ -22560,14 +22612,21 @@ export class KnowledgeHub {
       this.audit(actor, "merged_park_close_ci_unproven", parentId, { via, legs: merged.map((m) => `${m.repo}#${m.number}`), note: "landed on merged provenance while a lane it rides sits on a checks_unconfirmed stop — CI never proven green (BR#22593)" });
       this.version(parentId, actor, "merged_park_close_ci_unproven", `landed WITHOUT proven-green CI — the close landed while a lane it rides sits on a checks_unconfirmed stop (CI unknown past the fail-closed bound, BR#22593); the landed label carries ci_unproven and must never read as a green settle`, {});
     }
-    this.state.storage.sql.exec(
-      `INSERT INTO train_events (ts, kind, repo, base, gateway, pr, task_id, merge_sha, head_sha, detail)
-       SELECT ?, 'landed', ?, ?, ?, ?, ?, ?, NULL, ?
-       WHERE NOT EXISTS (SELECT 1 FROM train_events WHERE repo = ? AND kind = 'landed' AND pr = ? AND merge_sha = ?)`,
-      now, first.repo, String(meta.pr?.base ?? "main"), actor, first.number, parentId, first.mergeSha,
-      JSON.stringify({ via, admission: reviewId ?? null, legs: merged.map((m) => `${m.repo}#${m.number}`) }),
-      first.repo, first.number, first.mergeSha,
-    );
+    // BR#25054 — same law as the 'merged' stamp above: an unmanaged repo
+    // gets no train_events row of any kind. This was the exact writer of
+    // the incident's foreign 'landed' row (seq 4315, via
+    // accepted-verdict-ledger); the close itself proceeds — provenance and
+    // the outcome rows carry the receipts, the train does not.
+    if (trainRegistryAllowsLane(this.trainRepoRegistry(), first.repo)) {
+      this.state.storage.sql.exec(
+        `INSERT INTO train_events (ts, kind, repo, base, gateway, pr, task_id, merge_sha, head_sha, detail)
+         SELECT ?, 'landed', ?, ?, ?, ?, ?, ?, NULL, ?
+         WHERE NOT EXISTS (SELECT 1 FROM train_events WHERE repo = ? AND kind = 'landed' AND pr = ? AND merge_sha = ?)`,
+        now, first.repo, String(meta.pr?.base ?? "main"), actor, first.number, parentId, first.mergeSha,
+        JSON.stringify({ via, admission: reviewId ?? null, legs: merged.map((m) => `${m.repo}#${m.number}`) }),
+        first.repo, first.number, first.mergeSha,
+      );
+    }
     this.audit(actor, "merged_admission_closed", parentId, { via, legs: merged.map((m) => ({ repo: m.repo, pr: m.number, merge_sha: m.mergeSha })), ...(reviewId ? { admission: reviewId } : {}) });
     this.version(parentId, actor, "merged_admission_closed", `merged-provenance terminal close — ${merged.map((m) => `${m.repo}#${m.number} merged as ${m.mergeSha.slice(0, 9)}`).join(", ")}; the independent acceptance is carried, not re-queued (BR#9510)`, {});
     return true;
@@ -22793,6 +22852,16 @@ export class KnowledgeHub {
         laneCards.set(repo, String(laneCard?.id ?? ""));
       } catch (e) {
         const refusalMsg = String((e as Error).message ?? e);
+        if (refusalMsg.includes("lane registry refused")) {
+          // BR#25054 — an unmanaged repo grows no lane, ever: the foreign
+          // leg's exit is the observed-merge provenance path (pr_merged
+          // probes → delivery_pr_outcomes → merged-provenance admission),
+          // never the train. Same resilience shape as the BR#4691 branch
+          // below — the verify close must not break on the refusal: the
+          // card queues on its stamps and the sweep owns the heal.
+          this.audit(actor, "train_queued_lane_unmanaged", parentId, { repo, lane: `${repo}@${String(meta.pr.base ?? "main")}`, br: "BR#25054" });
+          continue;
+        }
         if (refusalMsg.includes("lane config refused")) {
           this.audit(actor, "train_queued_lane_refused", parentId, { repo, error: refusalMsg.slice(0, 300), lane: `${repo}@${String(meta.pr.base ?? "main")}` });
           continue;
