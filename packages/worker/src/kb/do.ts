@@ -226,6 +226,7 @@ import {
   BOUNCE_REENTRY_DEMOTE_RESULT_CLASS,
   MACHINE_WAIT_STALL_RESULT_CLASS,
   LAUNCH_FAILED_RESULT_CLASS,
+  STARTUP_BLIP_RESULT_CLASS,
   // question human-claim hold (BR#3911)
   humanClaimLive,
   QUESTION_CLAIM_MINUTES,
@@ -274,7 +275,7 @@ import { decideTakeover, type TakenOverStamp } from "./takeover.ts";
 import { CompletionContractSchema, ExecutionResultSchema, DispositionRequestSchema, ReviewSubjectSchema, HumanDeliveryApprovalSchema, completionContract, mergeCompletesTask, planTaskRecovery, HumanDecisionSchema, resolveChoice, legacyOptionAction, dutyOutcome, AcceptanceCriteriaSchema, AcceptanceCriterionSchema, type AcceptanceCriterion, type AcceptanceCriteria, type CriterionVerdict, type RecoveryReason, type CurrentTaskReview } from "@bridge/contracts";
 import { DeployCoverageStateSchema, DeployObservationSchema, TrainBranchPreparationSchema, TrainExecutionHoldSchema, TrainBranchUpdateFenceSchema, TrainQueueScanSchema, TrainCarReadinessSchema, TrainLineFactsSchema, projectTrainLine, trainBaseObservedAt, repairProgressText, taskRemediation, RecoveryOwnerMergeSchema, RecoveryMergeGateSchema, recoveryRepairScope, type RecoveryRepairScope, ReviewResultSchema, parseReviewResult, askRoute, askLifecycle, isHumanDecisionAsk, requireHumanDecision, AskTemplateSchema, composeTemplateAsk, deployCoverageReceipt, type TrainLineProjection, type ReviewResult, type IndependentReviewReceipt } from "@bridge/contracts";
 import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, recoveryEpisodeKey, recoveryIsOpen, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
-import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, typedResourceFailure, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause, type ResourceCause } from "@bridge/contracts";
+import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, unreconciledInterruptHold, ATTEMPT_DIAGNOSIS_HOLDS, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ACP_STARTUP_INTERRUPT_STDERR, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, typedResourceFailure, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause, type ResourceCause } from "@bridge/contracts";
 import { continueRecoveryLineage, recoveryCauseKey } from "@bridge/contracts";
 import { StartupWaitSchema, startupWaitReason, startupProofChanged, startupPrerequisiteFingerprint, executorStartupFingerprint, type StartupWait } from "@bridge/contracts";
 import { HandoffCheckpointSchema } from "@bridge/contracts";
@@ -2076,6 +2077,38 @@ export class KnowledgeHub {
         // nobody needs — the PR #257 release-severs-queue-slot class, observed
         // as the closure-sweep regressions on the first fenced candidate.
         const stderrTail = this.launchTerminalStderr(String(r.id));
+        // BR#24916 (fix #3) — the startup-blip exemption. A fence whose
+        // captured terminal names the acp_startup_interrupt cause class (or,
+        // for a capture the hub could not stamp, carries the runner's exact
+        // interrupt stderr) is a cancel-at-startup BLIP: dispatch churn on
+        // ONE card, not evidence about the host environment. The card's own
+        // per-card escalation owns the cadence (contracts
+        // STARTUP_INTERRUPT_ESCALATION_THRESHOLD: past it the card holds
+        // startup_reconcile and routes to a reconciliation duty instead of
+        // another doomed worker). Counting these corpses was the fire #5
+        // park — 8 same-signature blips tripped the breaker and parked every
+        // healthy card behind it for 33 minutes. The blip therefore does not
+        // advance the fleet circuit (no fence.consecutive) and does not
+        // pause the gateway's claim token (no fenceTokens); the release
+        // carries its own named result class and the note names the cause
+        // class + evidence line.
+        const blipOutcome = this.terminalOutcome(String(r.id));
+        const blipEvidence = String(blipOutcome?.stderr_tail ?? stderrTail ?? "").trim();
+        if (isAcpStartupInterrupt({ kind: String(blipOutcome?.kind ?? ""), cause: blipOutcome?.cause })
+          || (!!blipEvidence && blipEvidence.includes(ACP_STARTUP_INTERRUPT_STDERR))) {
+          await this.audit("system:watchdog", "startup_blip_fenced", r.id, {
+            claimed_ago_ms: now - claimedAt, fence_ms: fenceMs,
+            cause_class: "acp_startup_interrupt",
+            evidence_line: blipEvidence.slice(0, 200) || null,
+            circuit_exempt: true,
+          });
+          await this.transition({
+            id: r.id, to: "todo",
+            note: `startup_interrupt — acp_startup_interrupt blip: the captured terminal names a cancel-at-startup interrupt${blipEvidence ? ` (evidence: ${blipEvidence.slice(0, 160)})` : " (no terminal stderr captured)"}; released at the ${Math.round(fenceMs / 60000)}m fence but EXEMPT from the fleet launch circuit (BR#24916) — the card's own escalation owns the cadence, and the next dispatch pass holds it (startup_interrupt backoff, or startup_reconcile + a reconciliation duty past the threshold)`,
+            result_class: STARTUP_BLIP_RESULT_CLASS,
+          }, "system:watchdog");
+          continue;
+        }
         // The circuit pauses the failing HOST's gateway claim token — read
         // BEFORE the release transition (doTransition deletes the claim row).
         // executor_start_claims is the durable claim→gateway binding written
@@ -2394,6 +2427,19 @@ export class KnowledgeHub {
         `SELECT json_extract(state, '$.terminal.outcome.stderr_tail') AS tail FROM execution_state WHERE task_id = ?`, id,
       )?.tail ?? "").replace(/\s+/g, " ").trim();
       return tail ? tail.slice(0, 400) : null;
+    } catch { return null; }
+  }
+
+  /** BR#24916 — the captured terminal outcome as a typed object, for
+   *  cause-class reads (the startup-blip exemption keys on the stamped
+   *  error_name first, the raw stderr signature second). Null when the
+   *  capture never landed. */
+  private terminalOutcome(id: string): { kind?: unknown; cause?: unknown; stderr_tail?: unknown } | null {
+    try {
+      const raw = this.one(
+        `SELECT json_extract(state, '$.terminal.outcome') AS outcome FROM execution_state WHERE task_id = ?`, id,
+      )?.outcome;
+      return raw ? JSON.parse(String(raw)) : null;
     } catch { return null; }
   }
 
@@ -3847,8 +3893,14 @@ export class KnowledgeHub {
         else {
           const state = this.executionState(id);
           if (state) {
-            const hold = executionAdmissionHold(state, String(meta.work_revision ?? "legacy"), now);
-            if (hold === "provider_route" || hold === "provider_account" || hold === "unknown_operations" || hold === "startup_interrupt") klass = hold;
+            const hold = (executionAdmissionHold(state, String(meta.work_revision ?? "legacy"), now)
+              // BR#24916 — the reconcile-before-redispatch holds classify with
+              // the same composition the dispatch cascade uses: census-visible,
+              // and (absent a hold_ttl_minutes entry) never TTL-released —
+              // their exit is the reconciliation duty, not age.
+              ?? unreconciledInterruptHold(state));
+            if (hold === "provider_route" || hold === "provider_account" || hold === "unknown_operations" || hold === "startup_interrupt"
+              || hold === "startup_reconcile" || hold === "unreconciled_terminal") klass = hold;
             else if (hold === null) {
               // BR#23808 quiet-decayed classes: the raw shape without the
               // decay window — the starvation the sweep must make visible
@@ -5505,6 +5557,12 @@ export class KnowledgeHub {
         // abandonment: count the churn class (launch_failed), zero score impact.
         s.launch_failed++;
       }
+      else if (d?.result_class === STARTUP_BLIP_RESULT_CLASS) {
+        // BR#24916: a circuit-exempt startup-blip fence — dispatch churn on
+        // one card whose own escalation owns the cadence. Neither an
+        // abandonment nor a dead launch: no counter moves (the churn is
+        // visible on stats() startup_blips_1h instead).
+      }
       else if (d?.result_class === PROXY_WAIT_HOLD_RESULT_CLASS) {
         // BR#4067: a hold-park preserves a machine wait (train queue slot /
         // typed await / bound ask) — it is neither an abandonment nor a lost
@@ -5678,6 +5736,7 @@ export class KnowledgeHub {
         if (String(d?.released_owner || r.owner || "") !== label) continue; // pre-stamp rows attributed by current owner only
         const counts = d?.result_class === "completed_result_lost" ? "result_lost"
           : d?.result_class === LAUNCH_FAILED_RESULT_CLASS ? "launch_failed" // BR#14696 — dead-at-launch machine reap, zero score impact
+          : d?.result_class === STARTUP_BLIP_RESULT_CLASS ? "none" // BR#24916 — circuit-exempt startup blip, zero score impact
           : d?.result_class ? "none" // proxy_wait_hold / bounce_reentry_demote / machine_wait_stall / interrupted_park / interrupted_lapse — no-counter classes (BR#4067/BR#4494/GH#491/BR#23279)
           : "abandoned";
         if (counts === "result_lost") signals.result_lost++;
@@ -8931,7 +8990,13 @@ export class KnowledgeHub {
         || this.todoLifecycleHold(id, meta) || openAskIds.has(id)) reason = "independent_wait";
       else {
         const revision = String(meta.work_revision ?? "legacy");
-        let hold = executionAdmissionHold(state ?? undefined, revision);
+        // BR#24916 (fix #1) — reconcile-before-redispatch, composed AFTER the
+        // admission hold so the new hold owns ONLY the past-decay gap: while
+        // the fresh unknown_operations window runs, the admission hold
+        // already refuses the reservation; once it decays, a captured
+        // terminal with unconsumed operations still does — never launch a
+        // worker just to cancel it.
+        let hold = executionAdmissionHold(state ?? undefined, revision) ?? unreconciledInterruptHold(state ?? undefined);
         // BR#8821 (hub review) — the provider_account hold belongs to the
         // task's FAILED route: if the task's current configuration no longer
         // selects that route (re-tiered, moved to a healthy route), the hold
@@ -14096,6 +14161,17 @@ export class KnowledgeHub {
         `SELECT COUNT(*) AS n FROM events WHERE op = 'launch_failed' AND ts > ?`, Date.now() - 3600_000,
       ).one() as any)?.n ?? 0);
     } catch { /* events shape varies — best-effort */ }
+    // BR#24916 — startup blips fenced in the trailing hour, circuit-exempt:
+    // the blip churn's own surface. The launch-circuit counter must stay
+    // clean of these so it trips only on real environment faults — a rising
+    // blip counter with a closed circuit is the health signature this fix
+    // exists to produce.
+    let startup_blips_1h = 0;
+    try {
+      startup_blips_1h = Number((this.state.storage.sql.exec(
+        `SELECT COUNT(*) AS n FROM events WHERE op = 'startup_blip_fenced' AND ts > ?`, Date.now() - 3600_000,
+      ).one() as any)?.n ?? 0);
+    } catch { /* events shape varies — best-effort */ }
     // BR#14703 (W1) — starved_1h: how many dispatch_starved alarms fired in
     // the trailing hour. The repeating 30m-throttled alarm yields 2/hour
     // while a dispatch loop stays dead and decays to zero an hour after
@@ -14174,6 +14250,7 @@ export class KnowledgeHub {
       watchdog,
       ...(occupancy?.length ? { occupancy } : {}),
       ...(launch_failed_1h ? { launch_failed_1h } : {}),
+      ...(startup_blips_1h ? { startup_blips_1h } : {}),
       ...(starved_1h ? { starved_1h } : {}),
       ...(lifecycle_parked ? { lifecycle_parked } : {}),
       ...(launch_circuit ? { launch_circuit } : {}),
@@ -21919,7 +21996,9 @@ export class KnowledgeHub {
     if (!diagnosis || String(diagnosis.duty ?? "") !== dutyId) return;
     const state = this.executionState(subjectId);
     if (!state || state.generation !== Number(diagnosis.generation)) return;
-    const hold = diagnosis.hold === "retry_budget" || diagnosis.hold === "unknown_operations" ? diagnosis.hold : null;
+    // BR#24916 — the escalation/deferral holds stamp exactly like the two
+    // original ones (ATTEMPT_DIAGNOSIS_HOLDS is the single source).
+    const hold = ATTEMPT_DIAGNOSIS_HOLDS.includes(diagnosis.hold as never) ? diagnosis.hold as (typeof ATTEMPT_DIAGNOSIS_HOLDS)[number] : null;
     if (!hold) return;
     this.acceptAttemptDiagnosis(subjectId, state, hold, dutyId, actor);
   }
@@ -23718,7 +23797,7 @@ export class KnowledgeHub {
    * fabricate a stamp. Idempotent: an identical stamp for the same stopped
    * attempt (BR#17785's eight duties share one attempt) is an acknowledged
    * replay through the reducer's identical-stamp gate. */
-  private acceptAttemptDiagnosis(taskId: string, state: ExecutionState, hold: "retry_budget" | "unknown_operations", dutyId: string, acceptedBy: string): boolean {
+  private acceptAttemptDiagnosis(taskId: string, state: ExecutionState, hold: (typeof ATTEMPT_DIAGNOSIS_HOLDS)[number], dutyId: string, acceptedBy: string): boolean {
     const attempt = state.attempt;
     if (!attempt || attempt.phase !== "quiesced"
       || !state.terminal || state.terminal.generation !== attempt.generation || state.terminal.attempt_id !== attempt.attempt_id
@@ -23849,7 +23928,12 @@ export class KnowledgeHub {
         const meta = JSON.parse(String(row.meta ?? "{}"));
         const state = ExecutionStateSchema.parse(JSON.parse(String(row.state)));
         const revision = String(meta.work_revision ?? "legacy");
-        const hold = executionAdmissionHold(state, revision);
+        // BR#24916 — the escalation (startup_reconcile) and unreconciled-
+        // terminal holds route through the same reconciliation duty: this
+        // sweep owns their exit (no TTL release — the duty's acceptance is
+        // the only consumption), so the composition here matches the
+        // dispatch cascade's exactly.
+        const hold = executionAdmissionHold(state, revision) ?? unreconciledInterruptHold(state);
         // GH #479 — classification: a parked candidate qualifies only in the
         // exact reconcilableBlockedWait shape and only for the receipt-
         // settleable hold; every other parked fault keeps its own owner.
@@ -23864,6 +23948,7 @@ export class KnowledgeHub {
         // it. The sweep ROUTES a diagnosis duty; it never clears anything
         // itself (the reverted expiry-relabel lesson at BR#14703).
         if (hold !== "retry_budget" && hold !== "unknown_operations"
+          && hold !== "startup_reconcile" && hold !== "unreconciled_terminal"
           && !(hold === "writer_not_quiescent" && this.provablyDeadWriter(state, Date.now()))) continue;
         if (hold === "retry_budget" && state.recovery_permit?.task_revision === revision && recoveryPermitCoversAttempt(state, Date.now())) continue;
         // BR-flow-unblock — the guard skips used to be SILENT: a budget- or
@@ -23903,7 +23988,12 @@ export class KnowledgeHub {
           // runner's quiesce/finalize attestation, so a closed duty with no
           // attestation is genuinely unreconciled: the re-arm below routes
           // a fresh duty.
-          if ((hold === "retry_budget" || hold === "unknown_operations")
+          // BR#23275 — a diagnosis stamp only exists for the stampable holds
+          // (ATTEMPT_DIAGNOSIS_HOLDS); a writer_not_quiescent duty's durable
+          // record IS the runner's quiesce/finalize attestation, so a closed
+          // duty with no attestation is genuinely unreconciled: the re-arm
+          // below routes a fresh duty.
+          if (hold !== "writer_not_quiescent"
             && review.phase === "accepted" && review.result.kind === "accepted_execution"
             && this.acceptAttemptDiagnosis(id, state, hold, dutyId, "system:recovery")) {
             this.diagnosisAcceptedSkip(id, state);
@@ -23926,7 +24016,7 @@ export class KnowledgeHub {
         const priorDutyLive = !!priorStamp?.duty
           && ["todo", "in_progress", "in_review", "blocked"].includes(String(this.one(`SELECT status FROM artefacts WHERE id=?`, String(priorStamp.duty))?.status ?? ""));
         if (fresh?.generation !== state.generation || fresh?.attempt?.attempt_id !== state.attempt?.attempt_id
-          || executionAdmissionHold(fresh, revision) !== hold
+          || (executionAdmissionHold(fresh, revision) ?? unreconciledInterruptHold(fresh)) !== hold
           || !claimed || String(claimed.owner) !== "" || String(claimed.status) !== String(row.subject_status)
           || String(claimedMeta.work_revision ?? "legacy") !== revision
           || (priorDutyLive && priorStamp.generation === state.generation && priorStamp.hold === hold

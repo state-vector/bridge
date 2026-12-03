@@ -7,6 +7,11 @@ export const SchedulingReasonSchema = z.enum([
   "unknown_operations", "retry_budget", "provider_route", "provider_account", "host_affinity", "recovery_route", "capability", "startup_prerequisite", "lifecycle_gate",
   // BR#22116 — zero-effect startup-interrupt backoff (time-based, self-clearing).
   "startup_interrupt",
+  // BR#24916 — reconcile-before-redispatch: the escalated reconciliation hold
+  // (same-signature blips past the threshold — the card routes to a duty,
+  // never another doomed worker) and the past-decay reservation deferral for
+  // cards whose captured terminal is still unconsumed.
+  "startup_reconcile", "unreconciled_terminal",
 ]);
 export type SchedulingReason = z.infer<typeof SchedulingReasonSchema>;
 export type GatewayDispatch =

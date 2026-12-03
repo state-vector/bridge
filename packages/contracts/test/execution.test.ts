@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ExecutionStateSchema, attemptDiagnosisCoversAttempt, executionNeedsRecoveryPermit, legacyTimeoutChargeGeneration, chargeExecutionFailure, executionAttemptBudgetExhausted, executionAdmissionHold, openLargerModelStrategy, providerRecoveryDiagnosis, validRecoveryRequestProof, recoveryPermitMatches, capabilityBlockers, initialExecution, reduceExecution, nextExecutorStartBarrier, recoverResourceStartBarrier, externalWaitCoveredBy, externalWaitHeadMoved, isReadOnlyCheckObservation, actionableMailbox, isAcpStartupInterrupt, startupInterruptBackoffMs, ACP_STARTUP_INTERRUPT_STDERR, EXECUTION_BUDGET_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, lastExecutionActivity, type Checkpoint, type ExecutionCommand, type ExecutionMessage, type ExecutionState } from "../src/execution.ts";
+import { ExecutionStateSchema, attemptDiagnosisCoversAttempt, executionNeedsRecoveryPermit, legacyTimeoutChargeGeneration, chargeExecutionFailure, executionAttemptBudgetExhausted, executionAdmissionHold, openLargerModelStrategy, providerRecoveryDiagnosis, validRecoveryRequestProof, recoveryPermitMatches, capabilityBlockers, initialExecution, reduceExecution, nextExecutorStartBarrier, recoverResourceStartBarrier, externalWaitCoveredBy, externalWaitHeadMoved, isReadOnlyCheckObservation, actionableMailbox, isAcpStartupInterrupt, startupInterruptBackoffMs, ACP_STARTUP_INTERRUPT_STDERR, STARTUP_INTERRUPT_ESCALATION_THRESHOLD, ATTEMPT_DIAGNOSIS_HOLDS, unreconciledInterruptHold, ExecutionCommandSchema, EXECUTION_BUDGET_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, lastExecutionActivity, type Checkpoint, type ExecutionCommand, type ExecutionMessage, type ExecutionState } from "../src/execution.ts";
 import { continueRecoveryLineage, reduceRecoveryEpisode, type RecoveryCause } from "../src/train-recovery.ts";
 
 const cp: Checkpoint = { repo: "https://github.com/state-vector/bridge.git", commit: "a".repeat(40), tree: "b".repeat(40), base: "c".repeat(40), environment: ["linux"], next: "Run failing integration test", tests: [] };
@@ -755,5 +755,102 @@ describe("zero-effect startup interrupts (BR#22116)", () => {
     s = step(s, { kind: "stopped", ...fence, generation: 2, attempt_id: "two", writers: "process_group_empty", outcome: { kind: "interrupted", exit_code: null, stdout_tail: "mid-run output", stderr_tail: ACP_STARTUP_INTERRUPT_STDERR } }, 50_100);
     // identical redelivery of the same attempt's evidence stays aligned
     expect(isAcpStartupInterrupt(s.terminal!.outcome)).toBe(false);
+  });
+});
+
+describe("reconcile-before-redispatch + startup-interrupt escalation (BR#24916)", () => {
+  const blip = { kind: "interrupted", exit_code: null, stdout_tail: "", stderr_tail: ACP_STARTUP_INTERRUPT_STDERR } as const;
+  const stoppedBlip = { kind: "stopped" as const, ...fence, writers: "process_group_empty" as const, outcome: blip };
+  const finalizeBlip = { kind: "finalize" as const, ...fence, writers: "process_group_empty" as const, outcome: blip };
+  const prepare = (now = 150) => ({ kind: "prepare" as const, ...fence, operation_id: "deploy", action: "Deploy exact SHA", input_revision: cp.commit, budget_ms: 1000, ...(now !== 150 ? {} : {}) });
+  /** begin → prepared op → stopped-blip capture → finalize quiesce: the
+   *  captured terminal with an UNCONSUMED operation — the fire-#5 corpse. */
+  const unreconciled = (() => {
+    let s = step(started(), prepare(), 150);
+    s = step(s, stoppedBlip, 200);
+    return step(s, finalizeBlip, 300);
+  })();
+  /** The same shape with the operation settled and the diagnosis stamped —
+   *  the reconciliation duty's own exit. */
+  const reconciled = (() => {
+    let s = step(unreconciled, { kind: "reconcile_operation", ...fence, operation_id: "deploy", input_revision: cp.commit, outcome: "succeeded", receipts: ["https://github.com/state-vector/bridge/actions/runs/1"] }, 400);
+    s = step(s, { kind: "diagnosis_accepted", generation: 1, attempt_id: "one", hold: "unreconciled_terminal", duty: "duty-1", accepted_by: "system:recovery" }, 500, "mac", "");
+    return s;
+  })();
+  const DECAYED = 200 + EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS + 1;
+
+  it("(a) refuses a reservation while the captured terminal has unconsumed operations — inside the fresh window via the admission hold, past it via the composed hold", () => {
+    // Fresh window: the unknown_operations hold refuses (unchanged law — the
+    // new hold owns ONLY the past-decay gap; narrowed rule).
+    expect(executionAdmissionHold(unreconciled, "revision", 350)).toBe("unknown_operations");
+    // Past the 48h decay: the admission hold releases, the composed hold
+    // refuses — never launch a worker just to cancel it.
+    expect(executionAdmissionHold(unreconciled, "revision", DECAYED)).toBeNull();
+    expect(unreconciledInterruptHold(unreconciled)).toBe("unreconciled_terminal");
+    // Composition — exactly what dispatchCandidates evaluates:
+    expect(executionAdmissionHold(unreconciled, "revision", DECAYED) ?? unreconciledInterruptHold(unreconciled)).toBe("unreconciled_terminal");
+  });
+
+  it("(a) releases the card once the operations settle and the duty's stamp lands — the ordinary retry path stays schedulable", () => {
+    expect(reconciled.operations.every(op => op.state !== "prepared" && op.state !== "outcome_unknown")).toBe(true);
+    expect(attemptDiagnosisCoversAttempt(reconciled)).toBe(true);
+    expect(unreconciledInterruptHold(reconciled)).toBeNull();
+    expect(executionAdmissionHold(reconciled, "revision", 600)).toBeNull();
+  });
+
+  it("(a) the hold is silent without the exact unreconciled shape — mismatched terminal, no terminal, settled ops", () => {
+    expect(unreconciledInterruptHold(initialExecution())).toBeNull();
+    const noTerminal = { ...unreconciled, terminal: null };
+    expect(unreconciledInterruptHold(noTerminal)).toBeNull();
+    const mismatched = { ...unreconciled, terminal: { ...unreconciled.terminal!, generation: 2, attempt_id: "two" } };
+    expect(unreconciledInterruptHold(mismatched)).toBeNull();
+    const settled = { ...unreconciled, operations: unreconciled.operations.map(op => ({ ...op, state: "succeeded" as const })) };
+    expect(unreconciledInterruptHold(settled)).toBeNull();
+  });
+
+  it("(d) same-signature blips escalate past the threshold: the hold stops lapsing and routes to reconciliation, never another doomed worker", () => {
+    expect(STARTUP_INTERRUPT_ESCALATION_THRESHOLD).toBe(4);
+    let s = step(started(), stoppedBlip, 200);
+    s = step(s, finalizeBlip, 300);
+    s = step(s, { ...begin, attempt_id: "two" }, 40_000); // backoff 1 lapsed (30s)
+    s = step(s, { ...stoppedBlip, generation: 2, attempt_id: "two" }, 45_000);
+    s = step(s, { ...finalizeBlip, generation: 2, attempt_id: "two" }, 46_000);
+    expect(s.startup_interrupt?.consecutive).toBe(2);
+    expect(executionAdmissionHold(s, "revision", 50_000)).toBe("startup_interrupt"); // backoff 2 until 105_000
+    expect(executionAdmissionHold(s, "revision", 110_000)).toBeNull(); // below threshold: lapses as before
+    s = step(s, { ...begin, attempt_id: "three" }, 115_000);
+    s = step(s, { ...stoppedBlip, generation: 3, attempt_id: "three" }, 120_000);
+    s = step(s, { ...finalizeBlip, generation: 3, attempt_id: "three" }, 121_000);
+    s = step(s, { ...begin, attempt_id: "four" }, 250_000); // backoff 3 lapsed (120s)
+    s = step(s, { ...stoppedBlip, generation: 4, attempt_id: "four" }, 255_000);
+    s = step(s, { ...finalizeBlip, generation: 4, attempt_id: "four" }, 256_000);
+    expect(s.startup_interrupt?.consecutive).toBe(4);
+    // Escalated: held EVEN past the backoff (the cadence is the defect now)
+    expect(executionAdmissionHold(s, "revision", 260_000)).toBe("startup_reconcile");
+    expect(executionAdmissionHold(s, "revision", 10_000_000)).toBe("startup_reconcile");
+    // The hub-only diagnosis command accepts the escalation hold…
+    const stamped = step(s, { kind: "diagnosis_accepted", generation: 4, attempt_id: "four", hold: "startup_reconcile", duty: "duty-2", accepted_by: "system:recovery" }, 270_000, "mac", "");
+    // …and its acceptance consumes the escalation: the scheduler's fresh
+    // reservation is the probe.
+    expect(executionAdmissionHold(stamped, "revision", 10_000_000)).toBeNull();
+    expect(attemptDiagnosisCoversAttempt(stamped)).toBe(true);
+    // A session can never self-stamp (unchanged hub-authority law).
+    expect(() => step(s, { kind: "diagnosis_accepted", generation: 4, attempt_id: "four", hold: "startup_reconcile", duty: "duty-3", accepted_by: "system:recovery" }, 270_000)).toThrow(/hub-authoritative/);
+  });
+
+  it("(d) the diagnosis command schema accepts exactly the four holds — schema-checked, not stringly", () => {
+    expect([...ATTEMPT_DIAGNOSIS_HOLDS]).toEqual(["retry_budget", "unknown_operations", "startup_reconcile", "unreconciled_terminal"]);
+    for (const hold of ATTEMPT_DIAGNOSIS_HOLDS) {
+      const parsed = ExecutionCommandSchema.parse({ kind: "diagnosis_accepted", generation: 4, attempt_id: "four", hold, duty: `duty-${hold}`, accepted_by: "system:recovery" });
+      expect(parsed).toMatchObject({ hold });
+    }
+    // a hold outside the closed list is refused at the wire, not just at the reducer
+    expect(() => ExecutionCommandSchema.parse({ kind: "diagnosis_accepted", generation: 4, attempt_id: "four", hold: "writer_not_quiescent", duty: "duty-x", accepted_by: "system:recovery" })).toThrow();
+    // Gate 4 idempotence: a second acceptance on the SAME attempt (even a
+    // different hold) is an acknowledged replay — one stamp per attempt,
+    // first wins; the duty that consumed the hold keeps provenance.
+    const replay = step(reconciled, { kind: "diagnosis_accepted", generation: 1, attempt_id: "one", hold: "startup_reconcile", duty: "duty-other", accepted_by: "system:recovery" }, 550, "mac", "");
+    expect(replay.attempt_diagnosis).toMatchObject({ hold: "unreconciled_terminal", duty: "duty-1" });
+    expect(attemptDiagnosisCoversAttempt(replay)).toBe(true);
   });
 });

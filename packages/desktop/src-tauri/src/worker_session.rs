@@ -596,7 +596,9 @@ fn execute_every(spec: Spec, lease_interval: Duration) -> Result<(), String> {
     let mut previous = String::new();
     let status = move || {
         if let Ok(bytes) = fs::read(status_root.join("stop.json")) {
-            if serde_json::from_slice::<Ownership>(&bytes).ok().as_ref() == Some(&owner) { stop.stop.store(true, Ordering::SeqCst); }
+            // BR#24916 (fix #2) — name the trigger: the hub wrote stop.json,
+            // i.e. this writer was fenced (claim release/supersede class).
+            if serde_json::from_slice::<Ownership>(&bytes).ok().as_ref() == Some(&owner) { stop.note_stop("fenced_stop"); }
         }
         let line = published.lock().map(|s| s.clone()).unwrap_or_default();
         if !line.is_empty() && line != previous {
@@ -610,15 +612,19 @@ fn execute_every(spec: Spec, lease_interval: Duration) -> Result<(), String> {
                 let mut file = options.open(&output_path)?;
                 writeln!(file, "{}", json!({"at":now_ms(),"line":line}))?; file.sync_data()
             })();
-            if persisted.is_err() { stop.stop.store(true, Ordering::SeqCst); }
+            if persisted.is_err() { stop.note_stop("status_io_failed"); }
             else { previous = line.clone(); }
         }
         let state = State::Running { protocol: PROTOCOL, owner: owner.clone(), pid: std::process::id(), observed_at: now_ms(), line };
-        if journal::write_file(&status_root.join("state.json"), &serde_json::to_vec(&state).unwrap()).is_err() { stop.stop.store(true, Ordering::SeqCst); }
+        if journal::write_file(&status_root.join("state.json"), &serde_json::to_vec(&state).unwrap()).is_err() { stop.note_stop("status_io_failed"); }
         true
     };
     let publisher = LeaseMaintenance::start(Duration::from_secs(1), status); publisher.wake();
-    if fs::read(root.join("stop.json")).ok().and_then(|bytes| serde_json::from_slice::<Ownership>(&bytes).ok()).as_ref() == Some(&spec.owner) { runtime.control.stop.store(true, Ordering::SeqCst); }
+    // BR#24916 (fix #2) — name the trigger: stop.json was already present
+    // BEFORE the launch — the writer is cancelled at startup (the fire-#5
+    // class: fence landed between claim and launch). The interrupt emitter
+    // stamps this trigger into the typed cause within the startup window.
+    if fs::read(root.join("stop.json")).ok().and_then(|bytes| serde_json::from_slice::<Ownership>(&bytes).ok()).as_ref() == Some(&spec.owner) { runtime.control.note_stop("prelaunch_fenced_stop"); }
     // BR#24530 — arm the fence observation INSIDE this exact unit (the unit
     // check above already proved we are the bridge-worker systemd unit). The
     // baseline is the kernel's own oom/oom_kill counters under the enforced

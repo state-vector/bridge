@@ -566,12 +566,19 @@ export const ExecutionRetryStrategySchema = z.object({
 export const AttemptDiagnosisSchema = z.object({
   generation: z.number().int().positive(),
   attempt_id: text,
-  hold: z.enum(["retry_budget", "unknown_operations"]),
+  // BR#24916 — the escalation/deferral holds are diagnosis subjects too: an
+  // accepted reconciliation duty stamps them exactly like the two original
+  // holds, and the scheduler's next reservation owns the retry.
+  hold: z.enum(["retry_budget", "unknown_operations", "startup_reconcile", "unreconciled_terminal"]),
   duty: text,
   accepted_by: text,
   accepted_at: z.number().int().positive(),
 });
 export type AttemptDiagnosis = z.infer<typeof AttemptDiagnosisSchema>;
+/** The holds an accepted recovery duty can stamp into the durable record
+ *  (BR#18198's acceptance widening, BR#24916). One hand-written place — the
+ *  hub's acceptance checks read this list instead of repeating the union. */
+export const ATTEMPT_DIAGNOSIS_HOLDS: readonly AttemptDiagnosis["hold"][] = AttemptDiagnosisSchema.shape.hold.options;
 
 /** BR#22116 — cadence accounting for zero-effect startup interrupts. A writer
  *  killed at startup with no tool output, no operations and no stdout is a
@@ -598,6 +605,12 @@ export const ACP_STARTUP_INTERRUPT_ERROR_NAME = "acp_startup_interrupt";
 export const ACP_STARTUP_INTERRUPT_WINDOW_MS = 30_000;
 export const STARTUP_INTERRUPT_BACKOFF_BASE_MS = 30_000;
 export const STARTUP_INTERRUPT_BACKOFF_CAP_MS = 600_000;
+/** BR#24916 (fix #1 escalation, BR#22116 fix #3) — after this many
+ *  consecutive same-signature startup blips the card stops re-dispatching
+ *  altogether: the hold no longer lapses with the backoff and the card
+ *  routes to a reconciliation duty instead (the fire #5 specimen burned 21
+ *  generations on the ~10min backoff cap cadence before any of this). */
+export const STARTUP_INTERRUPT_ESCALATION_THRESHOLD = 4;
 export function startupInterruptBackoffMs(consecutive: number): number {
   return Math.min(STARTUP_INTERRUPT_BACKOFF_BASE_MS * 2 ** (consecutive - 1), STARTUP_INTERRUPT_BACKOFF_CAP_MS);
 }
@@ -1149,10 +1162,38 @@ export function executionNeedsRecoveryPermit(state: ExecutionState, revision: st
   return hold === "provider_route" || hold === "retry_budget";
 }
 
+/** BR#24916 (fix #1) — reconcile-before-redispatch, narrowed to the gap the
+ *  admission hold cannot see. The fire #5 class re-dispatched cards whose
+ *  prior generation left a captured-but-unreconciled terminal; each fresh
+ *  worker was cancelled at startup (zero effect) and the launch circuit
+ *  counted the corpses. Within the fresh window the unresolved-operations
+ *  admission hold already refuses those reservations; composition
+ *  (`executionAdmissionHold(state, rev) ?? unreconciledInterruptHold(state)`)
+ *  makes this hold own ONLY the past-decay gap, where the 48h operations
+ *  quiet-window releases the card while its captured terminal is still
+ *  unconsumed — resuming there would blind-launch into the same cancel.
+ *  Deliberately narrow: a captured terminal with SETTLED operations is the
+ *  ordinary retry path (every failed attempt has one) and must stay
+ *  schedulable; a stamped accepted diagnosis consumes the unreconciled
+ *  terminal and releases the card to the scheduler's probe dispatch. */
+export function unreconciledInterruptHold(state: ExecutionState | undefined): "unreconciled_terminal" | null {
+  if (!state) return null;
+  // Settled-ops exemption: without pending external operations there is
+  // nothing unreconciled to protect — the ordinary retry machinery owns it.
+  if (!state.operations.some(op => op.state === "prepared" || op.state === "outcome_unknown")) return null;
+  const { attempt, terminal } = state;
+  if (!attempt || !terminal || terminal.generation !== attempt.generation || terminal.attempt_id !== attempt.attempt_id) return null;
+  // Diagnosis consumption: an accepted duty's stamp means the captured
+  // terminal was reconciled through the hub scheduler; the next reservation
+  // is the owned retry, never a blind resume.
+  if (attemptDiagnosisCoversAttempt(state)) return null;
+  return "unreconciled_terminal";
+}
+
 /** Intrinsic attempt fences precede gateway availability. A compatible
  * gateway alone cannot clear any of these conditions. */
 export function executionAdmissionHold(state: ExecutionState | undefined, revision: string, now = Date.now()):
-  "writer_not_quiescent" | "unknown_operations" | "provider_route" | "provider_account" | "retry_budget" | "startup_interrupt" | null {
+  "writer_not_quiescent" | "unknown_operations" | "provider_route" | "provider_account" | "retry_budget" | "startup_interrupt" | "startup_reconcile" | null {
   if (!state) return null;
   if (state.attempt && state.attempt.phase !== "quiesced") return "writer_not_quiescent";
   // BR#23808 — unresolved operations fence RECENT activity only: past the
@@ -1168,7 +1209,15 @@ export function executionAdmissionHold(state: ExecutionState | undefined, revisi
   // counter's own backoff owns the next dispatch instead. While the backoff
   // runs the card is held with a distinct, stats-visible reason; once it
   // lapses the scheduler may dispatch with no recovery permit at all.
+  // BR#24916 (fix #1 escalation) — past STARTUP_INTERRUPT_ESCALATION_THRESHOLD
+  // same-signature blips the backoff cadence IS the defect (the fire #5
+  // specimen blipped 21 generations on the cap): the hold stops lapsing and
+  // routes the card to a reconciliation duty instead of another doomed
+  // worker. An accepted diagnosis of the stopped attempt consumes the
+  // escalation — the scheduler's fresh reservation is the probe.
   if (terminalMatches && isAcpStartupInterrupt(terminal.outcome)) {
+    if (attemptDiagnosisCoversAttempt(state)) return null;
+    if ((state.startup_interrupt?.consecutive ?? 0) >= STARTUP_INTERRUPT_ESCALATION_THRESHOLD) return "startup_reconcile";
     if (state.startup_interrupt && now < state.startup_interrupt.backoff_until) return "startup_interrupt";
     return null;
   }

@@ -1041,7 +1041,11 @@ impl Controller {
         if stop { self.registry.drain(); } else if update { self.registry.natural_drain(); } else { self.registry.resume_admission(); }
         self.registry.visit_running(|_, running, stopping| { if stopping {
             if let Some(worker) = &running.worker { worker.stop.store(true, Ordering::SeqCst); }
-            else { running.execution.control.stop.store(true, Ordering::SeqCst); }
+            // BR#24916 (fix #2) — name the trigger: the gateway stopped this
+            // execution directly (claim release/supersede class). The
+            // supervised-worker arm above delivers its stop via stop.json,
+            // which the worker's own status tick names "fenced_stop".
+            else { running.execution.control.note_stop("gateway_stop"); }
         } });
         let shared = self.shared.clone();
         self.registry.poll(|running| {

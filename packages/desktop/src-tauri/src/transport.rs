@@ -358,6 +358,32 @@ fn truncate_chars(input: &str, max: usize) -> String {
     if input.chars().count() <= max { input.to_string() } else { input.chars().take(max).collect() }
 }
 
+/// BR#24916 (fix #2) — the typed cause a startup-window cancel stamps onto
+/// the interrupt. `error_name` matches the hub's closed classification
+/// (contracts ACP_STARTUP_INTERRUPT_ERROR_NAME) so the captured terminal
+/// enters the startup-interrupt cadence directly; `evidence_line` names the
+/// RunControl trigger (fence / claim release / lease) — the "who cancelled
+/// me" provenance a bare stderr line can never carry.
+pub const ACP_STARTUP_INTERRUPT_ERROR_NAME: &str = "acp_startup_interrupt";
+/// A cancel fired within this window of the process spawn is a STARTUP
+/// cancel (mirrors the hub's ACP_STARTUP_INTERRUPT_WINDOW_MS classification
+/// window); later cancels stay unclassified mid-run interrupts — the model
+/// had time to work, so the terminal keeps its own evidence.
+const ACP_STARTUP_INTERRUPT_WINDOW: Duration = Duration::from_secs(30);
+fn acp_startup_interrupt_cause(trigger: &str, backend: &str, model: Option<&str>) -> ProviderCause {
+    ProviderCause {
+        class: ProviderCauseClass::Diagnostic,
+        backend: backend.to_string(),
+        model: model.map(|m| m.to_string()),
+        code: None,
+        error_name: Some(ACP_STARTUP_INTERRUPT_ERROR_NAME.into()),
+        message: "acp interrupted — stop for a fresh attempt".into(),
+        data: None,
+        evidence_line: Some(format!("cancel trigger: {trigger}")),
+        at_ms: ms_now(),
+    }
+}
+
 /// Classify an ACP JSON-RPC error object using ONLY the installed adapter's
 /// typed discriminators (opencode v2.2.5, receipted on the board):
 /// `provider.auth` failures serialize as ACP code -32000 (AuthRequiredError);
@@ -459,6 +485,13 @@ fn provider_retry_update(frame: &serde_json::Value, session: &str, model: Option
 #[derive(Default)]
 pub struct RunControl {
     pub stop: AtomicBool,
+    /// BR#24916 (fix #2) — the NAMED trigger that armed `stop`. Set by the
+    /// production stop sites through `note_stop` (never a bare store); the
+    /// ACP interrupt emitter reads it via `stop_cause` and stamps the typed
+    /// startup-interrupt cause so the captured terminal names WHY the writer
+    /// was cancelled (fence / claim release / lease) instead of a bare
+    /// "cancelled at startup" with no provenance.
+    stop_reason: Mutex<Option<&'static str>>,
     /// Set only after no process was launched, or the group has no live members.
     pub quiesced: AtomicBool,
     proof: Mutex<Option<GroupState>>,
@@ -472,6 +505,34 @@ impl RunControl {
     pub fn with_cancel(cancel: Option<Arc<AtomicBool>>) -> Self { Self { cancel, ..Self::default() } }
     pub fn with_environment(mut self, environment: Vec<(String, String)>) -> Self { self.environment = environment; self }
     fn apply_environment(&self, command: &mut Command) { command.envs(self.environment.iter().cloned()); }
+    /// BR#24916 (fix #2) — arm the stop AND name the trigger. Every
+    /// production stop site calls this instead of a bare `stop.store(true)`:
+    /// the first named trigger wins (the arming order is the causal order),
+    /// so a stop armed by a pre-launch fence cannot be re-labeled by a later
+    /// status-loop arm.
+    pub fn note_stop(&self, reason: &'static str) {
+        if let Ok(mut slot) = self.stop_reason.lock() {
+            if slot.is_none() { *slot = Some(reason); }
+        }
+        self.stop.store(true, Ordering::SeqCst);
+    }
+    /// The named trigger behind the current stop, resolved lazily. An
+    /// explicit `note_stop` name wins (arming order is causal order); an
+    /// armed cancel token names itself — the dispatch claim-release channel
+    /// (`with_cancel`), which gates spawn/teardown even while `should_stop`
+    /// is still false; then the local lease deadline (the runner's own
+    /// enforcement, BR#14696-era law); finally the unnamed direct flag.
+    /// `None` while nothing stopped this control.
+    pub fn stop_cause(&self) -> Option<&'static str> {
+        if let Ok(slot) = self.stop_reason.lock() {
+            if let Some(reason) = *slot { return Some(reason); }
+        }
+        if self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::SeqCst)) { return Some("cancel_token"); }
+        if !self.should_stop() { return None; }
+        let lease_expired = self.lease_deadline.lock().map(|d| d.map(|until| Instant::now() >= until).unwrap_or(false)).unwrap_or(true);
+        if lease_expired { return Some("lease_expired"); }
+        Some("stop_flag")
+    }
     pub fn observe_launch(mut self, observer: impl Fn(ProcessIdentity) -> Result<(), String> + Send + Sync + 'static) -> Self { self.observer = Some(Arc::new(observer)); self }
     pub fn identity(&self) -> Option<ProcessIdentity> { self.process.lock().ok().and_then(|p| p.clone()) }
     pub fn writer_state(&self) -> Option<GroupState> { self.proof.lock().ok().and_then(|p| *p) }
@@ -881,6 +942,9 @@ impl AgentTransport for OpencodeAcp {
             cmd.env("OPENCODE_CONFIG_CONTENT", cfg_json);
         }
 
+        // BR#24916 (fix #2) — the startup-window anchor: a cancel within this
+        // window of the spawn is a startup blip, never a mid-run interrupt.
+        let spawned_at = Instant::now();
         let mut child = match spawn_agent(&mut cmd, req.control) {
             Ok(c) => c,
             Err(e) => {
@@ -948,7 +1012,18 @@ impl AgentTransport for OpencodeAcp {
             let mut last_line = Instant::now();
             loop {
                 if req.control.map(|c| c.should_stop()).unwrap_or(false) {
-                    return Err(AcpCallError { text: "acp interrupted — stop for a fresh attempt".into(), cause: None, origin: AcpFailureOrigin::Transport });
+                    // BR#24916 (fix #2) — name the cancel. Within the startup
+                    // window the interrupt stamps the typed cause with the
+                    // RunControl trigger (fence / claim release / lease), so
+                    // the hub's captured terminal carries WHO cancelled the
+                    // writer, and the per-card cadence (BR#22116) advances on
+                    // the stamped class. Post-window cancels keep the bare
+                    // text: the model had time to work, the terminal keeps
+                    // its own evidence, legacy classification still owns it.
+                    let cause = req.control.and_then(|c| c.stop_cause())
+                        .filter(|_| spawned_at.elapsed() <= ACP_STARTUP_INTERRUPT_WINDOW)
+                        .map(|trigger| acp_startup_interrupt_cause(trigger, req.bin, req.model));
+                    return Err(AcpCallError { text: "acp interrupted — stop for a fresh attempt".into(), cause, origin: AcpFailureOrigin::Transport });
                 }
                 // wait until whichever comes first: the stall window closing
                 // (no output for 5m — hung) or the hard ceiling (budget +
@@ -1666,6 +1741,15 @@ mod provider_cause_tests {
             assert_eq!(out.acp_parent_prompt_observed_at.is_some(), matches!(mode, "observed" | "flat" | "teardown"), "{mode}");
             if mode=="lost" {
                 assert_eq!(out.cause.unwrap().error_name.as_deref(),Some("provider.quota"));
+            } else if teardown {
+                // BR#24916 — the startup-window interrupt names its own
+                // trigger; a torn-down turn carries the typed interrupt stamp
+                // and NEVER a stale provider cause (the retry-clear boundary
+                // this test originally pinned, now with provenance).
+                let cause = out.cause.as_ref().expect("{mode}: teardown interrupt lost its typed cause");
+                assert_eq!(cause.error_name.as_deref(), Some("acp_startup_interrupt"), "{mode}: stale provider cause: {cause:?}");
+                assert!(cause.evidence_line.as_deref().unwrap_or_default().starts_with("cancel trigger: "), "{mode}: unnamed cancel trigger");
+                assert_eq!(cause.class, ProviderCauseClass::Diagnostic);
             } else {assert!(out.cause.is_none(),"{mode}: stale provider cause");}
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1681,6 +1765,78 @@ mod provider_cause_tests {
         assert!(!serde_json::to_string(&cause).unwrap().contains("short-secret"));
         assert_eq!(cause.data.unwrap()["error"]["status"],402);
     }
+    /// BR#24916 (b) — a NAMED stop inside the startup window (the fire-#5
+    /// production shape: stop.json lands before/while the writer launches,
+    /// the status tick arms note_stop("prelaunch_fenced_stop")) stamps the
+    /// typed cause class with the NAMED trigger into the captured terminal.
+    #[test]
+    fn br24916_named_prelaunch_stop_stamps_the_cause_class() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("bridge-acp-blip-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("acp");
+        std::fs::write(&script, "#!/bin/sh\nread -r line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread -r line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"parent\"}}'\nprintf '%s\\n' '{\"method\":\"session/update\",\"params\":{\"sessionId\":\"parent\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"message\":\"teardown ready\"}}}'\nread -r line\nsleep 30\n").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(RunControl::with_cancel(Some(cancel.clone())));
+        control.grant_lease_from(Instant::now());
+        let live = Arc::new(Mutex::new(String::new()));
+        let watcher = {
+            let live = live.clone();
+            let cancel = cancel.clone();
+            let control = control.clone();
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(4);
+                loop {
+                    if live.lock().unwrap().contains("teardown ready") {
+                        // the production arm: named trigger + the cancel token
+                        // for the process-group teardown
+                        control.note_stop("prelaunch_fenced_stop");
+                        cancel.store(true, Ordering::SeqCst);
+                        return true;
+                    }
+                    if Instant::now() >= until { return false; }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let out = OpencodeAcp.dispatch(&RunRequest {workdir:dir.to_str().unwrap(),bin:"/bin/sh",agent:None,model:Some("llmgw/glm-5.3"),prompt:"test",title:None,resume:None,extra_config:None,control:Some(&control)},Duration::from_secs(5),Some(live));
+        assert!(watcher.join().unwrap(), "fixture did not receive the teardown marker");
+        assert_eq!(out.stderr_tail, "acp interrupted — stop for a fresh attempt");
+        let cause = out.cause.expect("the named startup stop must stamp its typed cause");
+        assert_eq!(cause.error_name.as_deref(), Some("acp_startup_interrupt"));
+        assert_eq!(cause.class, ProviderCauseClass::Diagnostic);
+        assert_eq!(cause.evidence_line.as_deref(), Some("cancel trigger: prelaunch_fenced_stop"));
+        assert_eq!(cause.message, "acp interrupted — stop for a fresh attempt");
+        assert_eq!(cause.backend, "/bin/sh");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// BR#24916 (b) — the named-stop law: note_stop arms AND names, the
+    /// first name wins (arming order is causal order), and the lazily
+    /// observed controls name themselves (cancel token / unnamed flag).
+    /// A live control with no armed stop and no lapsed lease reports None.
+    #[test]
+    fn br24916_note_stop_names_the_trigger_and_first_name_wins() {
+        let control = Arc::new(RunControl::default());
+        control.grant_lease_from(Instant::now());
+        assert_eq!(control.stop_cause(), None);
+        control.note_stop("prelaunch_fenced_stop");
+        control.note_stop("fenced_stop"); // a later arm cannot re-label the cause
+        assert_eq!(control.stop_cause(), Some("prelaunch_fenced_stop"));
+        // a bare store with a live lease is the unnamed direct stop
+        let bare = Arc::new(RunControl::default());
+        bare.grant_lease_from(Instant::now());
+        bare.stop.store(true, Ordering::SeqCst);
+        assert_eq!(bare.stop_cause(), Some("stop_flag"));
+        // an armed cancel token names itself — the dispatch claim-release channel
+        let token = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(RunControl::with_cancel(Some(token.clone())));
+        cancel.grant_lease_from(Instant::now());
+        assert_eq!(cancel.stop_cause(), None);
+        token.store(true, Ordering::SeqCst);
+        assert_eq!(cancel.stop_cause(), Some("cancel_token"));
+    }
+
     #[test]
     fn retry_clear_and_session_child_fences_prevent_stale_provider_blame() {
         let mut frame=retry_frame("parent",json!({"error":{"type":"provider.rate-limit","message":"Busy"}}));

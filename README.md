@@ -212,7 +212,12 @@ with no healthy launch between them trip the launch circuit — the failing host
 claim tokens pause for a bounded 5-minute window that lapses into a probe launch
 (re-armed only when a new fence lands, never on a bare sweep re-evaluation — the
 re-arm-on-every-sweep form was a permanent latch, BR#24504), one class alarm
-files on the train alarm sink, and any young signalling launch resets it. The fence only takes cards whose next leg is agent
+files on the train alarm sink, and any young signalling launch resets it. One
+exemption keeps the breaker honest (BR#24916): a fence whose captured terminal
+names the `acp_startup_interrupt` cause class is a per-card dispatch cadence
+fault, not an environment fault — it releases the card with the `startup_blip`
+class, never advances the circuit, and the card's own escalation owns the
+cadence. The fence only takes cards whose next leg is agent
 work: a card carrying a machine wait — a merge-train queue slot, a typed
 await_event, a bound ask — is never fenced; its exit is machine-owned and the
 stall-window legs (satisfied-proxy route-to-exit, re-entry demote, hold-park)
@@ -867,6 +872,33 @@ other scheduling storm. The interruptor itself is the runner's ACP call loop
 treated as expired when no deadline was ever granted, the maintenance poller's
 `permits_renewal` refusal, or the gateway handoff path — surfaces as exactly
 this stderr on the writer's next prompt call.
+
+The blip class is now first-class end to end (BR#24916 — the fire-#5 root
+fix). First, the interrupt names itself at the source: the runner stamps the
+typed cause into the captured terminal while still inside the 30-second
+spawn-anchored window, and the stamp carries the NAMED cancel trigger —
+`evidence_line:"cancel trigger: fenced_stop|prelaunch_fenced_stop|lease_inbox_lost|gateway_stop|cancel_token|lease_expired|stop_flag"` —
+so recovery duties read who cancelled the writer, not just that it was
+cancelled (the hub's bare-capture classifier remains as the fallback for
+stamps that never landed). Second, reconcile before redispatch: a card whose
+captured terminal left external operations prepared or outcome-unknown can no
+longer reserve a fresh worker — the scheduler composes an
+`unreconciled_terminal` admission hold over the dispatch path, so the fleet
+never launches a worker just to cancel it; the exit is the ordinary
+reconciliation (settle the operations, accept the duty's diagnosis stamp),
+after which the card is schedulable again. Third — the fire-#5 law — startup
+blips are not evidence about the host environment: a fence whose captured
+terminal names the interrupt class releases the card with its own
+`startup_blip` result class (score-exempt, audited
+`startup_blip_fenced` with `circuit_exempt:true`) and NEVER advances the
+fleet launch circuit, pauses no claim token, and files no class alarm; the
+churn surfaces on its own stats counter (`startup_blips_1h`) instead. The
+per-card cadence owns the fault: past `STARTUP_INTERRUPT_ESCALATION_THRESHOLD`
+(4) consecutive same-signature blips the card stops lapsing into another
+doomed worker and holds `startup_reconcile` — a non-lapsing hold routed to a
+reconciliation duty — until the duty's diagnosis stamp consumes it; a genuine
+dead launch (no captured interrupt) still counts toward the circuit exactly
+as before.
 
 A provider account that refuses dispatch (insufficient credit, exhausted
 quota, rejected credential) is a typed incident, never prose guessing

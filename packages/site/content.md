@@ -618,7 +618,19 @@ instead of charging the retry budget: the blip's consecutive counter owns the
 cadence with an exponential backoff (30s doubling, 10m cap) surfaced as the
 `startup_interrupt` scheduling reason, each blip is audited with its cadence
 state, and a pile over 5 raises one `startup_interrupt_pile` alarm per 30
-minutes. A provider account that blocks dispatch is a typed incident
+minutes. The class is first-class end to end (BR#24916): the runner stamps
+the interrupt with its NAMED cancel trigger (`evidence_line:"cancel trigger:
+…"` — fenced stop, pre-launch fence, lost lease inbox, gateway stop, cancel
+token, lease expiry) inside the 30-second spawn window; a card whose captured
+terminal left external operations unreconciled cannot reserve a fresh worker
+at all (the `unreconciled_terminal` admission hold — never a launch just to
+cancel it); and a blip fence is exempt from the fleet launch circuit — it
+releases the card with the `startup_blip` result class, never advances the
+breaker or pauses the host's claims (the fire-#5 park: 8 same-signature blips
+tripped the circuit and froze dispatch for 33 minutes), surfacing on its own
+`startup_blips_1h` counter instead, while past 4 consecutive same-signature
+blips the card holds the non-lapsing `startup_reconcile` and routes to a
+reconciliation duty instead of another doomed worker. A provider account that blocks dispatch is a typed incident
 (BR#8821): only the adapter's typed discriminators classify (a generic 429
 or no-deployment text never becomes "buy credits" advice), the failure never
 charges the task's retry budget, and the route is held under the distinct

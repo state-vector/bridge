@@ -81,4 +81,11 @@ export const SCHEDULING_REASON_WAIT_PLAN: Record<SchedulingReason, SchedulingRea
   capability: { wait: "execution_recovery", reason: "capability" },
   startup_prerequisite: { wait: "execution_recovery", reason: "startup_prerequisite" },
   startup_interrupt: { wait: "execution_recovery", reason: "startup_interrupt" },
+  // BR#24916 — both reconciliation-before-redispatch holds exit through the
+  // same reconciliation class as writer_not_quiescent / unknown_operations:
+  // the exit is declared by the execution-state block in boardWorkWaits
+  // (the accepted duty's stamp — writer_reconciled / operations_reconciled —
+  // releases them), so hold and exit cannot drift apart.
+  startup_reconcile: { wait: "prior_attempt_reconciliation" },
+  unreconciled_terminal: { wait: "prior_attempt_reconciliation" },
 };

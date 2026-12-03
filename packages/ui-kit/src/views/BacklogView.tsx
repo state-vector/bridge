@@ -48,6 +48,8 @@ export const gatewayHoldLabels: Record<SchedulingReason, string> = {
   startup_prerequisite: "Previous startup failed; needs a changed prerequisite",
   lifecycle_gate: "Task ownership or lifecycle prevents dispatch",
   startup_interrupt: "Repeated zero-effect startup interrupts; dispatch is backing off before the next attempt",
+  startup_reconcile: "Repeated startup interrupts; a reconciliation duty must consume the failed attempts before the next dispatch",
+  unreconciled_terminal: "Previous attempt left a captured result that needs reconciliation before a new worker can start",
 };
 
 function gatewayReason(dispatch?: GatewayDispatch): string {

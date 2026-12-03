@@ -1003,7 +1003,9 @@ impl ExecutionRuntime {
                     dlog(&tid, &format!("execution lease/inbox unavailable: {error}; stopping writer and retaining WIP"));
                 },
             }
-            control.stop.store(true, Ordering::SeqCst);
+            // BR#24916 (fix #2) — name the trigger: the execution lease/inbox
+            // channel died under the live writer (lease class).
+            control.note_stop("lease_inbox_lost");
             false
         })));
     }

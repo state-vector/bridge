@@ -2719,6 +2719,15 @@ export const MACHINE_WAIT_STALL_RESULT_CLASS = "machine_wait_stall";
  *  nobody's abandonment; the launch counter tracks the churn class instead. */
 export const LAUNCH_FAILED_RESULT_CLASS = "launch_failed";
 
+/** result_class stamped on the watchdog's fence release of a card whose
+ *  captured terminal names a cancel-at-startup interrupt (BR#24916): the
+ *  acp_startup_interrupt BLIP class. Deliberately distinct from
+ *  LAUNCH_FAILED_RESULT_CLASS — a blip is dispatch churn on ONE card (its
+ *  per-card escalation owns the cadence), never evidence about the host
+ *  environment, so it is exempt from the fleet launch circuit. The score
+ *  side counts neither an abandonment nor a dead launch for it. */
+export const STARTUP_BLIP_RESULT_CLASS = "startup_blip";
+
 /** The PR leg a card's merge-train state points at, from any of the shapes
  *  the hub stamps (meta.pr.number, meta.prs[0].number, meta.merge_train.pr).
  *  0 when none resolves. */
