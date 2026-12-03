@@ -3099,13 +3099,23 @@ describe("BR#4753 landed-close recovery (real bundled worker)", () => {
     });
     expect(bisect.status).toBeGreaterThanOrEqual(400);
     expect(String(bisect.body.error)).toContain("GH#480");
-    // exact-head green settles the hold normally: the stop clears, the lane
-    // resumes — fail-closed admission never wedges the line
+    // exact-head green settles the hold — and since BR#25026 the
+    // lease-holding caller falls through to the LAND itself: an unconfirmed
+    // stop never bounced the merge, so the green evidence is exactly what
+    // the stop was missing and the awaiting-CI slot must complete its close,
+    // not be consumed by the line-green clear (fail-closed admission never
+    // wedges the line, and the merge never orphans blocked-queued — the
+    // BR#23914 shape the old pin asserted here)
     const green = await kbJson("/train.ci", { repo, base: "main", actor: "gw-uc", sha: M2, checks: [check(76, "Test", "success")] });
-    expect(green.body.decided).toBe("line_green");
+    expect(green.body.decided).toBe("landed");
     const cleared = (await kbJson("/get", { id: laneId })).body.meta;
     expect(cleared.stop ?? null).toBeNull();
     expect(cleared.currently ?? null).toBeNull();
+    // the final card CLOSED on the green evidence — same-sha evidence, so no
+    // superseded_settle provenance rides the receipt
+    const settled = (await kbJson("/get", { id: c2 })).body;
+    expect(settled.status).toBe("done");
+    expect(green.body.superseded_settle ?? null).toBeNull();
     await kbJson("/train.lease", { repo, base: "main", action: "release", actor: "gw-uc" });
   });
 });

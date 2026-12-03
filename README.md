@@ -3708,6 +3708,35 @@ later) — the labeler maps best-fit.
   a stamped record — and `train.bisect` rejects a `checks_unconfirmed` stop
   outright. Bisection, failure re-runs and code-culprit attribution ride only
   on a confirmed required-check failure.
+- **Superseded-wrapper settle re-route (BR#25026, 2026-12-03 incident)** — when a
+  merge commit's own deploy wrapper is **cancelled-as-superseded** (its sha is an
+  ancestor of a newer tip that deployed green — the machine self-heal behind a hung
+  admission lock), the merge's checks are permanently `cancelled` and the old settle
+  machinery orphaned the awaiting-CI hold two ways: a `checks_unconfirmed` stop never
+  bounces a culprit (GH#480), yet every stop-clear consumed the in-flight record on
+  the bounced assumption, and the executor could only feed checks for the exact
+  merge sha (a newer tip's green receipts threw `stale CI report`). Now: (1) both
+  stop-clear paths (`train.lease release line_green` and the `train.ci` stop-green
+  arm) consume the in-flight record ONLY when the card was actually bounced —
+  `stop.culprit_task` or the card's `merge_train.state = "stopped"`; an un-bounced
+  merge keeps its settle slot (phase restored to `awaiting-ci`), and green evidence
+  covering the in-flight merge itself falls through to the settle instead of eating
+  the slot; (2) `train.ci`/`train.landed` accept the **superseding tip's receipts**:
+  feed `sha=<tip>` (or `head_sha=<tip>` on a landed) plus `descendants_of_merge=[…]`
+  — executor-verified commit ancestry (`git merge-base --is-ancestor`; the hub holds
+  no VCS credentials, the same executor-fed shape as the burst pass's
+  `ancestors_of_settled`) — and a GREEN classify on a proven descendant tip lands
+  the merge on those receipts (ledger event stamped `superseded_settle` +
+  `evidence_sha`), clearing the moot unconfirmed stop on the dead merge sha; red or
+  pending on a foreign sha never settles or stops the in-flight merge (fail-closed,
+  unchanged), and an unproved foreign sha still throws `stale CI report` (the error
+  now names the ancestry fix). (3) An un-bounced stopped merge may also land
+  directly (`train.landed`) — the green classify is exactly the evidence the stop
+  was missing. (4) Secondary (the same incident's stale-snapshot class): an answered
+  ask now deletes the parked card's `proxy_check` stamp together with its
+  `awaiting_ask` marker, so the sweep's per-card pacing can never suppress
+  re-evaluation of an already-resolved condition (the BR#23914 specimen read
+  'awaiting ask' 94 minutes after the ask had answered).
 - **Batch merges: one settle window per batch, not per merge (BR#4996, Ray
   ruling 2026-10-29)** — the drain classifies the whole queue first, then
   lands a maximal set of MUTUALLY non-conflicting gate-clean heads

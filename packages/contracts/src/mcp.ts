@@ -313,6 +313,11 @@ export const TOOL_ARG_SCHEMAS = {
       .optional(),
     culprit_task: z.string().optional(),
     checks: z.array(z.looseObject({ name: z.string().optional(), conclusion: z.string().nullish(), html_url: z.string().nullish() })).optional(),
+    /** BR#25026 (kind=landed): shas executor-verified (git merge-base
+     *  --is-ancestor) as DESCENDANTS of the in-flight merge commit — the
+     *  superseding-tip settle proof. Green checks fed for a covered tip
+     *  settle the merge when its own wrapper was cancelled-as-superseded. */
+    descendants_of_merge: z.array(z.string()).optional(),
     // BR#5376 stalled-episode facts (pr is 0 — the alarm names the BATCH, not
     // one PR; the members ride here).
     batch_members: z.array(z.number().int()).optional(),
@@ -335,6 +340,11 @@ export const TOOL_ARG_SCHEMAS = {
       )
       .optional(),
     run_url: z.string().optional(),
+    /** BR#25026: shas executor-verified (git merge-base --is-ancestor) as
+     *  DESCENDANTS of the lane's in-flight merge commit. Green checks fed
+     *  for a covered sha settle the in-flight merge (superseding-tip
+     *  re-route) when its own wrapper was cancelled-as-superseded. */
+    descendants_of_merge: z.array(z.string()).optional(),
   }),
   train_status: z.looseObject({ repo: z.string().optional() }),
   // ---- burst-drain settle (BR#4934): the red-settle bisect + the
