@@ -72,6 +72,67 @@ fn worktree_ttl() -> Duration {
 #[serde(rename_all="snake_case")]
 enum CacheAuthority { ExclusiveAllocation, #[default] LegacyDiscovery }
 
+/// BR#24611 §5.1 — the closed storage class of an allocation (ADR BR#24611,
+/// card BR#24613). Every record carries exactly one; the phase→obligation
+/// map below (`obligation`) is TOTAL over the phase machine, so a phase
+/// without an explicit obligation is unrepresentable (AGENTS.md law 8:
+/// closed sets, never bags of optional booleans).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Class { Base, Ephemeral, Cache, Evidence, SourceWip }
+
+impl Class {
+    /// BR#24611 §5.4 — the per-class byte quota stamped on every record at
+    /// write-ahead creation. `base` is pool-owned (refcounted, LRU by
+    /// last use — card C's shared substrate) and `source_wip` is the
+    /// BR#14525 durability boundary: neither is session-quota-fenced, a
+    /// quota must never gate source retention. The regenerable classes
+    /// take the ESCALATION_SLACK burst precedent (BR#6992); evidence is
+    /// bounded at the ADR's extraction cap so a pathological tree can
+    /// never wedge the journal with its own preserved inventory.
+    fn quota_bytes(self) -> u64 {
+        match self {
+            Class::Base | Class::SourceWip => u64::MAX,
+            Class::Ephemeral | Class::Cache => 8 * GIB,
+            Class::Evidence => 256 * 1024 * 1024,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Class::Base => "base", Class::Ephemeral => "ephemeral", Class::Cache => "cache",
+            Class::Evidence => "evidence", Class::SourceWip => "source_wip",
+        }
+    }
+    /// The class's slot in the status class totals (BR#24611 §5.1 —
+    /// Σ observed bytes per class on status.json v2, additive fields).
+    fn slot(self, totals: &mut ClassTotals) -> &mut u64 {
+        match self {
+            Class::Base => &mut totals.base, Class::Ephemeral => &mut totals.ephemeral,
+            Class::Cache => &mut totals.cache, Class::Evidence => &mut totals.evidence,
+            Class::SourceWip => &mut totals.source_wip,
+        }
+    }
+}
+
+/// BR#24611 §5.4 — a session's ephemeral+cache upper is capped at one
+/// ESCALATION_SLACK burst (the ADR's 8 GiB proposal): a session already at
+/// or over its own class quota fences ITS OWN new growth at allocation —
+/// never the pool, never another session (card E wires the full
+/// projected-headroom admission on top of this ledger data).
+const SESSION_CLASS_QUOTA_BYTES: u64 = 8 * GIB;
+
+/// BR#24611 §5.1 — the outcome of the TOTAL phase→obligation map: a phase
+/// either carries an explicit retention `{reason, deadline}` or owes
+/// disposal by a deadline. There is no third state and no unbounded
+/// retention: even the cold archive carries an explicit reason.
+enum Obligation {
+    /// Explicit retention: what the phase holds, why, and until when
+    /// (epoch ms — `u64::MAX` only for the cold receipt archive).
+    Retain { reason: String, deadline: u64 },
+    /// The phase owes disposal by the deadline (epoch ms).
+    Dispose { deadline: u64 },
+}
+
 /// BR#14525 — the outcome of the explicit retention decision for a released
 /// worktree (see `retention`).
 enum Retention {
@@ -177,6 +238,21 @@ struct Resource {
     /// liveness and their refusal stands (the conservative exit).
     #[serde(default)]
     task_lineage: Option<Ticket>,
+    /// BR#24611 §5.1 — ledger v2: the record's closed storage class, its
+    /// per-class byte quota, and the per-record disposal deadline (epoch
+    /// ms — the BR#14525 WORKTREE_TTL made per-record). All three are
+    /// stamped at write-ahead creation (`allocate`); `None` marks a
+    /// pre-ledger record awaiting migration (`migrate_ledger_v2` — the
+    /// evidence-preserving adapter; AGENTS.md law 9). The reconcile pass
+    /// stamps such records in place, and every census falls back to
+    /// `infer_class` read-only, so totals are complete even before a
+    /// record's in-place stamp lands.
+    #[serde(default)]
+    class: Option<Class>,
+    #[serde(default)]
+    quota_bytes: Option<u64>,
+    #[serde(default)]
+    disposal_deadline: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Removal { resource_id: String, bytes: u64, at: u64 }
@@ -249,6 +325,14 @@ pub struct PassProgress {
     #[serde(default)]
     pub duration_ms: u64,
 }
+/// BR#24611 §5.1 — ledger v2 class totals (status.json v2, additive).
+/// Closed per class; a v1 status file without these fields parses with
+/// zeroed totals (`#[serde(default)]`), keeping the old schema readable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassTotals {
+    pub base: u64, pub ephemeral: u64, pub cache: u64, pub evidence: u64, pub source_wip: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     pub observed_at: u64, pub last_reconciled_at: u64,
@@ -299,6 +383,19 @@ pub struct Status {
     /// end-of-pass log line.
     #[serde(default)]
     pub pass_progress: Option<PassProgress>,
+    /// BR#24611 §5.1 — ledger v2: Σ observed bytes per storage class from
+    /// the last full census (additive; zeroed when absent on a v1 file).
+    #[serde(default)]
+    pub class_bytes: ClassTotals,
+    /// BR#24611 §5.4 — the obligations summary: Σ observed bytes of records
+    /// PAST their disposal deadline that no fence retains (error-free),
+    /// and their count. This is the projected-headroom input card E's
+    /// admission wiring consumes: reclaimable bytes known to the ledger
+    /// without a census pass proving them.
+    #[serde(default)]
+    pub overdue_disposal_bytes: u64,
+    #[serde(default)]
+    pub overdue_disposal_records: usize,
 }
 
 /// BR#6992 — the self-reverting budget escalation. A proven absorbing
@@ -391,10 +488,23 @@ impl Allocation {
 }
 
 pub(super) fn environment(root: &Path) -> Vec<(String, String)> {
-    [("TMPDIR", "tmp"), ("TMP", "tmp"), ("TEMP", "tmp"),
+    let mut vars: Vec<(String, String)> = [("TMPDIR", "tmp"), ("TMP", "tmp"), ("TEMP", "tmp"),
         ("CARGO_TARGET_DIR", "cache/cargo"), ("npm_config_cache", "cache/npm"),
         ("XDG_CACHE_HOME", "cache/xdg"), ("BRIDGE_WORKSPACE_ROOT", "")]
-        .iter().map(|(key, path)| ((*key).into(), root.join(path).to_string_lossy().into_owned())).collect()
+        .iter().map(|(key, path)| ((*key).into(), root.join(path).to_string_lossy().into_owned())).collect();
+    // BR#24611 §5.1 — the class layout is part of the session's own
+    // environment: work/tmp/logs are the ephemeral class (dispose on exit),
+    // the cache/ tree is the cache class (per-session upper over the shared
+    // pools, card C). These name CLASSES, not paths — a session can thus
+    // name what it fills, and card B's disposal binds to the same layout.
+    for (key, class) in [("BRIDGE_WORKSPACE_CLASS_TMP", Class::Ephemeral),
+        ("BRIDGE_WORKSPACE_CLASS_TEMP", Class::Ephemeral),
+        ("BRIDGE_WORKSPACE_CLASS_WORK", Class::Ephemeral),
+        ("BRIDGE_WORKSPACE_CLASS_LOGS", Class::Ephemeral),
+        ("BRIDGE_WORKSPACE_CLASS_CACHE", Class::Cache)] {
+        vars.push((key.into(), class.name().into()));
+    }
+    vars
 }
 
 impl Owner {
@@ -562,6 +672,21 @@ impl Owner {
     }
     pub fn allocate(&self, ticket: &Ticket, repo: Option<&str>) -> Result<Allocation, String> {
         if let Admission::Held { reason } = self.admission() { return Err(reason); }
+        // BR#24611 §5.4 — quota enforcement at allocation (the ledger half;
+        // card E wires the full projected-headroom admission on these same
+        // fields): a session whose existing ephemeral+cache-class bytes are
+        // already at/over the session quota fences ITS OWN new growth here.
+        // The pool, the floor and every other session are untouched — the
+        // refusal names the session's own class bytes.
+        let session_class_bytes: u64 = self.records_with_faults()?.0.iter()
+            .filter(|record| matches!(&record.phase,
+                Phase::InUse { owner } | Phase::Released { owner } if owner.ticket() == ticket))
+            .filter(|record| matches!(record.class, Some(Class::Ephemeral) | Some(Class::Cache)))
+            .map(|record| record.observed_bytes)
+            .fold(0u64, u64::saturating_add);
+        if session_class_bytes >= SESSION_CLASS_QUOTA_BYTES {
+            return Err(format!("session class quota: this session's tracked ephemeral+cache bytes total {} at/over the {}-byte session quota (BR#24611 §5.4); its own new allocation is fenced until its released class bytes are disposed", session_class_bytes, SESSION_CLASS_QUOTA_BYTES));
+        }
         // BR#14525 — worktree affinity: a retry generation prefers to resume
         // in the SAME EXISTING worktree on this host instead of starting from
         // a clean checkout. Affinity is a PREFERENCE, never a pin: adoption
@@ -581,9 +706,16 @@ impl Owner {
         let lock = self.lock(&id)?.ok_or("workspace is being reconciled; retry preparation")?;
         if self.contains(&id) { return Err("workspace allocation already exists; reconcile its original execution instead of reusing it".into()); }
         let root = self.allocations.join(&id);
+        // BR#24611 §5.1 — the ledger stamp at write-ahead creation: class,
+        // per-class quota and the per-record disposal deadline (the
+        // BR#14525 TTL made per-record) precede every directory/Git write,
+        // exactly like the record itself.
+        let class = Class::SourceWip;
+        let now = now_ms();
         let record = Resource { version: 1, id: id.clone(), location: Location::Managed { root: root.clone() },
             phase: Phase::InUse { owner: Ownership::Reservation { ticket: ticket.clone() } }, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None,
-            last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None };
+            last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+            class: Some(class), quota_bytes: Some(class.quota_bytes()), disposal_deadline: Some(now.saturating_add(worktree_ttl().as_millis() as u64)) };
         self.save(&record)?; // intent precedes every directory and Git write
         for path in ["work", "tmp", "logs", "cache/cargo", "cache/npm", "cache/xdg"] { fs::create_dir_all(root.join(path)).map_err(|e| e.to_string())?; }
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&root,fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?; }
@@ -601,9 +733,11 @@ impl Owner {
                     _=>return Err("repository cache retirement is still pending".into()),
                 }
             } else if cache_path.exists() {CacheAuthority::LegacyDiscovery} else {CacheAuthority::ExclusiveAllocation};
+            let cache_class = Class::Base;
             let cache_record = Resource { version: 1, id: cache_id, location: Location::RepositoryCache { root: cache_path, authority },
                 phase: Phase::Cached { last_used_at: now_ms() }, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None,
-                last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None };
+                last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+                class: Some(cache_class), quota_bytes: Some(cache_class.quota_bytes()), disposal_deadline: None };
             // A partially retired cache must finish its old deletion before it
             // can be re-created. Never overwrite a removal intent.
             if self.contains(&cache_record.id) && !matches!(self.read(&cache_record.id)?.phase, Phase::Cached { .. } | Phase::Removed { .. }) {
@@ -659,6 +793,10 @@ impl Owner {
         record.adopted_from = Some(old_id.clone());
         record.phase = Phase::InUse { owner: Ownership::Reservation { ticket: ticket.clone() } };
         record.last_activity_at = now;
+        // BR#24611 §5.1 — the adopted generation re-stamps its own disposal
+        // deadline: the per-record TTL starts at the re-key, not at the
+        // prior generation's release.
+        record.disposal_deadline = Some(now.saturating_add(worktree_ttl().as_millis() as u64));
         record.retained_value = None;
         record.error = None;
         record.retry_at = 0;
@@ -876,6 +1014,10 @@ impl Owner {
             *self.pending_progress.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress.clone());
             self.stamp_progress(&progress);
             record.checked_at = now_ms();
+            // BR#24611 §5.1 — defense-in-depth migration stamp: a record that
+            // reached the visit still `None` (sweep demoted, crashed between
+            // sweeps) stamps here; the pass's save below persists it.
+            Self::migrate_ledger_v2(&mut record);
             let result = self.advance(&mut record);
             match result {
                 Ok(()) => { record.error = None; record.retry_at = 0; },
@@ -903,6 +1045,16 @@ impl Owner {
             // just errors exactly as before).
             self.refill_reserve();
         }
+        // BR#24611 §5.1 — ledger v2 migration sweep: pre-ledger records
+        // (class/quota/deadline `None`) stamp in place, so the existing
+        // pile converges on its FIRST pass instead of at the ladder's
+        // batched pace; the ladder's own visit stamp covers records it
+        // crawls this pass. The sweep runs AFTER the ladder, never before:
+        // a pre-ladder lock burns one-shot fault injections (FAIL_FIRST_OPEN
+        // in the br24029 test class) and would steal the very skip the
+        // ladder is supposed to record — lock faults belong to the ladder.
+        // A migrated ledger makes the sweep a no-op filtered listing.
+        self.migrate_sweep();
         // BR#24197 — close the crawl stamp; measure folds the closed stamp
         // into the final status it writes. The closed stamp carries the
         // pass's own verdict: duration, visited, deleted,
@@ -950,6 +1102,114 @@ impl Owner {
             return Err(format!("workspace pass advanced with {save_failures} journal save failure(s); first: {error}"));
         }
         Ok(status)
+    }
+    /// BR#24611 §5.1 — the TOTAL phase→obligation map. Every phase either
+    /// carries an explicit retention `{reason, deadline}` or owes disposal —
+    /// the match is compile-time exhaustive over `Phase` (no wildcard arm),
+    /// so a phase added without declaring its obligation cannot build
+    /// (closed-set law, AGENTS.md #8). Time-aware where the record carries
+    /// the clock: a Released tree RETAINS inside its disposal deadline (the
+    /// BR#14525 adoptable-value hold) and OWES disposal past it (the
+    /// ladder's Yield/recorded-reset path then decides the exit — BR#22672
+    /// task-liveness still governs every fence, the summary only counts).
+    fn obligation(record: &Resource) -> Obligation {
+        let ttl = worktree_ttl().as_millis() as u64;
+        let next_visit = |record: &Resource| record.checked_at.saturating_add(INTERVAL.as_millis() as u64);
+        match &record.phase {
+            Phase::Cached { last_used_at } => Obligation::Retain {
+                reason: "shared repository cache pool; LRU by last use (eviction checks external worktrees/branches)".into(),
+                deadline: last_used_at.saturating_add(3_600_000) },
+            Phase::InUse { owner } => Obligation::Retain {
+                reason: format!("live execution owner ({}) inside a fenced allocation", match owner { Ownership::Attempt { attempt_id, .. } => attempt_id.clone(), Ownership::Reservation { .. } => "reservation".to_string() }),
+                deadline: record.last_activity_at.saturating_add(ttl) },
+            Phase::Released { .. } => {
+                let deadline = record.disposal_deadline
+                    .unwrap_or_else(|| record.last_activity_at.saturating_add(ttl));
+                if now_ms() > deadline {
+                    Obligation::Dispose { deadline }
+                } else {
+                    Obligation::Retain {
+                        reason: "unpublished worktree value (BR#14525) inside the disposal deadline; adoptable by the next generation".into(),
+                        deadline }
+                }
+            },
+            Phase::LegacyUnproved => Obligation::Dispose { deadline: next_visit(record) },
+            Phase::Preserving { .. } => Obligation::Dispose { deadline: next_visit(record) },
+            Phase::Reclaimable { .. } => Obligation::Dispose { deadline: next_visit(record) },
+            Phase::Removing { .. } => Obligation::Dispose { deadline: next_visit(record) },
+            Phase::Deleting { .. } => Obligation::Dispose { deadline: next_visit(record) },
+            Phase::Removed { .. } => Obligation::Retain {
+                reason: "removal receipt archived; cold history never resurrects a claim".into(),
+                deadline: u64::MAX },
+        }
+    }
+    /// BR#24611 §5.1 — infer the class of a pre-ledger record from its
+    /// Location and paths (the card's migration map for the existing live
+    /// records): RepositoryCache → base; generated/disposable build output
+    /// and cache-shaped paths (cache/*, target, node_modules, .kb-bundle,
+    /// packages/cli/target) → cache; logs/output.jsonl → evidence;
+    /// Managed/Legacy/AdoptedExecution work + checkout payload → source_wip.
+    fn infer_class(record: &Resource) -> Class {
+        let root = record.location.root();
+        let markers: Vec<String> = root.components().filter_map(|component| component.as_os_str().to_str().map(str::to_owned)).collect();
+        let cache_shaped = markers.iter().any(|marker| matches!(marker.as_str(), "target" | "node_modules" | ".kb-bundle" | "cache"));
+        let evidence_shaped = root.file_name().is_some_and(|name| name == "output.jsonl")
+            && root.parent().is_some_and(|parent| parent.file_name().is_some_and(|name| name == "logs"));
+        match &record.location {
+            Location::RepositoryCache { .. } => Class::Base,
+            _ if evidence_shaped => Class::Evidence,
+            _ if cache_shaped => Class::Cache,
+            Location::GeneratedCache { .. } | Location::OwnedDisposable { .. } => Class::Cache,
+            _ => Class::SourceWip,
+        }
+    }
+    /// BR#24611 §5.1 — ledger v2 migration: stamp class/quota/deadline onto
+    /// pre-ledger records (serde defaults leave them `None`). The deadline
+    /// stamps from last_activity_at + worktree_ttl() per the card (a record
+    /// with no activity history stamps from its first visit — epoch-anchored,
+    /// i.e. immediately owed disposal, which is the truth for an unproved
+    /// import). Idempotent; returns true when the record changed so the
+    /// caller saves under its lock. The evidence-preserving adapter
+    /// (AGENTS.md law 9) — after one converged sweep `None` never persists.
+    fn migrate_ledger_v2(record: &mut Resource) -> bool {
+        let mut changed = false;
+        if record.class.is_none() {
+            record.class = Some(Self::infer_class(record));
+            record.quota_bytes = Some(record.class.unwrap().quota_bytes());
+            changed = true;
+        }
+        if record.disposal_deadline.is_none() {
+            let anchor = if record.last_activity_at == 0 { record.checked_at } else { record.last_activity_at };
+            record.disposal_deadline = Some(anchor.saturating_add(worktree_ttl().as_millis() as u64));
+            changed = true;
+        }
+        changed
+    }
+    /// BR#24611 §5.1 — the reconcile pass's migration sweep: stamp EVERY
+    /// still-`None` record in place (bounded by the converged filter — a
+    /// migrated ledger makes this a no-op listing), so the 5,707 live
+    /// pre-ledger records converge on the first pass rather than waiting
+    /// for their ladder visit. Per-record faults demote to pass faults
+    /// (BR#24197 law): one unreadable record never aborts the sweep.
+    fn migrate_sweep(&self) {
+        let Ok((records, _)) = self.records_with_faults() else { return };
+        for record in records {
+            if record.class.is_some() && record.disposal_deadline.is_some() && record.quota_bytes.is_some() { continue; }
+            let locked = match self.lock(&record.id) {
+                Ok(lock) => lock,
+                Err(error) => { self.note_pass_fault(&record.id, format!("ledger v2 migration lock: {error}")); continue; }
+            };
+            let Some(_lock) = locked else { continue };
+            let mut current = match self.read(&record.id) {
+                Ok(current) => current,
+                Err(error) => { self.note_pass_fault(&record.id, format!("ledger v2 migration read: {error}")); continue; }
+            };
+            if Self::migrate_ledger_v2(&mut current) {
+                if let Err(error) = self.save(&current) {
+                    self.note_pass_fault(&record.id, format!("ledger v2 migration save: {error}"));
+                }
+            }
+        }
     }
     fn advance(&self, record: &mut Resource) -> Result<(), String> {
         if matches!(record.phase,Phase::Removed { .. }) {return Ok(());}
@@ -1478,7 +1738,7 @@ impl Owner {
             let id=legacy::allocation_id("generated",&path)?;
             let _lock=self.lock(&id)?.ok_or("disposable child is being reconciled")?;
             let mut child=if self.file(&id).exists() {self.read(&id)?} else {
-                Resource {version:1,id,location:Location::OwnedDisposable {root:path,parent_id:parent.id.clone()},phase:Phase::Reclaimable {snapshots:vec![]},observed_bytes:0,checked_at:now_ms(),retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}
+                Resource {version:1,id,location:Location::OwnedDisposable {root:path,parent_id:parent.id.clone()},phase:Phase::Reclaimable {snapshots:vec![]},observed_bytes:0,checked_at:now_ms(),retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:Some(Class::Cache),quota_bytes:Some(Class::Cache.quota_bytes()),disposal_deadline:None}
             };
             self.save(&child)?;self.advance(&mut child)?;self.save(&child)?;
         }
@@ -1576,6 +1836,15 @@ impl Owner {
         // admissible (non-preserved) bytes; the disk floor remains the hard
         // safety either way.
         let mut preserved_bytes: u64 = 0;
+        // BR#24611 §5.1 — ledger v2 census: per-class byte totals and the
+        // past-deadline UNFENCED obligations summary (error-free records
+        // whose disposal deadline has passed — the projected-headroom input,
+        // card E's admission wiring). A record's class reads from its stamp,
+        // falling back to the read-only inference so a not-yet-visited
+        // pre-ledger record still counts in the right class.
+        let mut class_bytes = ClassTotals::default();
+        let mut overdue_disposal_bytes = 0u64;
+        let mut overdue_disposal_records = 0usize;
         for record in &records {
             if matches!(record.phase, Phase::Removed { .. }) { continue; }
             let path = accounting_path(allocation_path(record));
@@ -1596,6 +1865,19 @@ impl Owner {
                 },
             };
             if record.error.is_some() { preserved_bytes = preserved_bytes.saturating_add(bytes); }
+            *record.class.unwrap_or_else(|| Self::infer_class(record)).slot(&mut class_bytes) += bytes;
+            // BR#24611 §5.4 — unfenced = no error fence holds these bytes
+            // (the same fence marker `preserved_bytes` reads); a fenced tree
+            // is already outside the owner's control, so it is never counted
+            // as reclaimable obligation.
+            if record.error.is_none() {
+                if let Obligation::Dispose { deadline } = Self::obligation(record) {
+                    if now_ms() > deadline {
+                        overdue_disposal_bytes = overdue_disposal_bytes.saturating_add(bytes);
+                        overdue_disposal_records += 1;
+                    }
+                }
+            }
             if !matches!(record.location, Location::RepositoryCache { .. }) {
                 positions.push(path);
             }
@@ -1789,7 +2071,8 @@ impl Owner {
             admissible_bytes: Some(admissible_bytes),
             preserved_bytes, stall_passes, escalation,
             floor_stall_passes,
-            pass_progress: pass_progress.map(|mut p| { p.running = false; p.updated_at = now_ms(); p }) };
+            pass_progress: pass_progress.map(|mut p| { p.running = false; p.updated_at = now_ms(); p }),
+            class_bytes, overdue_disposal_bytes, overdue_disposal_records };
         self.write_status(&status)?;
         // BR#22634 — refill the journal recovery reserves while the volume
         // is healthy (comfortably above the floor): a drained reserve is
@@ -1900,6 +2183,16 @@ impl Owner {
         status.resources = records.len() + faulted;
         status.pending = records.iter().filter(|r| !matches!(r.phase, Phase::InUse { .. } | Phase::Removed { .. } | Phase::Cached { .. })).count();
         status.retained = errors.len() + faulted;
+        // BR#24611 §5.4 — the obligations summary re-derives cheaply from the
+        // journalled records (deadlines + phases, no du): unfenced
+        // (error-free) records past their disposal deadline. The class byte
+        // totals stay as the last full census measured them — the same law
+        // as every other byte total in the sampler.
+        let now = now_ms();
+        let overdue: Vec<&Resource> = records.iter().filter(|record| record.error.is_none()
+            && matches!(Self::obligation(record), Obligation::Dispose { deadline } if now > deadline)).collect();
+        status.overdue_disposal_records = overdue.len();
+        status.overdue_disposal_bytes = overdue.iter().map(|record| record.observed_bytes).fold(0u64, u64::saturating_add);
         // BR#6992 — the zero-progress wedge verdict generalizes here too
         // (stall passes are carried from the full pass; the sampler never
         // advances the ladder, so it never counts stalls). BR#24197 — the

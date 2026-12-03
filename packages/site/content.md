@@ -7,6 +7,20 @@ its existing durable lifecycle journal. A unique per-claim directory contains
 source, temporary files, build caches and bounded live output. Shared repository
 clones are managed cache resources. Every allocation is recorded before use.
 
+Every record carries a storage ledger stamp (BR#24611): a closed storage class
+— `base` shared pools, `ephemeral` session layout (`work`/`tmp`/`logs`),
+`cache` regenerable build output, `evidence` journalled live output, and
+`source_wip` the unpublished worktree payload no quota fences — beside a
+per-class quota and a per-record disposal deadline (the retention TTL made
+per-record). Allocation stamps all three write-ahead; a session already at its
+own 8 GiB ephemeral+cache quota is fenced from growing further, its own growth
+only, never the pool or another session. Every phase either carries an
+explicit retention reason and deadline or owes disposal — the map is total and
+compile-time checked. `status.json` gained additive fields (`class_bytes`,
+`overdue_disposal_bytes`, `overdue_disposal_records`) and pre-ledger records
+migrate in place on the next reconcile pass; old status files still parse and
+a corrupt one still holds admission fail-closed.
+
 Once the exact execution is confirmed stopped and its result acknowledged, the
 owner publishes and verifies source checkpoints, verifies that local inputs have
 not changed, then removes the local allocation. Waiting for review does not pin

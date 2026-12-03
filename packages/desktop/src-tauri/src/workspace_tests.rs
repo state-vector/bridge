@@ -77,7 +77,7 @@ fn inspection_uses_only_the_active_attempt_from_the_owner_ledger() {
     ] {
         owner.save(&Resource {
             version: 1, id: id.into(), location: Location::Managed { root: owner.allocations.join(id) },
-            phase, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+            phase, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None, class: None, quota_bytes: None, disposal_deadline: None,
         }).unwrap();
     }
     assert_eq!(owner.active_paths_for_task("BR#42").unwrap(), vec![owner.allocations.join("active/work")]);
@@ -221,7 +221,7 @@ fn budget_counts_aliased_nested_allocations_once() {
     ] {
         owner.save(&Resource {
             version: 1, id: id.into(), location: Location::Legacy { root, task: None },
-            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None, class: None, quota_bytes: None, disposal_deadline: None,
         }).unwrap();
     }
     let allocation_bytes = disk_bytes(&allocation).unwrap();
@@ -318,7 +318,7 @@ fn legacy_unknown_operations_are_retained_without_publishing_or_removing_source(
     let (cfg,ready,_)=fixture(&hub);let owner=Owner::open(&cfg).unwrap();
     let root=PathBuf::from(&cfg.workdir).join("legacy");fs::create_dir_all(&root).unwrap();fs::write(root.join("evidence"),"do not replay or delete").unwrap();
     let id=legacy::allocation_id("legacy",&root).unwrap();
-    owner.save(&Resource {version:1,id:id.clone(),location:Location::Legacy {root:root.clone(),task:Some("BR#123".into())},phase:Phase::LegacyUnproved,observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+    owner.save(&Resource {version:1,id:id.clone(),location:Location::Legacy {root:root.clone(),task:Some("BR#123".into())},phase:Phase::LegacyUnproved,observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:None,quota_bytes:None,disposal_deadline:None}).unwrap();
     assert_eq!(owner.reconcile(&[]).unwrap().reclaimed_bytes,0);assert!(root.join("evidence").exists());
     assert!(owner.read(&id).unwrap().error.unwrap().contains("operation evidence"));
     drop(ready);let _=fs::remove_dir_all(gateway_pipeline::root(&cfg).unwrap());
@@ -371,7 +371,7 @@ fn disk_pressure_visits_one_released_allocation_before_the_legacy_backlog() {
         fs::write(path.join("unpublished-input"), "keep this").unwrap();
         owner.save(&Resource {
             version: 1, id, location: Location::Legacy { root: path, task: None },
-            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None, class: None, quota_bytes: None, disposal_deadline: None,
         }).unwrap();
     }
     let t = ticket("released-under-pressure");
@@ -585,7 +585,7 @@ fn completed_resource_history_is_cold_and_cannot_resurrect_a_claim() {
     let before=fs::read(owner.archive_file(&id)).unwrap();
     for n in 0..256 {
         let name=format!("historical-{n}");
-        owner.save(&Resource {version:1,id:name,location:Location::Legacy {root:sandbox.0.join("gone"),task:None},phase:Phase::Removed {reclaimed_bytes:0,at:1},observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+        owner.save(&Resource {version:1,id:name,location:Location::Legacy {root:sandbox.0.join("gone"),task:None},phase:Phase::Removed {reclaimed_bytes:0,at:1},observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:None,quota_bytes:None,disposal_deadline:None}).unwrap();
     }
     assert!(owner.records().unwrap().is_empty(),"completed history must not be scanned/rewritten as active work");
     owner.reconcile(&[]).unwrap();assert_eq!(fs::read(owner.archive_file(&id)).unwrap(),before);
@@ -1504,7 +1504,7 @@ fn a_storage_full_record_lock_skips_the_record_not_the_pass() {
     for id in ["br24029-locked-out","br24029-proceeds"] {
         owner.save(&Resource{version:1,id:id.into(),location:Location::Managed{root:owner.allocations.join(id)},
             phase:Phase::InUse{owner:attempt(&ticket(id))},observed_bytes:0,checked_at:0,retry_at:0,error:None,
-            last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+            last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:None,quota_bytes:None,disposal_deadline:None}).unwrap();
     }
     *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=Some(owner.ledger.join("br24029-locked-out.lock"));
     owner.reconcile(&[]).unwrap();
@@ -1587,7 +1587,7 @@ fn the_mid_pass_refill_restores_a_drawn_reserve() {
 fn br24197_legacy_record(owner:&Owner,n:u64) -> String {
     let root=PathBuf::from(&owner.cfg.workdir).join(format!("br24197-ok-{n}"));fs::create_dir_all(&root).unwrap();
     let id=legacy::allocation_id("legacy",&root).unwrap();
-    owner.save(&Resource {version:1,id:id.clone(),location:Location::Legacy {root:root.clone(),task:Some("BR#123".into())},phase:Phase::LegacyUnproved,observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+    owner.save(&Resource {version:1,id:id.clone(),location:Location::Legacy {root:root.clone(),task:Some("BR#123".into())},phase:Phase::LegacyUnproved,observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:None,quota_bytes:None,disposal_deadline:None}).unwrap();
     id
 }
 
@@ -1665,7 +1665,7 @@ fn an_escaped_managed_record_is_a_named_pass_fault_not_an_abort() {
     let foreign=sandbox.0.join("elsewhere").join(escaped_id);
     fs::create_dir_all(&foreign).unwrap();
     owner.save(&Resource{version:1,id:escaped_id.into(),location:Location::Managed{root:foreign},phase:Phase::LegacyUnproved,
-        observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+        observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:None,quota_bytes:None,disposal_deadline:None}).unwrap();
     // The strict listing really does abort (the pre-fix law, kept for
     // callers that need every record) — the PASS must not.
     let strict=owner.records().err().expect("the strict listing aborts on the escaped record");
@@ -1697,7 +1697,7 @@ fn a_marathon_du_failure_demotes_the_record_not_the_census() {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&root,fs::Permissions::from_mode(0o000)).unwrap();
     owner.save(&Resource{version:1,id:id.into(),location:Location::Managed{root:root.clone()},phase:Phase::LegacyUnproved,
-        observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None}).unwrap();
+        observed_bytes:0,checked_at:0,retry_at:0,error:None,last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:None,quota_bytes:None,disposal_deadline:None}).unwrap();
     let status=owner.measure().unwrap();
     assert_eq!(status.resources,1,"the du-failed record is counted once (listed, errored — not double-counted as a fault row)");
     assert_eq!(status.retained,1,"a record whose bytes cannot be measured counts as errored");
@@ -1722,4 +1722,144 @@ fn the_pass_end_summary_carries_its_own_deletions_and_reclaim() {
     assert!(progress.deleted>=1,"the pass summary counts its completed removals");
     assert!(progress.reclaimed_bytes>=512*1024,"the pass summary banks the bytes this pass reclaimed: {}",progress.reclaimed_bytes);
     assert!(status.reclaimed_bytes>=512*1024,"the cumulative census agrees");
+}
+
+// BR#24613 — storage ledger v2 (ADR BR#24611 §5.1/§5.4): per-session storage
+// classes, per-class quotas, per-record disposal deadlines, the TOTAL
+// phase→obligation map, additive status v2, and quota fencing at allocation.
+
+fn ledger_v2_record(id:&str,root:std::path::PathBuf,phase:Phase) -> Resource {
+    Resource{version:1,id:id.into(),location:Location::Managed{root},phase,observed_bytes:0,checked_at:0,retry_at:0,error:None,
+        last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,
+        class:None,quota_bytes:None,disposal_deadline:None}
+}
+
+#[test]
+fn ledger_v2_stamps_class_quota_and_disposal_deadline_at_write_ahead_allocation_br24613() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let t=ticket("br24613-stamp");let before=now_ms();
+    let a=owner.allocate(&t,None).unwrap();
+    let record=owner.read(&a.id).unwrap();
+    assert_eq!(record.class,Some(Class::SourceWip),"managed work payload is source_wip — the BR#14525 durability boundary");
+    assert_eq!(record.quota_bytes,Some(Class::SourceWip.quota_bytes()),"the per-class quota is stamped beside the class");
+    let ttl=worktree_ttl().as_millis() as u64;
+    let deadline=record.disposal_deadline.expect("the per-record disposal deadline (BR#14525 TTL made per-record) is stamped write-ahead");
+    assert!(deadline>=before.saturating_add(ttl),"deadline anchors at the write-ahead stamp, not the first visit");
+    assert!(deadline<=now_ms().saturating_add(ttl),"deadline is now+TTL");
+    // The refcounted repository pool is base-class: pool-owned, no per-session deadline.
+    let mut pool=ledger_v2_record("pool-fixture",sandbox.0.join("pool"),Phase::Cached{last_used_at:before});
+    pool.location=Location::RepositoryCache{root:sandbox.0.join("pool"),authority:CacheAuthority::ExclusiveAllocation};
+    pool.class=Some(Class::Base);pool.quota_bytes=Some(Class::Base.quota_bytes());
+    owner.save(&pool).unwrap();
+    let cached=owner.read("pool-fixture").unwrap();
+    assert_eq!(cached.class,Some(Class::Base));assert_eq!(cached.disposal_deadline,None,"pool bytes live on LRU eviction, not a session deadline");
+    // The phase→obligation map is TOTAL: every phase of the closed machine
+    // answers with an explicit retention {reason, deadline} or a disposal
+    // debt — the match itself has no wildcard arm, so a phase added without
+    // declaring its obligation cannot build (compile-time exhaustiveness).
+    let phases: Vec<(&str,Phase)> = vec![
+        ("Cached",Phase::Cached{last_used_at:before}),
+        ("InUse",Phase::InUse{owner:attempt(&t)}),
+        ("LegacyUnproved",Phase::LegacyUnproved),
+        ("Released",Phase::Released{owner:attempt(&t)}),
+        ("Preserving",Phase::Preserving{owner:attempt(&t),snapshots:vec![]}),
+        ("Reclaimable",Phase::Reclaimable{snapshots:vec![]}),
+        ("Removing",Phase::Removing{operation_id:"op-br24613".into(),bytes_before:0,repositories:vec![],snapshots:vec![],trash:sandbox.0.join("trash")}),
+        ("Deleting",Phase::Deleting{operation_id:"op-br24613".into(),bytes_before:0,repositories:vec![],trash:sandbox.0.join("trash")}),
+        ("Removed",Phase::Removed{reclaimed_bytes:0,at:before}),
+    ];
+    let mut answered=0;
+    for (name,phase) in phases {
+        let record=ledger_v2_record("phase-fixture",sandbox.0.join("phase"),phase);
+        match Owner::obligation(&record) {
+            Obligation::Retain{reason,deadline} => {assert!(!reason.is_empty(),"{name}: retention names WHY it holds");assert!(deadline>0,"{name}: retention names UNTIL when");}
+            Obligation::Dispose{deadline} => assert!(deadline>0,"{name}: disposal names BY when"),
+        }
+        answered+=1;
+    }
+    assert_eq!(answered,9,"no phase of the closed machine is without an obligation");
+}
+
+#[test]
+fn ledger_v2_migration_infers_class_and_a_past_deadline_becomes_a_counted_obligation_br24613() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    // Pre-ledger records (class/quota/deadline None — the live pile's shape).
+    let work_root=sandbox.0.join("scratch").join("work");fs::create_dir_all(&work_root).unwrap();
+    let mut wip=ledger_v2_record("legacy-wip",work_root.clone(),Phase::LegacyUnproved);
+    wip.location=Location::Legacy{root:work_root.clone(),task:Some("BR#1".into())};
+    wip.observed_bytes=4096;
+    owner.save(&wip).unwrap();
+    owner.reconcile(&[]).unwrap();
+    let migrated=owner.read("legacy-wip").unwrap();
+    assert_eq!(migrated.class,Some(Class::SourceWip),"Managed/Legacy work+checkout payload infers source_wip");
+    assert!(migrated.quota_bytes.is_some() && migrated.disposal_deadline.is_some(),"the sweep stamps quota+deadline in place");
+    // cache-shaped and evidence-shaped paths infer their class from Location/paths.
+    // (Fresh LIVE records — a Removed clone would file straight to the archive.)
+    let cache_root=sandbox.0.join("scratch").join("cache").join("cargo");fs::create_dir_all(&cache_root).unwrap();
+    let mut cache_shaped=ledger_v2_record("cache-shaped",cache_root.clone(),Phase::LegacyUnproved);
+    cache_shaped.location=Location::Legacy{root:cache_root,task:None};
+    owner.save(&cache_shaped).unwrap();
+    let logs_dir=sandbox.0.join("scratch").join("logs");fs::create_dir_all(&logs_dir).unwrap();
+    fs::write(logs_dir.join("output.jsonl"),b"bounded live output").unwrap();
+    let mut evidence_shaped=ledger_v2_record("evidence-shaped",logs_dir.join("output.jsonl"),Phase::LegacyUnproved);
+    evidence_shaped.location=Location::Legacy{root:logs_dir.join("output.jsonl"),task:None};
+    owner.save(&evidence_shaped).unwrap();
+    owner.reconcile(&[]).unwrap();
+    assert_eq!(owner.read("cache-shaped").unwrap().class,Some(Class::Cache),"cache/*, target, node_modules, .kb-bundle paths infer cache");
+    assert_eq!(owner.read("evidence-shaped").unwrap().class,Some(Class::Evidence),"logs/output.jsonl infers evidence");
+    // A record PAST its per-record disposal deadline, error-free (no fence
+    // holds it), becomes a counted obligation in status.json v2 — census
+    // only, no ladder visit needed (measure is the read-side proof).
+    let t=ticket("br24613-overdue");let a=owner.allocate(&t,None).unwrap();let id=a.id.clone();let root=a.root.clone();drop(a);
+    fs::write(root.join("tmp/blob"),vec![1u8;256*1024]).unwrap();
+    let mut record=owner.read(&id).unwrap();
+    record.phase=Phase::Released{owner:attempt(&t)};
+    record.disposal_deadline=Some(now_ms()-1_000);
+    owner.save(&record).unwrap();
+    let status=owner.measure().unwrap();
+    assert!(status.overdue_disposal_records>=1,"the past-deadline unfenced record is a counted obligation ({} records)",status.overdue_disposal_records);
+    assert!(status.overdue_disposal_bytes>=256*1024,"the obligations summary carries the tree's measured bytes ({} bytes)",status.overdue_disposal_bytes);
+    assert!(status.class_bytes.source_wip>=256*1024,"class totals carry source_wip bytes ({:?})",status.class_bytes.source_wip);
+}
+
+#[test]
+fn status_v2_is_additive_v1_files_parse_and_corrupt_files_fail_closed_br24613() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let path=owner.ledger.join("status.json");
+    // v1 schema: take a REAL status file and strip exactly the v2 fields —
+    // an old gateway must keep reading the same ledger.
+    let mut v1:serde_json::Value=serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for field in ["class_bytes","overdue_disposal_bytes","overdue_disposal_records"] { assert!(v1.as_object_mut().unwrap().remove(field).is_some(),"the v2 field was present before the strip"); }
+    fs::write(&path,serde_json::to_vec(&v1).unwrap()).unwrap();
+    let status=owner.status().unwrap();
+    assert_eq!(status.class_bytes,ClassTotals::default(),"v2 fields default to zeroed totals on a v1 file");
+    assert_eq!(status.overdue_disposal_bytes,0);assert_eq!(status.overdue_disposal_records,0);
+    // Corrupt status fails CLOSED: the read errors and admission holds.
+    fs::write(&path,b"{corrupt").unwrap();
+    assert!(owner.status().is_err());
+    assert!(matches!(owner.admission(),Admission::Held{..}),"a corrupt inventory never reads as Open");
+}
+
+#[test]
+fn a_session_at_its_class_quota_fences_its_own_new_allocation_never_the_pool_br24613() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let t=ticket("br24613-quota");
+    let mut fixture=ledger_v2_record("quota-fixture",owner.allocations.join("quota-fixture"),Phase::InUse{owner:attempt(&t)});
+    fixture.class=Some(Class::Ephemeral);fixture.quota_bytes=Some(Class::Ephemeral.quota_bytes());
+    fixture.observed_bytes=SESSION_CLASS_QUOTA_BYTES;
+    owner.save(&fixture).unwrap();
+    let error=match owner.allocate(&t,None) { Err(error) => error, Ok(_) => panic!("a session at its own class quota must not grow") };
+    assert!(error.contains("session class quota"),"the refusal names the session's OWN class bytes: {error}");
+    // Another session's allocation is untouched: one session's quota never
+    // fences the pool, the floor, or any other session (full projected-
+    // headroom admission is card E/BR#24617).
+    let other=ticket("br24613-other");owner.allocate(&other,None).unwrap();
+    // RELEASED class bytes still count against their own session — they are
+    // owed disposal, not disposed. `other` taking an 8 GiB released cache
+    // record fences its OWN next allocation, while a third session stays clear.
+    let mut released=fixture.clone();released.id="released-fixture".into();
+    released.phase=Phase::Released{owner:attempt(&other)};
+    owner.save(&released).unwrap();
+    assert!(owner.allocate(&other,None).is_err(),"released class bytes are owed disposal: they hold the session's quota");
+    owner.allocate(&ticket("br24613-third"),None).unwrap();
 }

@@ -71,7 +71,8 @@ pub(super) fn adopt(owner: &Owner) -> Result<(), String> {
         let Some(_lock) = locked else { continue; };
         if owner.file(&id).exists() { continue; }
         if let Err(error) = owner.save(&Resource { version: 1, id, location: Location::Legacy { root: path, task },
-            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None }) {
+            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+            class: Some(Class::SourceWip), quota_bytes: Some(Class::SourceWip.quota_bytes()), disposal_deadline: None }) {
             if !journal::is_storage_full(&error) { return Err(error); }
         }
     }
@@ -92,7 +93,8 @@ pub(super) fn adopt(owner: &Owner) -> Result<(), String> {
             let Some(_lock) = locked else { continue; };
             if !owner.file(&id).exists() {
                 if let Err(error) = owner.save(&Resource { version: 1, id, location: Location::RepositoryCache { root: path, authority:CacheAuthority::LegacyDiscovery },
-                    phase: Phase::Cached { last_used_at: 0 }, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None }) {
+                    phase: Phase::Cached { last_used_at: 0 }, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+                    class: Some(Class::Base), quota_bytes: Some(Class::Base.quota_bytes()), disposal_deadline: None }) {
                     if !journal::is_storage_full(&error) { return Err(error); }
                 }
             }
@@ -121,7 +123,8 @@ fn adopt_cache(owner: &Owner, root: PathBuf, legacy_scope: Option<PathBuf>) -> R
     let Some(_lock) = locked else { return Ok(()); };
     if !owner.file(&id).exists() {
         if let Err(error) = owner.save(&Resource { version: 1, id, location: Location::GeneratedCache { root, legacy_scope },
-            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None }) {
+            phase: Phase::LegacyUnproved, observed_bytes: 0, checked_at: 0, retry_at: 0, error: None, last_activity_at: 0, retained_value: None, adopted_from: None, reset_at: None, reset_reason: None, task_lineage: None,
+            class: Some(Class::Cache), quota_bytes: Some(Class::Cache.quota_bytes()), disposal_deadline: None }) {
             if !journal::is_storage_full(&error) { return Err(error); }
         }
     }
