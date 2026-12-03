@@ -3484,6 +3484,36 @@ export function admittedCloseParkBrief(input: {
 export const TRAIN_CI_BOUND_MULTIPLIER = 3;
 export const TRAIN_CI_TYPICAL_MINUTES = 20;
 
+/** BR#25026 — the superseding-tip settle feed. When a merge commit's own
+ *  deploy wrapper is CANCELLED-AS-SUPERSEDED (its sha is an ancestor of a
+ *  newer tip that deployed green), the in-flight merge must settle on the
+ *  superseding tip's receipts instead of orphaning the awaiting-CI hold:
+ *  GH#2261 law says cancelled says nothing, and the workflow side already
+ *  knows "a successful superseded wrapper is not a deployment receipt" —
+ *  the LATEST actual main apply is the receipt. The ancestry proof is
+ *  EXECUTOR-FED (git merge-base --is-ancestor) because the hub holds no VCS
+ *  credentials (BR#3516) — the exact shape of the burst machinery's
+ *  ancestors_of_settled (BR#4934). Sha-shaped entries only, lowercased,
+ *  deduped; junk drops silently. */
+export function parseSupersedingAncestry(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    const s = String(entry ?? "").trim().toLowerCase();
+    if (!/^[0-9a-f]{7,40}$/.test(s)) continue;
+    if (!out.includes(s)) out.push(s);
+  }
+  return out;
+}
+
+/** Does an executor-fed ancestry list COVER a sha? An entry proves the sha
+ *  when it equals it or is a (short-form) prefix of it. */
+export function ancestryCovers(list: string[], sha: string | null | undefined): boolean {
+  const target = String(sha ?? "").trim().toLowerCase();
+  if (!target || !list.length) return false;
+  return list.some((s) => target === s || target.startsWith(s));
+}
+
 export type RequiredRunsVerdict = {
   verdict: "green" | "red" | "pending";
   /** required workflow that settled red on the merge commit — the stop-the-line culprit */

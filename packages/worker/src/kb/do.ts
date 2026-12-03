@@ -136,6 +136,8 @@ import {
   partitionMergeBatches,
   type TrainBatchCar,
   classifyRequiredRuns,
+  parseSupersedingAncestry,
+  ancestryCovers,
   isPrOnlyTrainCheck,
   decideTrainGate,
   trainBounceBrief,
@@ -16095,6 +16097,13 @@ export class KnowledgeHub {
         let cleared = false;
         if (sm.awaiting_ask?.ask_id === id) {
           delete sm.awaiting_ask;
+          // BR#25026: the resolution event must invalidate the stale
+          // evaluation snapshot. A 'waiting/awaiting ask' proxy_check stamp
+          // left behind lets the sweep's per-card pacing suppress
+          // re-evaluation for a full period (the BR#23914 specimen still read
+          // 'awaiting ask BR#24235' 94 minutes after the ask had answered) —
+          // delete the stamp so the very next pass re-evaluates fresh.
+          delete sm.proxy_check;
           cleared = true;
         }
         // BR#4067: the paired typed await points at THIS ask — answered means
@@ -16102,6 +16111,7 @@ export class KnowledgeHub {
         // path hold the card forever on a wait that already resolved.
         if (answeredLocalExit && !managedContinuation) {
           delete sm.blocked.await_event;
+          delete sm.proxy_check; // BR#25026: same stale-snapshot invalidation
           cleared = true;
         }
         if (cleared) {
@@ -18895,10 +18905,20 @@ export class KnowledgeHub {
     if (action === "release" && body.line_green) {
       const stop = meta.stop ?? null;
       meta.stop = null;
-      // the stopped phase's in-flight record is the BROKEN merge commit —
-      // never poll it toward a landing; the culprit card was bounced at stop
-      // time, so the lane simply goes idle.
-      if (meta.currently?.phase === "stopped") meta.currently = null;
+      // BR#25026: consume the stopped in-flight record ONLY when the card was
+      // actually bounced at stop time — the old unconditional consume assumed
+      // a bounce that checks_unconfirmed stops (GH#480: no culprit, no
+      // bounce) never performed, orphaning the awaiting-CI settle slot
+      // (BR#23914: 4.5h blocked-queued while its content sat deployed green
+      // on main). A bounced merge's exit IS the bounce (never poll it toward
+      // a landing); an un-bounced merge is a LIVE un-settled delivery — keep
+      // its slot (phase restored to awaiting-ci) so the settle can still
+      // complete on later evidence (its own checks re-run, or a superseding
+      // tip's green receipts — BR#25026).
+      if (meta.currently?.phase === "stopped") {
+        if (this.stopBouncedInFlight(stop, meta.currently)) meta.currently = null;
+        else meta.currently = { ...meta.currently, phase: "awaiting-ci" };
+      }
       // BR#4692: a stop-clear on the green line is LOUD — the lane history
       // carries a stop_cleared row with the red window (who/when auditable)
       // and the alarm sink gets the stop set → stop cleared note. Fires only
@@ -20214,7 +20234,14 @@ export class KnowledgeHub {
     // kind === "landed": the hub decides from facts — checks ride the event
     // and MUST classify green (the executor never self-certifies; a stale or
     // lying landed is rejected, not applied).
-    if (!meta.currently || meta.currently.phase === "stopped") throw new Error("train:landed with no awaiting-CI merge on the lane");
+    // BR#25026: a phase-"stopped" in-flight merge may still land when the
+    // stop never bounced it (checks_unconfirmed class — no culprit, no
+    // bounce): the green classify below is exactly the evidence the stop was
+    // missing, and the landing clears the stop with it. A BOUNCED merge keeps
+    // today's refusal — the bounce owns that card's exit.
+    if (!meta.currently) throw new Error("train:landed with no awaiting-CI merge on the lane");
+    const stoppedUnbounced = meta.currently.phase === "stopped" && !this.stopBouncedInFlight(meta.stop, meta.currently);
+    if (meta.currently.phase === "stopped" && !stoppedUnbounced) throw new Error("train:landed with no awaiting-CI merge on the lane");
     if (!mergeSha || Number(meta.currently.pr) !== Number(pr)) throw new Error(`train:landed must cite the lane's in-flight merge (PR #${meta.currently.pr}, ${String(meta.currently.merge_sha).slice(0, 9)})`);
     const checks: MainCheckRun[] = Array.isArray(body.checks) ? body.checks : [];
     const laneSpec = laneOfMeta(meta)!;
@@ -20225,8 +20252,28 @@ export class KnowledgeHub {
       : [];
     const classified = classifyRequiredRuns(checks, laneSpec.required_workflows, { merged_at: Number(meta.currently.merged_at ?? now), now, typical_ms: (laneSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000, phantom_required: phantomRequired });
     if (classified.verdict !== "green") throw new Error(`train:landed rejected — required runs classify ${classified.verdict} (failing: ${classified.failing.map((f) => f.name).join(", ") || "none"}; pending: ${classified.pending.join(", ") || "none"}); post train.ci instead and let the hub decide`);
+    // BR#25026: superseding-tip re-route — when the evidence head differs
+    // from the merge sha, require the executor-fed ancestry proof
+    // (descendants_of_merge covering it) and stamp the provenance on the
+    // landed event; a foreign sha without the proof is the stale-landed lie
+    // the arm has always rejected.
+    let supersededSettle: { evidenceSha: string } | null = null;
+    const evidenceSha = String(body.head_sha ?? "").toLowerCase();
+    if (evidenceSha && evidenceSha !== String(mergeSha).toLowerCase()) {
+      const tips = parseSupersedingAncestry(body.descendants_of_merge);
+      if (!ancestryCovers(tips, evidenceSha)) throw new Error(`train:landed rejected — evidence head ${evidenceSha.slice(0, 9)} is not the merge sha ${String(mergeSha).slice(0, 9)}; feed descendants_of_merge (executor-verified commit ancestry) covering it to settle a cancelled-as-superseded wrapper (BR#25026)`);
+      supersededSettle = { evidenceSha };
+    }
+    if (meta.stop && (String(meta.stop.sha ?? "").toLowerCase() === String(mergeSha).toLowerCase() || (supersededSettle && ancestryCovers(parseSupersedingAncestry(body.descendants_of_merge), meta.stop.sha))) && !this.stopBouncedInFlight(meta.stop, meta.currently)) {
+      // the green evidence moots an unconfirmed stop on the dead merge sha
+      const stoppedSha9 = String(meta.stop.sha ?? mergeSha).slice(0, 9);
+      meta.stop = null;
+      const reason = this.laneSyncReason(lane.id, meta, now);
+      this.saveLaneState(lane.id, meta, now);
+      this.version(lane.id, actor, "train:line_green", `line green on the landed evidence — the unconfirmed stop on ${stoppedSha9} is moot; stop cleared (BR#25026)`, { stop: null, reason });
+    }
     const landedCanary = this.canaryOf(meta.currently?.task_id ?? null, body.canary);
-    return this.landedFlowGuarded(lane, meta, actor, { pr: Number(pr), mergeSha: mergeSha!, greenRunUrl: classified.failing.length ? null : (checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null), canary: landedCanary });
+    return this.landedFlowGuarded(lane, meta, actor, { pr: Number(pr), mergeSha: mergeSha!, greenRunUrl: classified.failing.length ? null : (checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null), canary: landedCanary, ...(supersededSettle ? { supersededSettle } : {}) });
   }
 
   /** BR#4934 burst parks: on a GREEN settle of a burst pass, every parked
@@ -20714,7 +20761,7 @@ export class KnowledgeHub {
    *  when its LAST leg lands — after a partial landing it stays queued with
    *  an honest reason naming the legs still out, and the train picks the
    *  next leg on a later tick. */
-  private async landedFlow(lane: any, meta: any, actor: string, p: { pr: number; mergeSha: string; greenRunUrl?: string | null; receiptTaskId?: string; canary?: boolean }): Promise<any> {
+  private async landedFlow(lane: any, meta: any, actor: string, p: { pr: number; mergeSha: string; greenRunUrl?: string | null; receiptTaskId?: string; canary?: boolean; supersededSettle?: { evidenceSha: string } | null }): Promise<any> {
     const now = Date.now();
     const laneSpec = laneOfMeta(meta)!;
     let taskId: string | null = p.receiptTaskId ?? meta.currently?.task_id ?? null;
@@ -20823,11 +20870,11 @@ export class KnowledgeHub {
     const reason = this.laneSyncReason(lane.id, meta, now);
     this.state.storage.sql.exec(
       `INSERT INTO train_events (ts, kind, repo, base, gateway, pr, task_id, merge_sha, head_sha, detail) VALUES (?, 'landed', ?, ?, ?, ?, ?, ?, NULL, ?)`,
-      now, laneSpec.repo, laneSpec.base, actor, p.pr, taskId, p.mergeSha, JSON.stringify({ run: p.greenRunUrl ?? null, ...(p.canary ? { canary: true } : {}) }),
+      now, laneSpec.repo, laneSpec.base, actor, p.pr, taskId, p.mergeSha, JSON.stringify({ run: p.greenRunUrl ?? null, ...(p.canary ? { canary: true } : {}), ...(p.supersededSettle ? { superseded_settle: true, evidence_sha: p.supersededSettle.evidenceSha } : {}) }),
     );
-    this.audit(actor, "train:landed", lane.id, { lane: laneKey(laneSpec.repo, laneSpec.base), pr: p.pr, task: taskId, merge_sha: p.mergeSha });
-    this.version(lane.id, actor, "train:landed", `PR #${p.pr} landed — ${p.mergeSha.slice(0, 9)} green on main; card ${taskId ?? "n/a"} closed`, { reason });
-    return { ok: true, kind: "landed", pr: p.pr, merge_sha: p.mergeSha, task: taskId, reason };
+    this.audit(actor, "train:landed", lane.id, { lane: laneKey(laneSpec.repo, laneSpec.base), pr: p.pr, task: taskId, merge_sha: p.mergeSha, ...(p.supersededSettle ? { superseded_settle: p.supersededSettle.evidenceSha } : {}) });
+    this.version(lane.id, actor, "train:landed", `PR #${p.pr} landed — ${p.mergeSha.slice(0, 9)} green on main; card ${taskId ?? "n/a"} closed${p.supersededSettle ? ` — settled on the superseding tip ${p.supersededSettle.evidenceSha.slice(0, 9)}'s green receipts (the merge wrapper was cancelled-as-superseded; BR#25026)` : ""}`, { reason });
+    return { ok: true, kind: "landed", pr: p.pr, merge_sha: p.mergeSha, task: taskId, ...(p.supersededSettle ? { superseded_settle: p.supersededSettle.evidenceSha } : {}), reason };
   }
 
   private async bounceLandedTask(taskId: string, repo: string, actor: string, p: {
@@ -20914,7 +20961,7 @@ export class KnowledgeHub {
    *  bound, whichever first — bounces fail-closed with ONE alarm-sink ask
    *  per episode. awaiting-ci always resolves to
    *  { landed, red-stop, bound-stop, bounce }; never a raw throw. */
-  private async landedFlowGuarded(lane: any, meta: any, actor: string, p: { pr: number; mergeSha: string; greenRunUrl?: string | null; canary?: boolean }): Promise<any> {
+  private async landedFlowGuarded(lane: any, meta: any, actor: string, p: { pr: number; mergeSha: string; greenRunUrl?: string | null; canary?: boolean; supersededSettle?: { evidenceSha: string } | null }): Promise<any> {
     const laneSpec = laneOfMeta(meta)!;
     try {
       const out = await this.landedFlow(lane, meta, actor, p);
@@ -20978,6 +21025,30 @@ export class KnowledgeHub {
     }
   }
 
+  /** BR#25026 — was the in-flight merge's card actually BOUNCED at stop time?
+   *  Two witnesses, either suffices: stop.culprit_task rides ONLY a
+   *  confirmed-failure stop (GH#480 — a checks_unconfirmed stop never names
+   *  a culprit and never bounces), and the bounce itself stamps the card
+   *  merge_train.state = "stopped" (legacy stops predate the culprit stamp,
+   *  so the card state is the stronger witness). A stop WITHOUT a bounce
+   *  leaves the in-flight merge a LIVE un-settled delivery: its awaiting-CI
+   *  settle slot must survive the stop-clear, or the hold orphans exactly as
+   *  BR#23914 did (4.5h blocked-queued while its content sat deployed green
+   *  on main). */
+  private stopBouncedInFlight(stop: any, currently: any): boolean {
+    if (!currently) return false;
+    if (stop?.culprit_task) return true;
+    const taskId = String(currently.task_id ?? "");
+    if (!taskId) return false;
+    const card = this.one(`SELECT meta FROM artefacts WHERE id = ?`, taskId) as any;
+    if (!card) return false;
+    try {
+      return String(JSON.parse(String(card.meta ?? "{}"))?.merge_train?.state ?? "") === "stopped";
+    } catch {
+      return false;
+    }
+  }
+
   /** train.ci — executor-fed CI facts on the lane's merge commit; the HUB
    *  decides (BR#3516: executor-fed facts, hub-decided). Green ⇒ landed;
    *  red ⇒ stop-the-line; pending past the bound ⇒ fail-closed stop.
@@ -21016,8 +21087,18 @@ export class KnowledgeHub {
       });
       if (stopV.verdict === "green" && stopChecks.length > 0) {
         const clearedSha = String(meta.stop.sha ?? sha);
+        // BR#25026: consuming the in-flight record assumed the culprit card
+        // was bounced at stop time. True for base_red stops, FALSE for the
+        // checks_unconfirmed class (GH#480: no culprit, no bounce) — the
+        // unconditional consume orphaned the awaiting-CI settle slot there
+        // (BR#23914). Bounce-aware: a bounced merge's exit is the bounce; an
+        // un-bounced merge keeps its slot so the settle can still complete.
+        const stopWasBounced = this.stopBouncedInFlight(meta.stop, meta.currently);
         meta.stop = null;
-        if (meta.currently?.phase === "stopped") meta.currently = null;
+        if (meta.currently?.phase === "stopped") {
+          if (stopWasBounced) meta.currently = null;
+          else meta.currently = { ...meta.currently, phase: "awaiting-ci" };
+        }
         if (meta.lane?.queue_facts?.base_state?.tip_sha === clearedSha) {
           // This evidence covers only the stopped SHA, never a newer tip.
           delete meta.lane.queue_facts.base_state;
@@ -21026,7 +21107,17 @@ export class KnowledgeHub {
         this.saveLaneState(lane.id, meta, now);
         this.audit(actor, "train:line_green_ci", lane.id, { lane: laneKey(repo, base), sha: clearedSha.slice(0, 9), reason });
         this.version(lane.id, actor, "train:line_green", `line green again — required workflows settled green on ${clearedSha.slice(0, 9)}; stop cleared`, { stop: null, reason });
-        return { ok: true, decided: "line_green", lane: laneKey(repo, base), sha: clearedSha, stop: null, reason };
+        // BR#25026: when the green evidence covers the in-flight merge
+        // itself and it was never bounced, a LEASE-HOLDING caller falls
+        // through to the settle below instead of consuming the slot — the
+        // merge still needs its landed close. A caller without the lease
+        // keeps today's line_green receipt (BR#5679 cross-gateway
+        // stop-clear); the holder settles on its next poll against the
+        // restored awaiting-ci slot.
+        const leaseHeld = meta.lease?.holder === actor;
+        if (!meta.currently || stopWasBounced || !leaseHeld || String(meta.currently.merge_sha ?? "").toLowerCase() !== clearedSha.toLowerCase()) {
+          return { ok: true, decided: "line_green", lane: laneKey(repo, base), sha: clearedSha, stop: null, reason };
+        }
       }
     }
     const lease: TrainLease | null = meta.lease ?? null;
@@ -21036,8 +21127,46 @@ export class KnowledgeHub {
       this.audit(actor, "train:ci_idle", lane.id, { lane: laneKey(repo, base), sha: String(body.sha ?? "").slice(0, 9) });
       return { ok: true, decided: "idle", lane: laneKey(repo, base) };
     }
-    if (sha && String(meta.currently.merge_sha).toLowerCase() !== sha.toLowerCase())
-      throw new Error(`stale CI report — the lane's in-flight merge is ${String(meta.currently.merge_sha).slice(0, 9)}, not ${sha.slice(0, 9)}`);
+    const laneSpec = laneOfMeta(meta)!;
+    const checks: MainCheckRun[] = Array.isArray(body.checks) ? body.checks : [];
+    let supersededSettle: { evidenceSha: string } | null = null;
+    if (sha && String(meta.currently.merge_sha).toLowerCase() !== sha.toLowerCase()) {
+      // BR#25026: a superseding tip may settle the in-flight merge — its own
+      // wrapper was cancelled-as-superseded (its sha is an ancestor of a
+      // newer tip that deployed green; GH#2261 law: cancelled says nothing,
+      // and the workflow side already requires the LATEST actual main apply
+      // as the receipt). The ancestry proof is EXECUTOR-FED (git merge-base
+      // --is-ancestor; the hub holds no VCS credentials, BR#3516) — the same
+      // shape as the burst machinery's ancestors_of_settled. Only a GREEN
+      // classify acts on the foreign sha: red/pending facts about another
+      // head never settle (or stop) this lane's in-flight merge.
+      const tips = parseSupersedingAncestry(body.descendants_of_merge);
+      if (!ancestryCovers(tips, sha)) {
+        throw new Error(`stale CI report — the lane's in-flight merge is ${String(meta.currently.merge_sha).slice(0, 9)}, not ${sha.slice(0, 9)}; to settle a cancelled-as-superseded wrapper on a newer tip's receipts, feed descendants_of_merge (executor-verified commit ancestry) covering ${sha.slice(0, 9)} (BR#25026)`);
+      }
+      const tipVerdict: RequiredRunsVerdict = classifyRequiredRuns(checks, laneSpec.required_workflows, { merged_at: now, now, typical_ms: (laneSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000, phantom_required: phantomRequired });
+      if (tipVerdict.verdict === "red") {
+        throw new Error(`stale CI report — the fed checks classify RED on descendant tip ${sha.slice(0, 9)}, not the in-flight merge ${String(meta.currently.merge_sha).slice(0, 9)}: a foreign-sha red never settles or stops this lane's merge (BR#25026)`);
+      }
+      if (tipVerdict.verdict !== "green") {
+        // the tip is still settling — honest pending, the walk re-feeds
+        const reason = this.laneSyncReason(lane.id, meta, now);
+        this.audit(actor, "train:ci_pending", lane.id, { lane: laneKey(repo, base), sha: sha.slice(0, 9), pending: tipVerdict.pending, missing: tipVerdict.missing, superseding_tip: true });
+        return { ok: true, decided: "pending", lane: laneKey(repo, base), sha, pending: tipVerdict.pending, missing: tipVerdict.missing, superseding_tip: true, reason };
+      }
+      // GREEN on a proven descendant tip: an unconfirmed stop naming the dead
+      // merge sha is moot — the line is demonstrably green at the tip. Clear
+      // it and restore the settle slot (a bounced stop keeps its exit: the
+      // bounce owns the card).
+      if (meta.stop && String(meta.stop.sha ?? "").toLowerCase() === String(meta.currently.merge_sha).toLowerCase() && !this.stopBouncedInFlight(meta.stop, meta.currently)) {
+        meta.stop = null;
+        if (meta.currently.phase === "stopped") meta.currently = { ...meta.currently, phase: "awaiting-ci" };
+        const reason = this.laneSyncReason(lane.id, meta, now);
+        this.saveLaneState(lane.id, meta, now);
+        this.version(lane.id, actor, "train:line_green", `line green at superseding tip ${sha.slice(0, 9)} (executor-verified descendant of ${String(meta.currently.merge_sha).slice(0, 9)}) — the unconfirmed stop on the dead merge sha is moot; stop cleared (BR#25026)`, { stop: null, reason });
+      }
+      supersededSettle = { evidenceSha: sha.toLowerCase() };
+    }
     // BR#4934: the FIRST settle feed on a bursting lane flips phase →
     // awaiting-ci — the drain is over, the pass settles on the final merge.
     // Persisted immediately: every decision arm below (and the stopped flow
@@ -21066,8 +21195,6 @@ export class KnowledgeHub {
         ...(ancestorsStamped ? { ancestors: (meta.currently.burst_ancestors as string[]).length } : {}),
       });
     }
-    const checks: MainCheckRun[] = Array.isArray(body.checks) ? body.checks : [];
-    const laneSpec = laneOfMeta(meta)!;
     const v: RequiredRunsVerdict = classifyRequiredRuns(checks, laneSpec.required_workflows, { merged_at: Number(meta.currently.merged_at ?? now), now, typical_ms: (laneSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000, phantom_required: phantomRequired });
     const pr = Number(meta.currently.pr);
     const mergeSha = String(meta.currently.merge_sha);
@@ -21077,7 +21204,7 @@ export class KnowledgeHub {
       // fires here too after repeated close failures (it used to be
       // reachable only from the pending branch).
       const canary = this.canaryOf(meta.currently?.task_id ?? null, body.canary);
-      return this.landedFlowGuarded(lane, meta, actor, { pr, mergeSha, greenRunUrl: checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null, canary });
+      return this.landedFlowGuarded(lane, meta, actor, { pr, mergeSha, greenRunUrl: checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null, canary, ...(supersededSettle ? { supersededSettle } : {}) });
     }
     if (v.verdict === "red") {
       const out = await this.trainEvent({ repo, base, kind: "stopped", pr, merge_sha: mergeSha, failing: v.failing }, actor);
