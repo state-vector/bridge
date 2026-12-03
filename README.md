@@ -896,9 +896,16 @@ churn surfaces on its own stats counter (`startup_blips_1h`) instead. The
 per-card cadence owns the fault: past `STARTUP_INTERRUPT_ESCALATION_THRESHOLD`
 (4) consecutive same-signature blips the card stops lapsing into another
 doomed worker and holds `startup_reconcile` — a non-lapsing hold routed to a
-reconciliation duty — until the duty's diagnosis stamp consumes it; a genuine
-dead launch (no captured interrupt) still counts toward the circuit exactly
-as before.
+reconciliation duty — until the duty's diagnosis stamp consumes it (BR#24969:
+the diagnosis sweep's candidate selector admits the escalated counter
+explicitly — a dead-at-launch corpse is budget-exempt, strategy-less,
+operation-free and already quiesced, so none of the sweep's other arms could
+ever see the card its own hold was fencing, and the escalation parked
+silently with no spawn owner; the sweep routes one typed duty per stopped
+generation, and the accepted stamp resets the cadence counter so the
+scheduler's probe restarts the backoff ladder instead of re-tripping the
+escalation on every blip); a genuine dead launch (no captured interrupt)
+still counts toward the circuit exactly as before.
 
 A provider account that refuses dispatch (insufficient credit, exhausted
 quota, rejected credential) is a typed incident, never prose guessing

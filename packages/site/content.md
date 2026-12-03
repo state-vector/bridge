@@ -630,7 +630,13 @@ breaker or pauses the host's claims (the fire-#5 park: 8 same-signature blips
 tripped the circuit and froze dispatch for 33 minutes), surfacing on its own
 `startup_blips_1h` counter instead, while past 4 consecutive same-signature
 blips the card holds the non-lapsing `startup_reconcile` and routes to a
-reconciliation duty instead of another doomed worker. A provider account that blocks dispatch is a typed incident
+reconciliation duty instead of another doomed worker (BR#24969: the
+diagnosis sweep's selector admits the escalated counter explicitly — a
+dead-at-launch corpse is budget-exempt, strategy-less, operation-free and
+already quiesced, so the hold's own card shape was invisible to every other
+candidate arm and the escalation parked with no spawn owner; the accepted
+diagnosis stamp also resets the cadence counter, so the post-diagnosis probe
+restarts the backoff ladder instead of re-tripping per blip). A provider account that blocks dispatch is a typed incident
 (BR#8821): only the adapter's typed discriminators classify (a generic 429
 or no-deployment text never becomes "buy credits" advice), the failure never
 charges the task's retry budget, and the route is held under the distinct

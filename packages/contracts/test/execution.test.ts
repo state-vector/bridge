@@ -838,6 +838,42 @@ describe("reconcile-before-redispatch + startup-interrupt escalation (BR#24916)"
     expect(() => step(s, { kind: "diagnosis_accepted", generation: 4, attempt_id: "four", hold: "startup_reconcile", duty: "duty-3", accepted_by: "system:recovery" }, 270_000)).toThrow(/hub-authoritative/);
   });
 
+  it("(d, BR#24969) an accepted startup_reconcile diagnosis resets the escalation counter — the probe restarts the ladder, never re-trips per blip", () => {
+    expect(STARTUP_INTERRUPT_ESCALATION_THRESHOLD).toBe(4);
+    // The BR#24935 shape: 4 same-signature blips on the backoff ladder.
+    let s = step(started(), stoppedBlip, 200);
+    s = step(s, finalizeBlip, 300);
+    s = step(s, { ...begin, attempt_id: "two" }, 40_000);
+    s = step(s, { ...stoppedBlip, generation: 2, attempt_id: "two" }, 45_000);
+    s = step(s, { ...finalizeBlip, generation: 2, attempt_id: "two" }, 46_000);
+    s = step(s, { ...begin, attempt_id: "three" }, 115_000);
+    s = step(s, { ...stoppedBlip, generation: 3, attempt_id: "three" }, 120_000);
+    s = step(s, { ...finalizeBlip, generation: 3, attempt_id: "three" }, 121_000);
+    s = step(s, { ...begin, attempt_id: "four" }, 250_000);
+    s = step(s, { ...stoppedBlip, generation: 4, attempt_id: "four" }, 255_000);
+    s = step(s, { ...finalizeBlip, generation: 4, attempt_id: "four" }, 256_000);
+    expect(s.startup_interrupt?.consecutive).toBe(4);
+    const stamped = step(s, { kind: "diagnosis_accepted", generation: 4, attempt_id: "four", hold: "startup_reconcile", duty: "duty-consume", accepted_by: "system:recovery" }, 270_000, "mac", "");
+    // The acceptance CONSUMED the escalation: the counter counts unconsumed
+    // blips, and stamping an accepted diagnosis consumed all four.
+    expect(stamped.startup_interrupt).toBeNull();
+    expect(attemptDiagnosisCoversAttempt(stamped)).toBe(true);
+    // The next probe blip starts the ladder from one — 30s backoff, not an
+    // instant re-escalation (without the reset, consecutive 5 >= 4 holds
+    // immediately and every blip spawns a duty: per-blip churn).
+    let next = step(stamped, { ...begin, attempt_id: "five" }, 280_000);
+    next = step(next, { ...stoppedBlip, generation: 5, attempt_id: "five" }, 285_000);
+    next = step(next, { ...finalizeBlip, generation: 5, attempt_id: "five" }, 286_000);
+    expect(next.startup_interrupt).toMatchObject({ consecutive: 1, generation: 5, attempt_id: "five" });
+    expect(executionAdmissionHold(next, "revision", 290_000)).toBe("startup_interrupt");
+    expect(executionAdmissionHold(next, "revision", 320_000)).toBeNull(); // 30s backoff lapsed
+    // An acceptance of a DIFFERENT hold class never touches the cadence.
+    let other = step(started(), stoppedBlip, 200);
+    other = step(other, finalizeBlip, 300);
+    const otherStamped = step(other, { kind: "diagnosis_accepted", generation: 1, attempt_id: "one", hold: "retry_budget", duty: "duty-budget", accepted_by: "system:recovery" }, 400, "mac", "");
+    expect(otherStamped.startup_interrupt).toMatchObject({ consecutive: 1 });
+  });
+
   it("(d) the diagnosis command schema accepts exactly the four holds — schema-checked, not stringly", () => {
     expect([...ATTEMPT_DIAGNOSIS_HOLDS]).toEqual(["retry_budget", "unknown_operations", "startup_reconcile", "unreconciled_terminal"]);
     for (const hold of ATTEMPT_DIAGNOSIS_HOLDS) {

@@ -798,6 +798,18 @@ export function reduceExecution(previous: ExecutionState, command: ExecutionComm
       if (prior && prior.generation === command.generation && prior.attempt_id === command.attempt_id) return s;
       s.attempt_diagnosis = { generation: command.generation, attempt_id: command.attempt_id,
         hold: command.hold, duty: command.duty, accepted_by: command.accepted_by, accepted_at: now };
+      // BR#24969 — an accepted startup_reconcile diagnosis CONSUMES the
+      // escalation (BR#24916's own wording): the counter counts unconsumed
+      // same-signature blips. Without this reset the very next probe blip
+      // re-trips the non-lapsing hold instantly (consecutive 5 >= 4 — the
+      // backoff arm never runs past the threshold), so "the scheduler's
+      // fresh reservation is the probe" collapses into per-blip duty churn
+      // during a sustained backend outage. The hub-internal acceptance
+      // restarts the ladder: the next probe blip is consecutive 1 and
+      // paces 30s → 60s → 120s → 240s before re-escalating. Real outcomes
+      // already reset the counter at capture; this covers only the
+      // probe-blip path past a consumed escalation.
+      if (command.hold === "startup_reconcile") s.startup_interrupt = null;
       break;
     }
     case "start_failed": {

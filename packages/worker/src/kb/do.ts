@@ -275,7 +275,7 @@ import { decideTakeover, type TakenOverStamp } from "./takeover.ts";
 import { CompletionContractSchema, ExecutionResultSchema, DispositionRequestSchema, ReviewSubjectSchema, HumanDeliveryApprovalSchema, completionContract, mergeCompletesTask, planTaskRecovery, HumanDecisionSchema, resolveChoice, legacyOptionAction, dutyOutcome, AcceptanceCriteriaSchema, AcceptanceCriterionSchema, type AcceptanceCriterion, type AcceptanceCriteria, type CriterionVerdict, type RecoveryReason, type CurrentTaskReview } from "@bridge/contracts";
 import { DeployCoverageStateSchema, DeployObservationSchema, TrainBranchPreparationSchema, TrainExecutionHoldSchema, TrainBranchUpdateFenceSchema, TrainQueueScanSchema, TrainCarReadinessSchema, TrainLineFactsSchema, projectTrainLine, trainBaseObservedAt, repairProgressText, taskRemediation, RecoveryOwnerMergeSchema, RecoveryMergeGateSchema, recoveryRepairScope, type RecoveryRepairScope, ReviewResultSchema, parseReviewResult, askRoute, askLifecycle, isHumanDecisionAsk, requireHumanDecision, AskTemplateSchema, composeTemplateAsk, deployCoverageReceipt, type TrainLineProjection, type ReviewResult, type IndependentReviewReceipt } from "@bridge/contracts";
 import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, recoveryEpisodeKey, recoveryIsOpen, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
-import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, unreconciledInterruptHold, ATTEMPT_DIAGNOSIS_HOLDS, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ACP_STARTUP_INTERRUPT_STDERR, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, typedResourceFailure, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause, type ResourceCause } from "@bridge/contracts";
+import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, unreconciledInterruptHold, ATTEMPT_DIAGNOSIS_HOLDS, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ACP_STARTUP_INTERRUPT_STDERR, STARTUP_INTERRUPT_ESCALATION_THRESHOLD, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, typedResourceFailure, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause, type ResourceCause } from "@bridge/contracts";
 import { continueRecoveryLineage, recoveryCauseKey } from "@bridge/contracts";
 import { StartupWaitSchema, startupWaitReason, startupProofChanged, startupPrerequisiteFingerprint, executorStartupFingerprint, type StartupWait } from "@bridge/contracts";
 import { HandoffCheckpointSchema } from "@bridge/contracts";
@@ -23910,7 +23910,22 @@ export class KnowledgeHub {
           -- row loop's provablyDeadWriter gate decides whether its writer is
           -- dead beyond the grace bound (a live writer keeps its own exit).
           OR (json_extract(e.state,'$.attempt.phase') IS NOT NULL
-            AND json_extract(e.state,'$.attempt.phase') != 'quiesced'))
+            AND json_extract(e.state,'$.attempt.phase') != 'quiesced')
+          -- BR#24969/BR#24925 — the startup-interrupt escalation owns a
+          -- shape NONE of the arms above can see: a dead-at-launch corpse
+          -- is budget-exempt (an interrupted outcome never charges),
+          -- strategy-less, operation-free and already quiesced, so its
+          -- non-lapsing startup_reconcile hold (past
+          -- STARTUP_INTERRUPT_ESCALATION_THRESHOLD same-signature blips —
+          -- the duty's acceptance is the only consumption) had no spawn
+          -- owner: BR#24935 burned its 5-attempt chain in 7 minutes and
+          -- then sat 55+ minutes with execution_resume {terminal_result}
+          -- and no re-drive; 21 startup_reconcile holds accumulated live on
+          -- 2026-12-03. Admit the escalated counter so the row loop's exact
+          -- downstream hold computation can route the reconciliation duty;
+          -- rows this arm admits that compute to a different hold fall
+          -- through the existing guard as before.
+          OR (json_extract(e.state,'$.startup_interrupt.consecutive') >= ${STARTUP_INTERRUPT_ESCALATION_THRESHOLD}))
       ORDER BY a.created_ts, a.id`).toArray();
     const rows = new Map(candidates.map(row => [String(row.id), row]));
     // Stable sort over the age-ordered fetch: the shared law decides, age and
