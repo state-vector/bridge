@@ -160,8 +160,30 @@ pub struct Handle {
     pub owner: Ownership,
     pub rx: mpsc::Receiver<Record>, pub stop: Arc<AtomicBool>,
     pub reattachable: Arc<AtomicBool>, detached: Arc<AtomicBool>,
+    /// BR#24712 — the immutable launch manifest: the controller tick's
+    /// dead-worker reap builds the write-ahead terminal record from the
+    /// original worker root/owner/worktree without any hub RPC.
+    pub spec: Spec,
+    /// BR#24712 — the supervisor pid last validated from the worker's own
+    /// state.json (matching owner+protocol). 0 until observed. The
+    /// controller tick asks the KERNEL (never the hub) whether it lives.
+    pid: Arc<std::sync::atomic::AtomicU32>,
+}
+impl Handle {
+    pub fn worker_pid(&self) -> u32 { self.pid.load(Ordering::SeqCst) }
 }
 impl Drop for Handle { fn drop(&mut self) { self.detached.store(true, Ordering::SeqCst); } }
+
+/// BR#24712 — kernel death proof for a supervisor pid: `kill(pid, 0)` == -1
+/// with ESRCH is the only local fact that discharges admission. EPERM (a
+/// recycled pid owned by another uid) or any other errno is unproven — the
+/// entry stays and the monitor thread's reattach-grace path remains the
+/// backstop. A direct syscall: never a hub RPC, never a heartbeat
+/// inference, never a `ps` subprocess.
+pub fn pid_dead(pid: u32) -> bool {
+    pid > 1 && unsafe { libc::kill(pid as i32, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
 
 pub fn attach(spec: Spec) -> Result<InFlight, String> {
     attach_with_stop(spec, None)
@@ -174,6 +196,9 @@ fn attach_with_stop(spec: Spec, cancelled: Option<Arc<AtomicBool>>) -> Result<In
     let stop = cancelled.unwrap_or_else(|| Arc::new(AtomicBool::new(false))); let requested = stop.clone();
     let detached = Arc::new(AtomicBool::new(false)); let left = detached.clone();
     let reattachable = Arc::new(AtomicBool::new(false)); let ready = reattachable.clone();
+    // BR#24712 — the validated supervisor pid, published for the controller
+    // tick's kernel liveness probe (the fast dead-worker reap).
+    let pid_seen = Arc::new(std::sync::atomic::AtomicU32::new(0)); let published_pid = pid_seen.clone();
     let (tx, rx) = mpsc::channel(); let request = spec.clone();
     std::thread::spawn(move || {
         while !left.load(Ordering::SeqCst) {
@@ -185,6 +210,12 @@ fn attach_with_stop(spec: Spec, cancelled: Option<Arc<AtomicBool>>) -> Result<In
             }
             let worker_lock = Lock::acquire(&root.join("worker.lock"));
             let state = fs::read(root.join("state.json")).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
+            // BR#24712 — publish the supervisor pid whenever the worker's own
+            // state names it under our exact owner/protocol; liveness is the
+            // kernel's answer at probe time, never an inference here.
+            if let Some(State::Running { protocol, owner, pid, .. }) = state.as_ref() {
+                if *protocol == PROTOCOL && owner == &request.owner { published_pid.store(*pid, Ordering::SeqCst); }
+            }
             let owns_lock = matches!(worker_lock, Ok(None));
             let alive = match state.as_ref() {
                 Some(State::Running { protocol, owner, pid, observed_at, line }) if *protocol == PROTOCOL && owner == &request.owner && *pid > 1 && owns_lock && now_ms().saturating_sub(*observed_at) < 5_000 => {
@@ -211,19 +242,16 @@ fn attach_with_stop(spec: Spec, cancelled: Option<Arc<AtomicBool>>) -> Result<In
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
-                // A dead worker is not proof that its agent descendants stopped.
-                let launch = gateway_pipeline::launch_record(&request.cfg, &request.record());
-                let mut record = request.record();
-                record.process = launch.and_then(|r| r.process);
-                if record.process.is_some() {
-                    record.work = Work::Unproven { outcome: Outcome { kind: OutcomeKind::ResultUnavailable, exit_code: None, stdout_tail: String::new(), stderr_tail: "Independent worker exited without a durable result; preserve/check kernel identity before continuation".into(), acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: None, cause: None, resource: None, background_yield: None }, worktree: request.worktree.clone() };
-                } else if ["started.json", "state.json"].iter().all(|name| {
-                    matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                }) {
-                    // Worker entry takes this same lock, checks for a terminal
-                    // record, and writes started.json before it can spawn.
-                    record.work = unlaunched_work(&request, "Independent worker launch window expired before execution".into());
-                }
+                // A dead worker is not proof that its agent descendants
+                // stopped. Both reap paths (this reattach-grace backstop and
+                // the controller tick's kernel ESRCH fast path) build the
+                // same write-ahead record; journal::insert is idempotent on
+                // the deterministic record name, so they cannot double-write.
+                let Ok(record) = dead_worker_record(&request, "Independent worker exited without a durable result; preserve/check kernel identity before continuation".into()) else {
+                    drop(worker_lock);
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                };
                 if let Ok(record) = gateway_pipeline::terminal_root(&request.cfg)
                     .and_then(|root| journal::insert(&root, record)) {
                     let _ = tx.send(record);
@@ -236,11 +264,12 @@ fn attach_with_stop(spec: Spec, cancelled: Option<Arc<AtomicBool>>) -> Result<In
         }
     });
     let Ownership::Attempt { generation, attempt_id, .. } = &spec.owner else { return Err("gate: worker adoption requires an exact attempt".into()); };
+    let handle_spec = spec.clone();
     Ok(InFlight { task_id: spec.owner.ticket().task_id.clone(), task_title: spec.title, completed,
         role_work: false, started: Instant::now() - Duration::from_millis(now_ms().saturating_sub(spec.started_at)), last_note: String::new(),
         worktree: spec.worktree, scratch: spec.scratch, pr_url: None, rx: mpsc::channel().1, live,
         execution: ExecutionRuntime { generation: *generation, attempt_id: attempt_id.clone(), control: Arc::new(crate::transport::RunControl::default()), maintenance: None },
-        worker: Some(Handle { owner: spec.owner.clone(), rx, stop, reattachable, detached }) })
+        worker: Some(Handle { owner: spec.owner.clone(), rx, stop, reattachable, detached, spec: handle_spec, pid: pid_seen }) })
 }
 
 fn read_record(path: &Path) -> Result<Option<Record>, String> {
@@ -261,6 +290,103 @@ fn worker_result(spec: &Spec) -> Result<Option<Record>, String> {
         return Err("gate: worker terminal owner changed".into());
     }
     Ok(result)
+}
+
+/// BR#24712 — the write-ahead terminal record for a worker whose supervisor
+/// exited without a durable result. The launch WAL's process identity routes
+/// finalization through the normal kernel writer-proof protocol
+/// (Unproven → `stop_recovered` → stopped receipt → finalize), so the hub
+/// slot is discharged by delivery, never by inference. Unclean death
+/// journals as `interrupted` with no exit code — the run was cut off, it did
+/// not fail — which keeps it OUT of the writer-receipt observation loop that
+/// only ever resolves for hub phases this host cannot move. A postmortem
+/// memory fence whose kernel counters moved stamps the typed ResourceCause
+/// (BR#24530 continuity: the in-process comparison never ran, the unit's
+/// counters are the surviving evidence).
+fn dead_worker_record(spec: &Spec, reason: String) -> Result<Record, String> {
+    let launch = gateway_pipeline::launch_record(&spec.cfg, &spec.record());
+    let mut record = spec.record();
+    record.process = launch.and_then(|r| r.process);
+    if record.process.is_some() {
+        let mut outcome = Outcome { kind: OutcomeKind::Interrupted, exit_code: None, stdout_tail: String::new(), stderr_tail: reason,
+            acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: None,
+            cause: None, resource: None, background_yield: None };
+        if let Some(cause) = postmortem_resource_cause(&record) { outcome.resource = Some(cause); }
+        record.work = Work::Unproven { outcome, worktree: spec.worktree.clone() };
+    } else if spec.root().map(|root| ["started.json", "state.json"].iter().all(|name| {
+        matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })).unwrap_or(false) {
+        // Worker entry takes the worker lock, checks for a terminal record,
+        // and writes started.json before it can spawn: no state and no
+        // started marker is actual no-child proof.
+        record.work = unlaunched_work(spec, "Independent worker launch window expired before execution".into());
+    }
+    Ok(record)
+}
+
+/// BR#24712 — the controller tick's LOCAL dead-worker reap. A kernel-proven
+/// dead supervisor pid (ESRCH) with no durable result ends the running phase
+/// NOW: the write-ahead terminal record is inserted locally (no hub RPC, no
+/// census crawl, no 45s reattach grace), the admission charge discharges
+/// with the death proof, and finalization retries the hub journal in the
+/// background under its bounded budget. A durable result that raced the
+/// exit is returned untouched — the worker's own truth always wins over the
+/// unclean-death record.
+pub fn reap_dead_worker(spec: &Spec, pid: u32) -> Result<Record, String> {
+    if let Some(record) = worker_result(spec)? { return Ok(record); }
+    let reason = format!("executor process died (unclean): supervisor pid {pid} no longer exists (kernel ESRCH) and no durable terminal record was written; kernel writer proof required before continuation");
+    let record = dead_worker_record(spec, reason)?;
+    let root = gateway_pipeline::terminal_root(&spec.cfg)?;
+    journal::insert(&root, record)
+}
+
+/// BR#24712(D) — postmortem memory-fence continuity. The BR#24530
+/// in-process comparison (baseline → after, stamped before the terminal
+/// record) never runs when the supervisor dies uncleanly mid-turn: the
+/// worker's baseline lived in its memory. The unit's own cgroup counters are
+/// the surviving kernel evidence: each bridge-worker unit is created fresh
+/// for exactly this attempt (Restart=no, --collect, unit name keyed to the
+/// record name), so its counters start at zero and any oom/oom_kill movement
+/// under an ARMED memory.max is this attempt's memory wall firing. Read the
+/// fence while the unit is still observable; absent, unarmed, quiet or
+/// unobservable (unit garbage-collected, hoster override, cgroup v1) yields
+/// None — never a guessed cause.
+fn postmortem_resource_cause(record: &Record) -> Option<crate::transport::ResourceCause> {
+    #[cfg(test)]
+    if let Some(groups) = POSTMORTEM_GROUPS.lock().unwrap().clone() { return postmortem_resource_cause_under(record, &groups); }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { libc::getuid() };
+        let groups = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
+        return postmortem_resource_cause_under(record, &groups);
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = record; None }
+}
+
+/// Test seam for the postmortem fence: when armed with a cgroups root, the
+/// next `postmortem_resource_cause` reads its fixture unit there (path-scoped
+/// so parallel tests never cross-fire).
+#[cfg(test)]
+pub(super) static POSTMORTEM_GROUPS: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(any(target_os = "linux", test))]
+fn postmortem_resource_cause_under(record: &Record, groups: &Path) -> Option<crate::transport::ResourceCause> {
+    let unit = format!("bridge-worker-{}.service", record.name().trim_end_matches(".json"));
+    let dir = find_unit_dir(groups, &unit).ok().flatten()?;
+    // Parsed directly (not via the Linux-only unit_memory_fence) so the test
+    // seam exercises the same non-gated parse logic on every platform —
+    // BR#24530's "no logic hidden behind target cfg" law.
+    let after = resource::MemoryFence {
+        max_bytes: resource::parse_memory_max(&fs::read_to_string(dir.join("memory.max")).ok()?),
+        events: resource::parse_memory_events(&fs::read_to_string(dir.join("memory.events")).ok()?),
+    };
+    // Unit-fresh counters: the unit was created for exactly this attempt
+    // (Restart=no, --collect, unit name keyed to the record name), so the
+    // honest pre-run baseline is zero — the BR#24530 in-process comparison's
+    // baseline died with the worker; the unit's counters are the survivors.
+    let baseline = resource::MemoryFence { max_bytes: None, events: resource::MemoryEvents::default() };
+    resource_fence_cause(Some(&baseline), Some(&after))
 }
 
 pub fn discover(cfg: &DispatchConfig, skip: &[Ticket]) -> Result<Vec<InFlight>, String> {
@@ -346,14 +472,27 @@ fn stopped_worker_under<T>(cfg:&DispatchConfig,record:&Record,apply:bool,groups:
 
 #[cfg(any(target_os = "linux", test))]
 fn unit_kernel_empty(root: &Path, unit: &str) -> Result<(), String> {
+    // A unit dir systemd already collected (removed) is kernel proof of an
+    // empty unit: no members can exist in a cgroup that is gone.
+    match find_unit_dir(root, unit)? {
+        Some(dir) => { if !kernel_group_members(&dir)?.is_empty() {return Err("Original unit still contains processes".into());} Ok(()) }
+        None => Ok(()),
+    }
+}
+
+/// Locate this worker's unit cgroup dir under `root` by exact unit name.
+/// `Ok(None)` = the unit is not present (collected/never created); an
+/// unreadable walk is a visibility gap, never an emptiness proof.
+#[cfg(any(target_os = "linux", test))]
+fn find_unit_dir(root: &Path, unit: &str) -> Result<Option<PathBuf>, String> {
     for entry in fs::read_dir(root).map_err(|e| format!("Kernel unit visibility incomplete: {e}"))? {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            if entry.file_name() == unit { if !kernel_group_members(&entry.path())?.is_empty() {return Err("Original unit still contains processes".into());} }
-            else { unit_kernel_empty(&entry.path(), unit)?; }
+            if entry.file_name() == unit { return Ok(Some(entry.path())); }
+            if let Some(found) = find_unit_dir(&entry.path(), unit)? { return Ok(Some(found)); }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(any(target_os="linux",test))]
@@ -549,6 +688,102 @@ mod tests {
         assert!(resource_fence_cause(Some(&unarmed), Some(&unarmed)).is_none());
         // no baseline (fence never observed) → never a cause
         assert!(resource_fence_cause(None, Some(&armed(3, 1))).is_none());
+    }
+
+    /// BR#24712 — kernel death proof is ESRCH-only: reserved pids and a live
+    /// supervisor are never death proof; a reaped corpse is.
+    #[test]
+    fn pid_dead_requires_kernel_esrch() {
+        use std::os::unix::process::CommandExt;
+        assert!(!pid_dead(0) && !pid_dead(1), "reserved pids are never death proof");
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30").process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        assert!(!pid_dead(child.id()), "a live supervisor is not dead");
+        unsafe { libc::kill(child.id() as i32, libc::SIGKILL); }
+        child.wait().unwrap(); // zombies answer kill(pid,0) until reaped
+        assert!(pid_dead(child.id()), "ESRCH after reaping is the only local death proof");
+    }
+
+    /// BR#24712(e) — postmortem fence continuity: an unclean death under an
+    /// ARMED memory fence still stamps the typed ResourceCause when the
+    /// unit's own counters moved (the BR#24530 in-process comparison never
+    /// ran; the unit-fresh counters are the surviving kernel evidence).
+    /// Unarmed/quiet fences never guess, the write-ahead insert is
+    /// idempotent, and a durable result that raced the exit always wins.
+    #[test]
+    fn dead_worker_reap_stamps_postmortem_fence_cause_and_is_idempotent() {
+        let hub=Hub::new(|_|None);let (cfg,ready,_)=fixture(&hub);
+        let spec=|task:&str|Spec {protocol:PROTOCOL,owner:Ownership::Attempt {ticket:Ticket {task_id:task.into(),session:"original".into()},host:cfg.label.clone().unwrap(),generation:1,attempt_id:"one".into()},
+            cfg:cfg.clone(),title:task.into(),worktree:Some(PathBuf::from("retained-original-work")),scratch:None,started_at:now_ms(),
+            agent:Agent {workdir:"fixture".into(),bin:"false".into(),backend:"opencode".into(),agent:None,model:"fixture".into(),prompt:"fixture".into(),resume:None,config:None,mode:None}};
+        use std::os::unix::process::CommandExt;
+        let mut command=std::process::Command::new("sleep");command.arg("30").process_group(0)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child=command.spawn().unwrap();let pid=child.id();
+        unsafe { libc::kill(pid as i32,libc::SIGKILL); }
+        child.wait().unwrap();
+        assert!(pid_dead(pid));
+        let launch_root=gateway_pipeline::root(&cfg).unwrap().join("launches");
+        let terminal=gateway_pipeline::terminal_root(&cfg).unwrap();
+        let groups=gateway_pipeline::root(&cfg).unwrap().join("postmortem-groups");
+        let unit_for=|record:&Record|groups.join(format!("bridge-worker-{}.service",record.name().trim_end_matches(".json")));
+        let launch_wal=|spec:&Spec,identity:&crate::transport::ProcessIdentity| {
+            let mut record=spec.record();record.process=Some(identity.clone());
+            journal::write_file(&launch_root.join(record.name()),
+                &serde_json::to_vec(&json!({"record":record,"worktree":null,"stage":"may_have_launched"})).unwrap()).unwrap();
+        };
+        let identity=crate::transport::process_identity(pid);
+        // (e) the MemoryMax kill receipt: counters moved under an armed ceiling
+        let fence_spec=spec("fence-reap");
+        persist_spec(&fence_spec).unwrap();
+        launch_wal(&fence_spec,&identity);
+        journal::write_file(&unit_for(&fence_spec.record()).join("memory.max"),b"1048576").unwrap();
+        journal::write_file(&unit_for(&fence_spec.record()).join("memory.events"),b"oom 2\noom_kill 1\n").unwrap();
+        *POSTMORTEM_GROUPS.lock().unwrap()=Some(groups.clone());
+        let reaped=reap_dead_worker(&fence_spec,pid).unwrap();
+        *POSTMORTEM_GROUPS.lock().unwrap()=None;
+        let Work::Unproven {outcome,..}=reaped.work.clone() else {panic!("unclean death journals the kernel-proof class")};
+        assert!(matches!(outcome.kind,OutcomeKind::Interrupted),"the run was cut off, it did not fail");
+        assert_eq!(outcome.exit_code,None);
+        assert!(outcome.stderr_tail.contains("executor process died (unclean)"),"the unclean marker is durable: {}",outcome.stderr_tail);
+        assert_eq!(serde_json::to_value(&reaped.process).unwrap(),serde_json::to_value(&identity).unwrap(),"the launch WAL identity routes the writer-proof protocol");
+        let cause=outcome.resource.expect("moved counters under an armed ceiling stamp the typed cause");
+        assert!(matches!(cause.class,crate::transport::ResourceCauseClass::MemoryCeiling));
+        assert_eq!(cause.ceiling_bytes,1_048_576);
+        assert!(cause.evidence_line.contains("oom_kill 0→1")&&cause.evidence_line.contains("MemoryMax 1048576"),"kernel evidence line: {}",cause.evidence_line);
+        // idempotent: a racing second reap returns the identical record, no double insert
+        let on_disk=std::fs::read(terminal.join(fence_spec.record().name())).unwrap();
+        let again=reap_dead_worker(&fence_spec,pid).unwrap();
+        assert_eq!(serde_json::to_vec(&again).unwrap(),serde_json::to_vec(&reaped).unwrap());
+        assert_eq!(std::fs::read(terminal.join(fence_spec.record().name())).unwrap(),on_disk);
+        // unarmed ceiling or quiet counters → never a guessed cause
+        for (max,events,task) in [("max",b"oom 2\noom_kill 1\n".as_slice(),"unarmed-reap"),("1048576",b"oom 0\noom_kill 0\n".as_slice(),"quiet-reap")] {
+            let quiet_spec=spec(task);
+            persist_spec(&quiet_spec).unwrap();
+            launch_wal(&quiet_spec,&identity);
+            journal::write_file(&unit_for(&quiet_spec.record()).join("memory.max"),max.as_bytes()).unwrap();
+            journal::write_file(&unit_for(&quiet_spec.record()).join("memory.events"),events).unwrap();
+            *POSTMORTEM_GROUPS.lock().unwrap()=Some(groups.clone());
+            let reaped=reap_dead_worker(&quiet_spec,pid).unwrap();
+            *POSTMORTEM_GROUPS.lock().unwrap()=None;
+            let Work::Unproven {outcome,..}=reaped.work.clone() else {panic!("unclean death journals the kernel-proof class")};
+            assert!(outcome.resource.is_none(),"{task}: a fence that never fired is never a guessed cause");
+        }
+        // a durable result that raced the exit is the worker's own truth
+        let raced_spec=spec("raced-result");
+        persist_spec(&raced_spec).unwrap();
+        launch_wal(&raced_spec,&identity);
+        let mut durable=raced_spec.record();
+        durable.work=Work::Stopped {outcome:Outcome {kind:OutcomeKind::Completed,exit_code:Some(0),stdout_tail:"real result".into(),stderr_tail:String::new(),
+            acp_prompt_observed_at:None,acp_parent_prompt_observed_at:None,acp_parent_teardown_observed_at:None,cause:None,resource:None,background_yield:None},
+            writers:WriterProof::ProcessGroupEmpty,worktree:None,step:Step::Stop};
+        journal::insert(&terminal,durable).unwrap();
+        let raced=reap_dead_worker(&raced_spec,pid).unwrap();
+        let Work::Stopped {outcome,..}=&raced.work else {panic!("the durable result wins over the unclean-death record")};
+        assert!(matches!(outcome.kind,OutcomeKind::Completed));
+        assert_eq!(outcome.stdout_tail,"real result");
+        drop(ready);let _=std::fs::remove_dir_all(gateway_pipeline::root(&cfg).unwrap());
     }
 
     #[test]

@@ -1034,7 +1034,27 @@ impl Controller {
         } });
         let shared = self.shared.clone();
         self.registry.poll(|running| {
-            if let Some(worker) = &running.worker { return worker.rx.try_recv().ok().map(FinalWork::Journal); }
+            if let Some(worker) = &running.worker {
+                if let Ok(record) = worker.rx.try_recv() { return Some(FinalWork::Journal(record)); }
+                // BR#24712 — dead dispatched workers must not stay "running"
+                // until the 45s reattach grace expires. The monitor thread
+                // publishes the supervisor pid it validated from the
+                // worker's own state.json; the kernel's ESRCH is local
+                // death proof. Reap NOW: write the terminal record ahead (no
+                // hub RPC, no census crawl), discharge the admission charge
+                // with the proof, and let finalization retry the hub
+                // journal in the background under its bounded budget. A
+                // launch/insert failure fails closed — retained for the
+                // next tick and the grace-path backstop.
+                let pid = worker.worker_pid();
+                if worker_session::pid_dead(pid) {
+                    match worker_session::reap_dead_worker(&worker.spec, pid) {
+                        Ok(record) => return Some(FinalWork::Journal(record)),
+                        Err(reason) => dlog(&running.task_id, &format!("dead-worker reap deferred; retained running owner: {reason}")),
+                    }
+                }
+                return None;
+            }
             match running.rx.try_recv() {
             Ok(outcome) => {
                 match record(&config(&shared), &running.task_id, &running.execution, &outcome, running.worktree.clone()) {
@@ -1529,10 +1549,224 @@ pub(crate) mod tests {
         journal::insert(&terminal_root(&cfg).unwrap(),record.clone()).unwrap();
         let before=std::fs::read(terminal_root(&cfg).unwrap().join(record.name())).unwrap();
         assert!(controller.controller_ready(),"durable job ownership is not an active controller writer");
-        assert_eq!(controller.registry.counts().charged,1,"handoff must not release uncertain execution capacity");
+        // BR#24712 — a durable journal entry holds OWNERSHIP (it blocks
+        // handoff below) but no admission charge: admission counts live
+        // executors only, and this executor is over.
+        assert_eq!(controller.registry.counts().charged,0,"a delivery-only journal entry holds no admission charge");
+        assert!(!controller.registry.is_idle(),"uncertain ownership survives without a hub release");
         controller.registry.drain();
         assert!(!controller.controller_ready(),"an undelivered explicit stop remains a barrier");
         assert_eq!(std::fs::read(terminal_root(&cfg).unwrap().join(record.name())).unwrap(),before);
+        drop(controller);drop(ready);let _=std::fs::remove_dir_all(root(&cfg).unwrap());
+    }
+
+    /// BR#24712 — a kernel-provably dead supervisor: killed -9 AND reaped
+    /// (zombies answer kill(pid,0) until wait()ed), leaving an empty process
+    /// group so the writer-proof protocol observes ProcessGroupEmpty.
+    fn dead_worker_pid() -> u32 {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30").process_group(0)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+        child.wait().unwrap();
+        assert!(worker_session::pid_dead(pid));
+        pid
+    }
+    /// The quiesced-attempt release reply shape `Released::from_hub` accepts.
+    fn quiesced_release_reply(owner: &Ownership) -> serde_json::Value {
+        let Ownership::Attempt { ticket, host, generation, attempt_id } = owner else { panic!("attempt owner required") };
+        json!({"attempt":{"phase":"quiesced","host":host,"session":ticket.session,"generation":generation,"attempt_id":attempt_id}})
+    }
+    /// A dispatched worker fixture: immutable manifest, state.json naming the
+    /// (dead) supervisor pid for the monitor thread to publish, and the launch
+    /// WAL whose process identity routes the writer-proof protocol.
+    fn dead_worker_fixture(cfg: &DispatchConfig, task: &str, pid: u32) -> worker_session::Spec {
+        let spec = worker_session::Spec { protocol: worker_session::PROTOCOL,
+            owner: Ownership::Attempt { ticket: Ticket { task_id: task.into(), session: "original".into() }, host: cfg.label.clone().unwrap(), generation: 1, attempt_id: "one".into() },
+            cfg: cfg.clone(), title: task.into(), worktree: None, scratch: None, started_at: now_ms(),
+            agent: worker_session::Agent { workdir: ".".into(), bin: "false".into(), backend: "opencode".into(), agent: None, model: "fixture".into(), prompt: "fixture".into(), resume: None, config: None, mode: None } };
+        let worker_root = root(cfg).unwrap().join("workers").join(spec.record().name().trim_end_matches(".json"));
+        journal::write_file(&worker_root.join("request.json"), &serde_json::to_vec(&spec).unwrap()).unwrap();
+        journal::write_file(&worker_root.join("state.json"),
+            &serde_json::to_vec(&json!({"phase":"running","protocol":worker_session::PROTOCOL,"owner":spec.owner,"pid":pid,"observed_at":now_ms(),"line":"fixture"})).unwrap()).unwrap();
+        let mut launch_record = spec.record();
+        launch_record.process = Some(crate::transport::process_identity(pid));
+        journal::write_file(&root(cfg).unwrap().join("launches").join(spec.record().name()),
+            &serde_json::to_vec(&Launch { record: launch_record, worktree: None, stage: LaunchStage::MayHaveLaunched }).unwrap()).unwrap();
+        spec
+    }
+    /// Attach a monitor and wait until it has published the fixture pid.
+    fn wait_for_published_pid(spec: &worker_session::Spec, pid: u32) -> crate::dispatch::InFlight {
+        let inflight = worker_session::attach(spec.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while inflight.worker.as_ref().unwrap().worker_pid() != pid {
+            assert!(Instant::now() < deadline, "the monitor never published the supervisor pid");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        inflight
+    }
+
+    /// BR#24712(a) — kill -9 a dispatched worker while the hub is UNREACHABLE:
+    /// the controller tick reaps on the kernel's ESRCH alone (no hub RPC, no
+    /// census crawl, no 45s reattach grace) — the running phase ends within
+    /// the tick, the admission charge discharges with the death proof, and
+    /// the write-ahead terminal record is durable locally. When the hub
+    /// recovers, delivery replays exactly once: the deterministic command id
+    /// plus the hub's receipt short-circuit any re-delivery (no double
+    /// finalize).
+    #[test]
+    fn kill9_worker_reaps_in_tick_and_replays_delivery_after_hub_recovery() {
+        let recovered=Arc::new(AtomicBool::new(false));let is_recovered=recovered.clone();
+        let finalizes=Arc::new(std::sync::atomic::AtomicUsize::new(0));let finalize_count=finalizes.clone();
+        let owner_slot=Arc::new(Mutex::new(None::<Ownership>));let owners=owner_slot.clone();
+        let hub=Hub::new(move |request| {
+            if !is_recovered.load(Ordering::SeqCst) { return None; } // 503: the hub is unreachable
+            let command=&request["params"]["arguments"]["command"];
+            let owner=owners.lock().unwrap().clone().expect("owner fixture");
+            match command["kind"].as_str() {
+                Some("receipt") => if finalize_count.load(Ordering::SeqCst)>0 {
+                    // the hub ACKed the deterministic finalize id: a recovery
+                    // replay reads that receipt instead of re-running effects
+                    Some(json!({"kind":"receipt_found","result":quiesced_release_reply(&owner)}))
+                } else { Some(json!({"kind":"receipt_missing"})) },
+                Some("stopped") => Some(quiesced_release_reply(&owner)),
+                Some("finalize") => { finalize_count.fetch_add(1,Ordering::SeqCst); Some(quiesced_release_reply(&owner)) },
+                other => panic!("unexpected hub command while recovered: {other:?}"),
+            }
+        });
+        let (cfg,ready,snap)=fixture(&hub);
+        let pid=dead_worker_pid();
+        let spec=dead_worker_fixture(&cfg,"kill9-reap",pid);
+        *owner_slot.lock().unwrap()=Some(spec.owner.clone());
+        let inflight=wait_for_published_pid(&spec,pid);
+        let mut controller=Controller::new(&cfg,&ready,&snap);
+        controller.recovery=Recovery::Ready { next:Instant::now()+Duration::from_secs(300) }; // this test is the tick's LOCAL reap, not the census crawl
+        controller.admission=Admission::Held { reason:"fixture: this test owns dispatch".into() };
+        controller.next_capacity_probe=Instant::now()+Duration::from_secs(3600);
+        controller.registry.restore_running(spec.owner.clone(),inflight).ok().unwrap();
+        assert_eq!(controller.registry.counts().charged,1);
+        assert_eq!(controller.registry.counts().running,1);
+        // kill -9 already happened; the hub is unreachable; ONE tick reaps.
+        controller.tick(&snap,false,false).unwrap();
+        assert_eq!(controller.registry.counts().running,0,"kernel ESRCH ends the running phase in the same tick");
+        assert_eq!(controller.registry.counts().charged,0,"admission discharges on the local death proof, never a hub RPC");
+        assert_eq!(controller.registry.counts().delivering+controller.registry.counts().finalizing,1,"the entry is delivery-only");
+        let terminal=terminal_root(&cfg).unwrap();
+        let saved:Record=serde_json::from_slice(&std::fs::read(terminal.join(spec.record().name())).unwrap()).unwrap();
+        let Work::Unproven {outcome,..}=saved.work.clone() else {panic!("unclean death journals the kernel-proof class")};
+        assert!(matches!(outcome.kind,OutcomeKind::Interrupted),"the run was cut off, it did not fail");
+        assert_eq!(outcome.exit_code,None);
+        assert!(outcome.stderr_tail.contains("executor process died (unclean)"),"the unclean marker is durable: {}",outcome.stderr_tail);
+        assert!(saved.process.is_some(),"the launch WAL identity routes the writer-proof protocol");
+        // delivery retries against the unreachable hub, parked on its bounded pace
+        let deadline=Instant::now()+Duration::from_secs(25);
+        while controller.registry.counts().delivering!=1 { controller.tick(&snap,false,false).unwrap(); assert!(Instant::now()<deadline,"delivery never parked for its bounded retry"); std::thread::sleep(Duration::from_millis(5)); }
+        assert!(!controller.registry.is_idle(),"ownership survives the unreachable hub");
+        // the hub recovers: the journal replays and the entry retires on the receipt
+        recovered.store(true,Ordering::SeqCst);
+        while !controller.registry.is_idle() { controller.tick(&snap,false,false).unwrap(); assert!(Instant::now()<deadline,"the replay never completed"); std::thread::sleep(Duration::from_millis(5)); }
+        assert_eq!(finalizes.load(Ordering::SeqCst),1,"the deterministic command id plus the hub receipt: exactly one finalize");
+        assert!(journal::pending(&terminal,cfg.label.as_ref().unwrap(),&cfg.url).unwrap().is_empty(),"the journal replayed after recovery");
+        assert!(!root(&cfg).unwrap().join("launches").join(spec.record().name()).exists(),"the delivered launch WAL is consumed");
+        assert!(root(&cfg).unwrap().join("workers-archive").join(spec.record().name().trim_end_matches(".json")).exists(),"the dead worker's root is retired");
+        drop(controller);drop(ready);let _=std::fs::remove_dir_all(root(&cfg).unwrap());
+    }
+
+    /// BR#24712(b) — a flapping hub never frees the finalization slot for
+    /// spin: the bounded budget parks the entry in Held (ownership retained,
+    /// the durable journal intact for restart/supervisor replay) while the
+    /// admission charge stays discharged — the zombie is already cleared.
+    #[test]
+    fn flapping_journal_delivery_is_bounded_and_never_hot_loops() {
+        let requests=Arc::new(std::sync::atomic::AtomicUsize::new(0));let seen=requests.clone();
+        let hub=Hub::new(move |_| { seen.fetch_add(1,Ordering::SeqCst); None }); // every request 503s, forever
+        let (cfg,ready,snap)=fixture(&hub);
+        let pid=dead_worker_pid();
+        let spec=dead_worker_fixture(&cfg,"flap-reap",pid);
+        let inflight=wait_for_published_pid(&spec,pid);
+        let mut controller=Controller::new(&cfg,&ready,&snap);
+        controller.recovery=Recovery::Ready { next:Instant::now()+Duration::from_secs(300) };
+        controller.admission=Admission::Held { reason:"fixture: this test owns dispatch".into() };
+        controller.next_capacity_probe=Instant::now()+Duration::from_secs(3600);
+        controller.registry.set_delivery_retry_budget(0); // park on the FIRST failed delivery
+        controller.registry.restore_running(spec.owner.clone(),inflight).ok().unwrap();
+        controller.tick(&snap,false,false).unwrap();
+        assert_eq!(controller.registry.counts().running,0,"the zombie cleared despite the flapping hub");
+        assert_eq!(controller.registry.counts().charged,0,"admission stays discharged while delivery flaps");
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while controller.registry.counts().held!=1 { controller.tick(&snap,false,false).unwrap(); assert!(Instant::now()<deadline,"the flapping delivery never parked"); std::thread::sleep(Duration::from_millis(5)); }
+        let held=controller.registry.held();
+        assert!(held.len()==1&&held[0].1.contains("retry budget exhausted after 1 attempts"),"the held reason names the budget: {:?}",held);
+        // parked, never a hot loop: further ticks serve no hub requests and re-run nothing
+        let parked=requests.load(Ordering::SeqCst);
+        for _ in 0..50 { controller.tick(&snap,false,false).unwrap(); }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(requests.load(Ordering::SeqCst),parked,"Held is parked: no hub request, no finalize re-execution");
+        assert!(!controller.registry.is_idle(),"ownership survives the exhausted budget");
+        assert!(terminal_root(&cfg).unwrap().join(spec.record().name()).exists(),"the durable journal replays on restart or supervisor reconcile");
+        drop(controller);drop(ready);let _=std::fs::remove_dir_all(root(&cfg).unwrap());
+    }
+
+    /// BR#24712(d) — idempotent across a gateway restart: once local death is
+    /// proven and the write-ahead record is durable, a fresh controller's
+    /// recovery adopts it as a DELIVERY-ONLY entry (never running, never
+    /// charged) and the replay lands exactly once.
+    #[test]
+    fn restart_after_local_reap_never_resurrects_the_zombie() {
+        let recovered=Arc::new(AtomicBool::new(false));let is_recovered=recovered.clone();
+        let finalizes=Arc::new(std::sync::atomic::AtomicUsize::new(0));let finalize_count=finalizes.clone();
+        let owner_slot=Arc::new(Mutex::new(None::<Ownership>));let owners=owner_slot.clone();
+        let hub=Hub::new(move |request| {
+            if !is_recovered.load(Ordering::SeqCst) { return None; }
+            let command=&request["params"]["arguments"]["command"];
+            let owner=owners.lock().unwrap().clone().expect("owner fixture");
+            match command["kind"].as_str() {
+                Some("receipt") => if finalize_count.load(Ordering::SeqCst)>0 {
+                    Some(json!({"kind":"receipt_found","result":quiesced_release_reply(&owner)}))
+                } else { Some(json!({"kind":"receipt_missing"})) },
+                Some("stopped") => Some(quiesced_release_reply(&owner)),
+                Some("finalize") => { finalize_count.fetch_add(1,Ordering::SeqCst); Some(quiesced_release_reply(&owner)) },
+                other => panic!("unexpected hub command while recovered: {other:?}"),
+            }
+        });
+        let (cfg,ready,snap)=fixture(&hub);
+        let pid=dead_worker_pid();
+        let spec=dead_worker_fixture(&cfg,"restart-reap",pid);
+        *owner_slot.lock().unwrap()=Some(spec.owner.clone());
+        let inflight=wait_for_published_pid(&spec,pid);
+        let mut controller=Controller::new(&cfg,&ready,&snap);
+        controller.recovery=Recovery::Ready { next:Instant::now()+Duration::from_secs(300) };
+        controller.admission=Admission::Held { reason:"fixture: this test owns dispatch".into() };
+        controller.next_capacity_probe=Instant::now()+Duration::from_secs(3600);
+        controller.registry.restore_running(spec.owner.clone(),inflight).ok().unwrap();
+        // the local reap with the hub unreachable, then the "crash"
+        controller.tick(&snap,false,false).unwrap();
+        assert_eq!(controller.registry.counts().running,0);
+        assert_eq!(controller.registry.counts().charged,0);
+        let terminal=terminal_root(&cfg).unwrap();
+        assert!(terminal.join(spec.record().name()).exists(),"the write-ahead record is durable before the restart");
+        drop(controller);
+        std::thread::sleep(Duration::from_millis(300)); // the detached monitor's final 200ms cycle
+        // restart with the hub recovered: recovery adopts the record delivery-only
+        recovered.store(true,Ordering::SeqCst);
+        let mut controller=Controller::new(&cfg,&ready,&snap);
+        controller.admission=Admission::Held { reason:"fixture: this test owns dispatch".into() };
+        controller.next_capacity_probe=Instant::now()+Duration::from_secs(3600);
+        let deadline=Instant::now()+Duration::from_secs(25);
+        loop {
+            controller.tick(&snap,false,false).unwrap();
+            assert_eq!(controller.registry.counts().running,0,"a locally-proven dead worker is never resurrected as running");
+            assert_eq!(controller.registry.counts().charged,0,"delivery-only adoption holds no admission charge");
+            if matches!(controller.recovery,Recovery::Ready { .. })&&controller.registry.is_idle() { break; }
+            assert!(Instant::now()<deadline,"the post-restart replay never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(finalizes.load(Ordering::SeqCst),1,"the restart replayed the journal exactly once");
+        assert!(journal::pending(&terminal,cfg.label.as_ref().unwrap(),&cfg.url).unwrap().is_empty());
+        assert!(root(&cfg).unwrap().join("workers-archive").join(spec.record().name().trim_end_matches(".json")).exists(),"the worker root retired after the replay");
         drop(controller);drop(ready);let _=std::fs::remove_dir_all(root(&cfg).unwrap());
     }
     pub(crate) struct Hub { pub(crate) url: String, stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
@@ -1612,7 +1846,7 @@ pub(crate) mod tests {
         controller.registry.restore_finalization(record.owner.clone(),FinalWork::Journal(record.clone())).ok().unwrap();
         let deadline=Instant::now()+Duration::from_secs(12);
         while reads.load(Ordering::SeqCst)==0 {controller.registry.poll(|_|None);assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(1));}
-        assert_eq!(controller.registry.counts().charged,1,"missing proof cannot release a writer");
+        assert!(!controller.registry.is_idle(),"missing proof cannot release a writer");
         assert_eq!(std::fs::read(terminal.join(record.name())).unwrap(),original);
         *proof.lock().unwrap()=writer_proof_reply(&record.owner);
         while !controller.registry.is_idle() {controller.registry.poll(|_|None);assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(1));}
@@ -1833,12 +2067,15 @@ pub(crate) mod tests {
             assert!(Instant::now()<deadline); std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!controller.registry.is_idle(),"an unchanged claim cannot retire job ownership");
-        assert_eq!(controller.registry.counts().charged,1);
+        assert_eq!(controller.registry.counts().charged,0,"BR#24712 — a delivery-only reservation entry holds no admission charge");
         assert_eq!(cancels.load(Ordering::SeqCst),1);
         assert!(reads.load(Ordering::SeqCst) as u64<=1+started.elapsed().as_secs()/RESERVATION_OBSERVATION_INTERVAL.as_secs(),"a wait must be paced, not a foreground polling storm");
         assert!(matches!(journal::pending(&terminal_root(&cfg).unwrap(),cfg.label.as_ref().unwrap(),&cfg.url).unwrap()[0].disposition,Disposition::Rejected { .. }),"rollback builds must still understand the retained journal");
         released.store(true,Ordering::SeqCst);
-        while controller.registry.counts().charged>0 {
+        // The release receipt (not the charge — BR#24712 split them) retires
+        // the ownership entry: the observation path sees the changed claim
+        // and the entry leaves the registry.
+        while !controller.registry.is_idle() {
             controller.tick(&snap,false,true).unwrap(); assert!(Instant::now()<deadline); std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(controller.registry.counts().charged,0);
@@ -1890,7 +2127,8 @@ pub(crate) mod tests {
         controller.registry.restore_finalization(record.owner.clone(),FinalWork::Journal(record.clone())).ok().unwrap();
         let deadline=Instant::now()+Duration::from_secs(12);
         while reads.load(Ordering::SeqCst)<2 { controller.registry.poll(|_|None); assert!(Instant::now()<deadline); std::thread::sleep(Duration::from_millis(1)); }
-        assert_eq!(controller.registry.counts().charged,1);
+        assert_eq!(controller.registry.counts().charged,0,"BR#24712 — a delivery-only unknown-writer entry holds no admission charge");
+        assert!(!controller.registry.is_idle(),"unknown writer ownership is retained without a release receipt");
         assert!(!controller.controller_ready());
         assert_eq!(std::fs::read(terminal_root(&cfg).unwrap().join(record.name())).unwrap(),before);
         drop(controller);let _=std::fs::remove_dir_all(root(&cfg).unwrap());

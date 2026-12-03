@@ -320,7 +320,10 @@ cannot become human approval.
 
 The gateway prepares and finalizes tasks in bounded independent jobs, so one slow
 launch or checkpoint does not serialize other slots. One local registry tracks
-every reservation, writer, delivery and hold. The hub acknowledges exact
+every reservation, writer, delivery and hold. Admission counts live executors
+and in-flight launches only, never persisted running records, so a dead
+dispatched worker discharges at the kernel death proof in the poll path
+(BR#24712). The hub acknowledges exact
 stopped-writer proof and releases execution capacity before slow checkpoint
 publication; the task remains exclusively finalizing until its result is delivered.
 Backlog bounds prevent unbounded queued finalization. Snapshots distinguish these
@@ -599,7 +602,13 @@ provider's own billing page when the error carried one, and the one action
 for the typed cause: top up confirmed insufficient credit, let an exhausted
 fixed-window quota reset (or raise the plan), or restore a rejected
 credential. Answering records what you did; Bridge verifies the exact route
-and observes a real dispatch succeed before the incident closes. A stale stopping attempt keeps
+and observes a real dispatch succeed before the incident closes. A dead supervisor is
+proven locally and immediately (BR#24712): the controller's poll path checks the
+manifest pid, and kernel ESRCH with no durable result ends the running phase in
+that same tick — the admission charge discharges on the death proof, the terminal
+`interrupted` record is written locally first, and hub journal delivery retries in
+the background on a bounded budget that parks the entry in held rather than
+spinning, so a flapping hub can hold delivery but never the slot. A stale stopping attempt keeps
 its slot charged with a `stopping_writer_proof_pending` audit until the
 original host proves the writer absent — through a writer receipt, the
 original-worker stop proof or the fence-scoped same-UID `/proc` census — and

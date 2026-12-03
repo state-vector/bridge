@@ -128,11 +128,11 @@ mod tests {
             |t: Ticket, _: Arc<AtomicBool>| Prepared::Running { owner: owner(&t), value: t },
             move |o: Ownership, report| { report.released(release(&o)); if o.ticket().task_id == "old" { blocked.wait(); } Finished::Complete });
         assert!(p.admit(ticket("old"), ticket("old")).is_ok());
-        pump(&mut p, |p| p.counts().delivering == 1, |t| Some(owner(t)));
+        pump(&mut p, |p| p.counts().finalizing == 1, |t| Some(owner(t)));
         assert!(!p.is_idle(), "an update must wait for outstanding delivery/effects");
         for n in 0..4 { let t = ticket(&format!("new{n}")); assert!(p.admit(t.clone(), t).is_ok()); }
         pump(&mut p, |p| p.counts().running == 4, |_| None);
-        assert_eq!(p.counts().delivering, 1);
+        assert_eq!(p.counts().finalizing, 1);
         gate.open(); p.drain();
         pump(&mut p, |p| p.is_idle(), |t| Some(owner(t)));
     }
@@ -149,7 +149,12 @@ mod tests {
         pump(&mut p, |p| p.counts().running == 1, |_| None);
         assert_eq!(p.counts().reserved, 1, "next session must wait for the old local owner");
         pump(&mut p, |p| p.counts().held == 1, |t| Some(owner(t)));
-        assert_eq!(p.counts().charged, 2);
+        // BR#24712 — the undelivered result retains OWNERSHIP (the entry and
+        // its writer fence — a second writer for this task is still blocked)
+        // but holds no admission charge: only the still-launching next
+        // session counts against capacity.
+        assert_eq!(p.counts().charged, 1);
+        assert!(p.can_admit(), "a dead executor's undelivered journal must not fence admission");
         assert!(!p.is_idle());
     }
     #[test]
@@ -175,13 +180,67 @@ mod tests {
         assert_eq!(failed.counts().charged, 1);
         assert!(!failed.is_idle());
     }
+    /// BR#24712(c) — admission counts LIVE executors (or in-flight launches),
+    /// never persisted delivery records: a completed/dead executor and a
+    /// re-adopted journal hold ownership but no charge.
+    #[test]
+    fn admission_counts_live_executors_not_persisted_running_records() {
+        let mut p = Pipeline::new(3, 3, 3,
+            |t: Ticket, _: Arc<AtomicBool>| Prepared::Running { owner: owner(&t), value: t },
+            |o: Ownership, report| { report.released(release(&o)); Finished::Complete });
+        for id in ["live-1", "live-2", "dead"] { assert!(p.admit(ticket(id), ticket(id)).is_ok()); }
+        pump(&mut p, |p| p.counts().running == 3, |_| None);
+        assert!(!p.can_admit(), "three live executors fill the capacity");
+        // the dead executor's result is captured (clean or unclean): the
+        // charge discharges at the transition while delivery continues.
+        pump(&mut p, |p| p.counts().running == 2, |r| (r.task_id == "dead").then(|| owner(r)));
+        assert_eq!(p.counts().charged, 2, "only live executors charge admission");
+        assert_eq!(p.counts().delivering + p.counts().finalizing, 1);
+        assert!(p.can_admit());
+        // a re-adopted durable journal is delivery-only: it never re-charges.
+        p.restore_finalization(owner(&ticket("journal")), owner(&ticket("journal"))).ok().unwrap();
+        assert_eq!(p.counts().charged, 2, "a re-adopted journal record holds no charge");
+        // a launching reservation charges like a live executor.
+        assert!(p.admit(ticket("launching"), ticket("launching")).is_ok());
+        assert_eq!(p.counts().reserved, 1);
+        assert_eq!(p.counts().charged, 3);
+        assert!(!p.can_admit(), "2 live + 1 launching fill the live-only capacity");
+    }
+    /// BR#24712(b) — a flapping journal delivery is bounded and paced: the
+    /// retry budget parks the entry in Held (ownership retained, value
+    /// preserved for replay) instead of hot-looping the finalization slot.
+    #[test]
+    fn delivery_retry_budget_is_bounded_and_paced() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let seen = attempts.clone();
+        let mut p = Pipeline::new(1, 1, 1,
+            |t: Ticket, _: Arc<AtomicBool>| Prepared::Running { owner: owner(&t), value: t },
+            move |_: Ownership, _| { seen.fetch_add(1, Ordering::SeqCst); Finished::Retry { value: owner(&ticket("dead")), after: Duration::ZERO } });
+        p.set_delivery_retry_budget(1);
+        assert!(p.admit(ticket("dead"), ticket("dead")).is_ok());
+        pump(&mut p, |p| p.counts().held == 1, |r| Some(owner(r)));
+        assert!(attempts.load(Ordering::SeqCst) <= 2, "budget=1 bounds the finalize executions, got {}", attempts.load(Ordering::SeqCst));
+        assert_eq!(p.counts().charged, 0, "the parked entry never re-charges admission");
+        let held = p.held();
+        assert!(held.len() == 1 && held[0].1.contains("retry budget exhausted"), "held reason names the budget: {:?}", held);
+        // parked, not polled: further polls must not execute the finalizer.
+        let parked = attempts.load(Ordering::SeqCst);
+        for _ in 0..50 { p.poll(|_| None); }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(attempts.load(Ordering::SeqCst), parked, "Held is parked, never a hot loop");
+        assert!(!p.is_idle(), "ownership survives the exhausted budget");
+    }
 }
 impl Ownership {
     pub fn ticket(&self) -> &Ticket { match self { Self::Reservation { ticket } | Self::Attempt { ticket, .. } => ticket } }
 }
 
-/// Only an exact authenticated hub receipt releases a charge. An expired lease,
-/// subprocess exit, local stop request or successful checkpoint does not.
+/// Only an exact authenticated hub receipt releases OWNERSHIP — the registry
+/// entry and its journal-delivery duty. An expired lease, subprocess exit,
+/// local stop request or successful checkpoint does not. BR#24712 surgically
+/// separates the quantity this receipt used to double as: the ADMISSION
+/// CHARGE is live-only (a captured result or kernel-proven executor death
+/// discharges it immediately, never gated on hub reachability), while the
+/// entry itself survives until exactly this receipt arrives.
 pub struct Released(Ownership);
 impl Released {
     pub fn owner(&self) -> &Ownership { &self.0 }
@@ -265,11 +324,29 @@ enum Phase<P, R, F> {
     Reserved(P),
     Preparing(Job<Prepared<R, F>>),
     Running(R),
-    FinalizationQueued { value: F, not_before: Instant },
-    Finalizing { job: Job<Finished<F>>, events: mpsc::Receiver<FinalEvent> },
+    /// BR#24712 — `retries` counts delivery attempts for the bounded retry
+    /// budget; the entry's admission charge is already discharged (the
+    /// executor phase is over), ownership survives until the hub receipt.
+    FinalizationQueued { value: F, not_before: Instant, retries: u32 },
+    Finalizing { job: Job<Finished<F>>, events: mpsc::Receiver<FinalEvent>, retries: u32 },
     Held { value: Option<F>, reason: String },
 }
-struct Entry<P, R, F> { owner: Ownership, charged: bool, cancel: Arc<AtomicBool>, phase: Phase<P, R, F> }
+struct Entry<P, R, F> { owner: Ownership, charged: bool, released: bool, cancel: Arc<AtomicBool>, phase: Phase<P, R, F> }
+
+/// BR#24712 — bounded journal-delivery retry budget. A flapping hub must
+/// never hot-loop a finalization slot: retries escalate (5s → 60s cap) and,
+/// once the budget is spent, the entry parks in `Held` with ownership
+/// retained and the durable terminal journal on disk; the recovery pass and
+/// the supervisor's offline reconcile replay it from there.
+const DELIVERY_RETRY_BUDGET: u32 = 300;
+/// BR#24712 — escalating pace for delivery retries, so a persistently
+/// failing hub is re-polled at a bounded rate instead of every tick.
+fn retry_backoff(retries: u32) -> Duration {
+    match retries {
+        0 | 1 => Duration::ZERO,
+        n => Duration::from_secs(5u64.saturating_mul(1u64 << (n - 2).min(4))).min(Duration::from_secs(60)),
+    }
+}
 
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Counts {
@@ -282,6 +359,8 @@ enum Mode { Open, Draining, Stopping }
 pub struct Pipeline<P, R, F> {
     entries: BTreeMap<Ticket, Entry<P, R, F>>,
     capacity: usize, preparations: usize, finalizations: usize,
+    #[cfg(test)]
+    delivery_retry_budget: u32,
     mode: Mode,
     prepare: Arc<dyn Fn(P, Arc<AtomicBool>) -> Prepared<R, F> + Send + Sync>,
     finalize: Arc<dyn Fn(F, Reporter) -> Finished<F> + Send + Sync>,
@@ -292,9 +371,15 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
         prepare: impl Fn(P, Arc<AtomicBool>) -> Prepared<R, F> + Send + Sync + 'static,
         finalize: impl Fn(F, Reporter) -> Finished<F> + Send + Sync + 'static) -> Self {
         assert!(capacity > 0 && preparations > 0 && finalizations > 0);
-        Self { entries: BTreeMap::new(), capacity, preparations, finalizations, mode: Mode::Open,
+        Self { entries: BTreeMap::new(), capacity, preparations, finalizations,
+            #[cfg(test)]
+            delivery_retry_budget: DELIVERY_RETRY_BUDGET,
+            mode: Mode::Open,
             prepare: Arc::new(prepare), finalize: Arc::new(finalize), faults: vec![] }
     }
+    /// BR#24712 — test seam for the bounded delivery-retry budget.
+    #[cfg(test)]
+    pub(crate) fn set_delivery_retry_budget(&mut self, budget: u32) { self.delivery_retry_budget = budget; }
     pub fn counts(&self) -> Counts {
         let mut n = Counts::default();
         for e in self.entries.values() {
@@ -303,20 +388,26 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
                 Phase::Reserved(_) => n.reserved += 1,
                 Phase::Preparing(_) => n.preparing += 1,
                 Phase::Running(_) => n.running += 1,
-                Phase::FinalizationQueued { .. } | Phase::Finalizing { .. } if e.charged => n.finalizing += 1,
-                Phase::FinalizationQueued { .. } | Phase::Finalizing { .. } => n.delivering += 1,
+                Phase::Finalizing { .. } => n.finalizing += 1,
+                Phase::FinalizationQueued { .. } => n.delivering += 1,
                 Phase::Held { .. } => n.held += 1,
             }
         }
         n
     }
+    /// BR#24712 — admission counts LIVE executors only: a charge exists from
+    /// admission (an in-flight launch) through the running phase, and
+    /// discharges the moment the executor phase is over (result captured or
+    /// kernel-proven death). Persisted delivery-only records never fence
+    /// dispatch — that conflation is what retained dead dispatched workers
+    /// as "running" forever while their hub receipts could not land.
     pub fn can_admit(&self) -> bool {
         self.mode == Mode::Open && self.counts().charged < self.capacity
             && self.entries.len() < self.capacity + self.finalizations
     }
     pub fn admit(&mut self, ticket: Ticket, value: P) -> Result<(), P> {
         if !self.can_admit() || self.entries.contains_key(&ticket) { return Err(value); }
-        self.entries.insert(ticket.clone(), Entry { owner: Ownership::Reservation { ticket }, charged: true,
+        self.entries.insert(ticket.clone(), Entry { owner: Ownership::Reservation { ticket }, charged: true, released: false,
             cancel: Arc::new(AtomicBool::new(false)), phase: Phase::Reserved(value) });
         Ok(())
     }
@@ -325,7 +416,7 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
     pub fn restore_running(&mut self, owner: Ownership, value: R) -> Result<(), R> {
         let ticket = owner.ticket().clone();
         if self.entries.contains_key(&ticket) { return Err(value); }
-        self.entries.insert(ticket, Entry { owner, charged: true, cancel: Arc::new(AtomicBool::new(false)), phase: Phase::Running(value) });
+        self.entries.insert(ticket, Entry { owner, charged: true, released: false, cancel: Arc::new(AtomicBool::new(false)), phase: Phase::Running(value) });
         Ok(())
     }
     /// Controller quiescence is distinct from job completion. Queued/held
@@ -339,11 +430,15 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
             _=>false,
         })
     }
+    /// BR#24712 — a re-adopted journal record is a DELIVERY-ONLY entry: its
+    /// executor phase is already over (the terminal record exists), so it
+    /// holds no admission charge — admission counts live executors only.
+    /// Ownership is still released exclusively by an exact hub receipt.
     pub fn restore_finalization(&mut self, owner: Ownership, value: F) -> Result<(), F> {
         let ticket = owner.ticket().clone();
         if self.entries.contains_key(&ticket) { return Err(value); }
-        self.entries.insert(ticket, Entry { owner, charged: true, cancel: Arc::new(AtomicBool::new(self.mode != Mode::Open)),
-            phase: Phase::FinalizationQueued { value, not_before: Instant::now() } });
+        self.entries.insert(ticket, Entry { owner, charged: false, released: false, cancel: Arc::new(AtomicBool::new(self.mode != Mode::Open)),
+            phase: Phase::FinalizationQueued { value, not_before: Instant::now(), retries: 0 } });
         Ok(())
     }
     pub fn drain(&mut self) {
@@ -367,6 +462,10 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
     }
     pub fn poll(&mut self, mut completed: impl FnMut(&mut R) -> Option<F>) {
         let now = Instant::now();
+        #[cfg(test)]
+        let retry_budget = self.delivery_retry_budget;
+        #[cfg(not(test))]
+        let retry_budget = DELIVERY_RETRY_BUDGET;
         let tickets: Vec<_> = self.entries.keys().cloned().collect();
         for ticket in tickets {
             let mut e = self.entries.remove(&ticket).unwrap();
@@ -374,18 +473,27 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
             e.phase = match e.phase {
                 Phase::Preparing(mut job) => match job.poll() {
                     Some(Ok(Prepared::Running { owner, value })) if owner.ticket() == &ticket => { e.owner = owner; Phase::Running(value) },
-                    Some(Ok(Prepared::Finalize { owner, value })) if owner.ticket() == &ticket => { e.owner = owner; Phase::FinalizationQueued { value, not_before: now } },
+                    // BR#24712 — a preparation that returns Finalize proved no
+                    // executor was launched (e.g. cancelled before independent
+                    // process creation): the launch phase is over, so the
+                    // live-only charge discharges with the same proof.
+                    Some(Ok(Prepared::Finalize { owner, value })) if owner.ticket() == &ticket => { e.owner = owner; e.charged = false; Phase::FinalizationQueued { value, not_before: now, retries: 0 } },
                     Some(Ok(_)) => Phase::Held { value: None, reason: "preparation returned a different task/session; ownership retained".into() },
                     Some(Err(reason)) => Phase::Held { value: None, reason },
                     None => Phase::Preparing(job),
                 },
                 Phase::Running(mut value) => match completed(&mut value) {
-                    Some(value) => Phase::FinalizationQueued { value, not_before: now },
+                    // BR#24712 — the executor phase is over (result captured,
+                    // or a kernel-proven death reaped by the controller
+                    // tick): the admission charge is live-only and discharges
+                    // HERE. Ownership and journal delivery continue below and
+                    // release only on an exact authenticated hub receipt.
+                    Some(value) => { e.charged = false; Phase::FinalizationQueued { value, not_before: now, retries: 0 } },
                     None => Phase::Running(value),
                 },
-                Phase::Finalizing { mut job, events } => {
+                Phase::Finalizing { mut job, events, retries } => {
                     while let Ok(FinalEvent::Released(owner)) = events.try_recv() {
-                        if owner == e.owner { e.charged = false; }
+                        if owner == e.owner { e.charged = false; e.released = true; }
                         else { self.faults.push(format!("{}: stale/foreign release ignored", ticket.task_id)); }
                     }
                     match job.poll() {
@@ -393,15 +501,23 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
                             // The completion and release channels may become
                             // readable together; drain again before deciding.
                             while let Ok(FinalEvent::Released(owner)) = events.try_recv() {
-                                if owner == e.owner { e.charged = false; }
+                                if owner == e.owner { e.charged = false; e.released = true; }
                             }
-                            if !e.charged { keep = false; }
+                            if e.released { keep = false; }
                             Phase::Held { value: None, reason: "finalizer completed without a matching hub release; ownership retained".into() }
                         },
-                        Some(Ok(Finished::Retry { value, after })) => Phase::FinalizationQueued { value, not_before: now + after },
+                        Some(Ok(Finished::Retry { value, after })) => {
+                            // BR#24712 — bounded, paced delivery retries: the
+                            // budget parks the entry in Held (ownership
+                            // retained, durable journal replays on recovery)
+                            // instead of spinning a finalization slot forever.
+                            let retries = retries + 1;
+                            if retries > retry_budget { Phase::Held { value: Some(value), reason: format!("journal delivery retry budget exhausted after {retries} attempts; ownership retained, the durable journal replays on restart or supervisor reconcile (BR#24712)") } }
+                            else { Phase::FinalizationQueued { value, not_before: now + after.max(retry_backoff(retries)), retries } }
+                        },
                         Some(Ok(Finished::Held { value, reason })) => Phase::Held { value: Some(value), reason },
                         Some(Err(reason)) => Phase::Held { value: None, reason },
-                        None => Phase::Finalizing { job, events },
+                        None => Phase::Finalizing { job, events, retries },
                     }
                 },
                 other => other,
@@ -424,9 +540,9 @@ impl<P: Send + 'static, R: Send + 'static, F: Send + 'static> Pipeline<P, R, F> 
                     let work = self.prepare.clone(); let cancel = e.cancel.clone(); preparing += 1;
                     Phase::Preparing(Job::start(move || work(value, cancel)))
                 },
-                Phase::FinalizationQueued { value, not_before } if finalizing < self.finalizations && not_before <= now && !resource_busy => {
+                Phase::FinalizationQueued { value, not_before, retries } if finalizing < self.finalizations && not_before <= now && !resource_busy => {
                     let work = self.finalize.clone(); let (tx, events) = mpsc::channel(); finalizing += 1;
-                    Phase::Finalizing { job: Job::start(move || work(value, Reporter(tx))), events }
+                    Phase::Finalizing { job: Job::start(move || work(value, Reporter(tx))), events, retries }
                 },
                 other => other,
             };

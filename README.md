@@ -458,6 +458,16 @@ the normal transport path; a complete readable census with no match is kernel
 proof the writer is absent and releases the slot with an honest
 result-unavailable outcome. Any unreadable or ambiguous entry keeps the hold —
 lease expiry, time and titles are never quiescence evidence.
+A dispatched worker that left a manifest is reaped even cheaper (BR#24712):
+every controller poll checks the manifest's supervisor pid locally, and a
+kernel ESRCH death proof with no durable result ends the running phase in that
+same tick — no hub RPC, no census crawl, no reattach grace. The admission
+charge discharges on the death proof itself, the terminal `interrupted` record
+(marked `executor process died (unclean)`, exit code unknown) is written
+locally first, and the hub journal delivery retries in the background on a
+bounded escalating budget that parks the entry in held instead of spinning.
+Admission counts live executors and in-flight launches, never persisted
+running records, so a dead worker never starves a slot while delivery retries.
 Releasing a live managed claim atomically marks its attempt stopping and queues
 an interrupt; the runner must stop and preserve work instead of renewing a
 released worker indefinitely. Only its quiescence confirmation frees the slot.
@@ -4958,6 +4968,12 @@ records the result and a truthful `process_group_empty` or Linux
 retaining exclusive `finalizing` task ownership. The runner then finalizes delivery. Local and hub backlog bounds prevent
 unbounded accumulation. Runner snapshots distinguish running, preparing,
 finalizing, delivering and held work; an update waits for every outstanding job.
+A supervisor that died unclean (kill -9, BR#24712) never sends that stopped
+receipt: the controller proves the death locally from the manifest pid, writes
+the terminal `interrupted` record before any hub call, and retries journal
+delivery in the background with bounded pacing; a memory-fenced worker keeps
+its typed MemoryMax cause from the unit's own kernel counters even though the
+in-process fence comparison never ran.
 
 Retries use original command IDs and immutable receipt lookup, including after a
 daemon restart. Full local results are archived after acknowledgment. Launch
