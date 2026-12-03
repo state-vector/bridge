@@ -154,6 +154,21 @@ dispatch turnover cannot starve the aged backlog of its visit budget.
 resource states, retention errors and checkpoint receipts. Offline
 `bridge workspaces reconcile` uses the same owner and controller lock.
 
+Disposal is event-driven now, not poll-driven (BR#24611 §5.2/§5.3): the
+release receipt binds the disposal obligations the same tick the workspace
+exits — the run's unique ignored inputs and `logs/output.jsonl` are copied
+under a 256 MiB whole-file cap into the journal evidence store (git stays
+vetoed; refusals are named in the manifest, written atomically last), the
+ephemeral and cache classes are disposed behind the same reader fence the
+ladder arms run (an open descriptor still vetoes; a dead writer never does),
+and the per-record disposal deadline stamps from the one exit-time
+task-liveness verdict: task open → the full adoptable TTL, task closed or
+superseded by a newer claim → a short grace (`BRIDGE_DISPOSAL_GRACE_MINUTES`,
+60 minutes default), hub unreachable → the conservative window stands. The
+unpublished worktree itself exits through its recorded discard when that
+deadline lapses, with the evidence already in the store; the ladder remains
+the backstop for records that missed their event.
+
 Agents with OS read access on the same host can run
 `bridge workspaces inspect 'BR#123' --file path/to/test.ts`. Bridge uses the
 active managed workspace or a unique local registration. The command shows

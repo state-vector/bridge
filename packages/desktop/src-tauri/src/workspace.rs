@@ -68,6 +68,21 @@ fn worktree_ttl() -> Duration {
         .map(|hours| Duration::from_secs(hours.saturating_mul(3600))).unwrap_or(WORKTREE_TTL)
 }
 
+/// BR#24611 §5.2 — the SUPERSEDE grace. When the exit-time task-liveness
+/// decision finds the task closed, or already claimed by a newer session
+/// (the supersede case), the released source_wip record's per-record
+/// disposal deadline stamps to now+grace instead of now+TTL: a short,
+/// bounded window for a just-bounced rework to still route back, after
+/// which the ladder's orphan pass exits the stale tree through the
+/// recorded discard (BR#22672). A full adoption TTL for a value the hub
+/// already proved stale is the 24h-per-tree pile growth this ADR exists
+/// to end.
+const DISPOSAL_GRACE: Duration = Duration::from_secs(3600);
+fn disposal_grace() -> Duration {
+    std::env::var("BRIDGE_DISPOSAL_GRACE_MINUTES").ok().and_then(|v| v.parse::<u64>().ok())
+        .map(|minutes| Duration::from_secs(minutes.saturating_mul(60))).unwrap_or(DISPOSAL_GRACE)
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all="snake_case")]
 enum CacheAuthority { ExclusiveAllocation, #[default] LegacyDiscovery }
@@ -269,6 +284,10 @@ struct DiscardReceipt {
     reason: String,
     at: u64,
     observed_bytes: u64,
+    /// BR#24611 §5.3 — whether the bounded evidence payload was already
+    /// extracted to the journal store for this record (the store, not the
+    /// tree, is where the unique inputs survive the disposal).
+    evidence_extracted: bool,
     repositories: Vec<RepositoryInventory>,
 }
 #[derive(Serialize)]
@@ -285,6 +304,12 @@ struct RepositoryInventory {
 }
 #[derive(Serialize)]
 struct LocalRef { reference: String, tip: String }
+
+/// BR#24611 §5.3 — the bounded evidence-extraction report the manifest
+/// records: what was copied, and every refusal (the cap law is recorded,
+/// never silent).
+#[derive(Default)]
+struct Extraction { copied_bytes: u64, entries: usize, truncated: bool, truncated_entries: Vec<String> }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -838,11 +863,175 @@ impl Owner {
                 // phase: the ladder's value-fence gate and the discard
                 // receipt both need the task lineage after the owner is gone.
                 record.task_lineage = Some(owner.ticket().clone());
-                self.save(&record)
+                // BR#24611 §5.2 — the release receipt IS the disposal event.
+                // The per-record deadline stamps from the ONE exit-time
+                // task-liveness decision (task status is fresh at exit),
+                // then the phase flip + stamp land durably before anything
+                // else runs.
+                self.stamp_exit_retention(&mut record);
+                self.save(&record)?;
+                // The release effect is durable above; the disposal
+                // obligations run best-effort — a fault is recorded on the
+                // record for the ladder (the orphan sweeper) to heal, and
+                // never unwinds the release itself.
+                if let Err(error) = self.event_disposal(&mut record) {
+                    crate::logging::emit("dispatch", "workspace", &format!("event disposal fault for {id}; ladder heals: {error}"));
+                    record.error = Some(format!("event disposal (BR#24611 §5.2): {error}"));
+                    record.retry_at = now_ms().saturating_add(30_000);
+                    self.save(&record)?;
+                }
+                Ok(())
             },
             Phase::InUse { .. } => Err("workspace release does not match its exact owner".into()),
             _ => Ok(()), // durable retirement is idempotent
         }
+    }
+    /// BR#24611 §5.2 — the ONE exit-time task-liveness decision, run while
+    /// the task status is provably fresh (the same exchange that delivered
+    /// the release receipt just spoke to the hub). The verdict stamps the
+    /// source_wip record's per-record disposal deadline:
+    /// - gone (task closed, or a newer session's claim — the supersede
+    ///   case): now+grace, so the ladder exits the stale tree without
+    ///   holding a full adoption TTL for provably stale value;
+    /// - adoptable (open, routable back to this host): now+TTL, the full
+    ///   adoptable window the ladder's Hold arm parks on — no hub query
+    ///   per pass while the window lives;
+    /// - unknown (hub unreachable): the allocation stamp stands unchanged —
+    ///   the conservative full window; never a licence to destroy.
+    fn stamp_exit_retention(&self, record: &mut Resource) {
+        match self.task_liveness(record) {
+            TaskLiveness::Gone { reason } => {
+                record.disposal_deadline = Some(now_ms().saturating_add(disposal_grace().as_millis() as u64));
+                record.retained_value = Some(format!("exit retention (BR#24611 §5.2): task liveness gone at exit ({reason}); supersede grace stamped"));
+            },
+            TaskLiveness::Adoptable { status } => {
+                record.disposal_deadline = Some(now_ms().saturating_add(worktree_ttl().as_millis() as u64));
+                record.retained_value = Some(format!("exit retention (BR#24611 §5.2): task open ({status}); adoptable window stamped"));
+            },
+            TaskLiveness::Unknown { error } => {
+                record.retained_value = Some(format!("exit retention (BR#24611 §5.2): task liveness unavailable ({error}); conservative window holds"));
+            },
+        }
+    }
+    /// BR#24611 §5.2 — the event-driven disposal obligations, bound to the
+    /// release receipt instead of the ladder's pass visit: (1) extract the
+    /// bounded evidence, then (2) dispose the ephemeral+cache classes. The
+    /// source_wip boundary (the worktree itself) is NOT touched here — its
+    /// retention is the stamped deadline's contract, exited by the ladder
+    /// through the recorded discard. Fences: the release receipt already
+    /// proves the writer stopped (the live-writer fence), so the class
+    /// retirement runs exactly like the Hold arm's — journalled child
+    /// records through the same state machine, no additional fences.
+    fn event_disposal(&self, record: &mut Resource) -> Result<(), String> {
+        self.ensure_exit_evidence(record)?;
+        // The reader fence is the SAME one the ladder's arms run: an open
+        // descriptor under the root (a tail on the log, a straggler shell)
+        // vetoes the class disposal — the fault is recorded and the ladder
+        // heals it on a later pass, never a torn file under a live reader.
+        // Extraction above is read-only and runs before the fence: readers
+        // of a file never cost us its evidence.
+        legacy::no_readers(record.location.root(), self.reader_authority(record)?)?;
+        let mut paths = Vec::new();
+        repositories(&record.location.work(), &mut paths)?;
+        self.retire_disposable_children(record, &paths)?;
+        Ok(())
+    }
+    fn evidence_dir(&self, id: &str) -> PathBuf { self.ledger.join("evidence").join(id) }
+    fn evidence_manifest(&self, id: &str) -> PathBuf { self.evidence_dir(id).join("manifest.json") }
+    /// BR#24611 §5.3 — the extraction proof, BY CONTENT (the same law as
+    /// `reset_proof`): a manifest whose `resource_id` matches the record.
+    /// The manifest is written atomically LAST, so its presence proves the
+    /// payload extraction completed — a crash mid-extraction leaves no
+    /// manifest and the next event or ladder pass re-extracts.
+    fn evidence_proof(&self, record: &Resource) -> bool {
+        fs::read(self.evidence_manifest(&record.id)).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|manifest| manifest["resource_id"] == record.id.as_str())
+    }
+    /// BR#24611 §5.3 — EXTRACT at exit: a bounded, byte-capped copy of the
+    /// unique ignored inputs and the run's logs/output.jsonl into the
+    /// journal evidence store (the journal is the sink; git stays vetoed,
+    /// BR#22656), carrying the BR#22672 discard-receipt inventory as its
+    /// attribution. Idempotent by the manifest proof. The cap is the
+    /// evidence class quota (256 MiB); the WHOLE-FILE law holds — a file
+    /// that does not fit the remaining budget is never partially copied,
+    /// and every refusal is recorded in the manifest (never silent).
+    fn ensure_exit_evidence(&self, record: &Resource) -> Result<(), String> {
+        if self.evidence_proof(record) { return Ok(()); }
+        let cap = Class::Evidence.quota_bytes();
+        let mut budget = cap;
+        let mut report = Extraction::default();
+        let work = record.location.work();
+        let payload = self.evidence_dir(&record.id).join("payload");
+        // Sources: unique ignored inputs per repository …
+        let mut repositories_list = Vec::new();
+        repositories(&work, &mut repositories_list)?;
+        for (index, repository) in repositories_list.iter().enumerate() {
+            let ignored = git(repository, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+            for entry in ignored.split('\0') {
+                if entry.is_empty() || entry == "." || entry == ".." { continue; }
+                let entry = entry.trim_end_matches('/');
+                if disposable(entry.rsplit('/').next().unwrap_or("")) { continue; } // cache by class, never evidence
+                if entry.split('/').any(|part| part.is_empty() || part == "..") { continue; } // never escape the repo layout
+                Self::copy_evidence_entry(&repository.join(entry), &payload.join(format!("repo-{index}")).join(entry), &mut budget, &mut report)?;
+            }
+        }
+        // … and the run's output log (the ephemeral class below dies with it).
+        let output = record.location.root().join("logs/output.jsonl");
+        if output.is_file() {
+            Self::copy_evidence_entry(&output, &payload.join("logs").join("output.jsonl"), &mut budget, &mut report)?;
+        }
+        // The manifest rides the BR#22672 discard-receipt inventory (one
+        // inventory authority): HEADs, subjects, dirty lists, refs, stash,
+        // ignored-evidence attribution. Written atomically last.
+        let receipt = self.discard_receipt(record)?;
+        let manifest = json!({
+            "resource_id": record.id,
+            "task": receipt.task,
+            "session": receipt.session,
+            "at": now_ms(),
+            "cap_bytes": cap,
+            "copied_bytes": report.copied_bytes,
+            "entries_count": report.entries,
+            "truncated": report.truncated,
+            "truncated_entries": report.truncated_entries,
+            "inventory": serde_json::to_value(&receipt).map_err(|e| e.to_string())?,
+        });
+        journal::write_file(&self.evidence_manifest(&record.id), &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?)?;
+        Ok(())
+    }
+    /// One bounded whole-file copy. Refusals (over the remaining budget)
+    /// are recorded, never partial: the cap law is about the copy decision,
+    /// and a truncated store must never hold a torn file.
+    fn copy_evidence_entry(source: &Path, target: &Path, budget: &mut u64, report: &mut Extraction) -> Result<(), String> {
+        let metadata = match fs::symlink_metadata(source) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), // vanished mid-listing
+            Err(e) => return Err(e.to_string()),
+        };
+        if metadata.file_type().is_symlink() { return Ok(()); } // never follow out of the tree
+        if metadata.is_dir() {
+            // `--directory` lists wholly-ignored dirs as `name/`: copy the
+            // tree file-by-file under the same budget and whole-file law.
+            for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?.path();
+                let name = entry.file_name().ok_or("evidence entry without a name")?.to_string_lossy().into_owned();
+                Self::copy_evidence_entry(&entry, &target.join(name), budget, report)?;
+            }
+            return Ok(());
+        }
+        let length = metadata.len();
+        if length > *budget {
+            report.truncated = true;
+            if report.truncated_entries.len() < 50 { report.truncated_entries.push(source.to_string_lossy().into_owned()); }
+            return Ok(());
+        }
+        if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        fs::copy(source, target).map_err(|e| e.to_string())?;
+        *budget = budget.saturating_sub(length);
+        report.copied_bytes = report.copied_bytes.saturating_add(length);
+        report.entries += 1;
+        Ok(())
     }
     pub fn output_path(&self, ticket: &Ticket) -> Result<Option<PathBuf>, String> {
         let id = journal::stable_key(&[&ticket.task_id, &ticket.session]);
@@ -1260,7 +1449,19 @@ impl Owner {
                 record.phase = Phase::LegacyUnproved; self.save(record)?;
                 legacy::prove(self, record)?;
             },
-            Phase::InUse { owner } => { self.recover_release(&owner)?; let ticket = owner.ticket().clone(); record.phase = Phase::Released { owner }; record.last_activity_at = now_ms(); record.retained_value = None; record.task_lineage = Some(ticket); self.save(record)?; },
+            Phase::InUse { owner } => { self.recover_release(&owner)?; let ticket = owner.ticket().clone(); record.phase = Phase::Released { owner }; record.last_activity_at = now_ms(); record.retained_value = None; record.task_lineage = Some(ticket);
+                // BR#24611 §5.2 — this is the ORPHAN path (a record whose
+                // finalize event was lost). The receipt recovered above is
+                // the writer proof; the task's open/closed state is NOT
+                // re-queried here — a ladder pass must not add hub exchanges
+                // per visit. The conservative full window stamps from the
+                // recovery moment; the fresh-verdict contract stays with the
+                // event path's ONE query at the real exit. The class
+                // disposal still runs, so an orphan converges like an
+                // event-released record instead of waiting for a Hold arm.
+                record.disposal_deadline = Some(now_ms().saturating_add(worktree_ttl().as_millis() as u64));
+                self.save(record)?;
+                self.event_disposal(record)?; },
             Phase::LegacyUnproved => { legacy::prove(self, record)?; },
             _ => {},
         }
@@ -1274,6 +1475,13 @@ impl Owner {
         // authority; "reclaim on expiry" means the HOLD ends, never a silent
         // wipe of unique source.
         if let Phase::Released { .. } = &record.phase {
+            // BR#24611 §5.3 — the ladder is the backstop for records that
+            // missed their event: the bounded evidence extraction runs here
+            // (idempotent by the manifest proof) BEFORE any retention exit,
+            // so an orphan record converges to the same end state — the
+            // store holds the payload and a Yield's discard receipt records
+            // what the store already holds.
+            self.ensure_exit_evidence(record)?;
             // BR#22672 (human ruling on BR#22634): the end-state disposition
             // of an expired unpublished worktree is TASK-LIVENESS. While the
             // task is open and can still be routed back to this host — no
@@ -1289,6 +1497,12 @@ impl Owner {
                 Retention::Yield { signal } => match self.task_liveness(record) {
                     TaskLiveness::Adoptable { status } => {
                         record.last_activity_at = now_ms();
+                        // BR#24611 §5.2 — the grace re-stamps the per-record
+                        // deadline to the FULL window: an expired supersede
+                        // window that lands on an adoptable task becomes a
+                        // plain adoptable hold — no hub re-query and no yield
+                        // churn until the window lapses.
+                        record.disposal_deadline = Some(now_ms().saturating_add(worktree_ttl().as_millis() as u64));
                         Retention::Hold { signal: format!("{signal}; task-liveness grace (BR#22672): task open ({status}), still routable to this host") }
                     },
                     TaskLiveness::Gone { reason } => Retention::Yield { signal: format!("{signal}; task-liveness gone: {reason}") },
@@ -1304,7 +1518,10 @@ impl Owner {
                     // (BR#14740 class) still runs this pass, journalled and
                     // byte-counted, while the retirement ladder below stays
                     // fenced. Unique ignored evidence still reports through
-                    // the standard fence error.
+                    // the standard fence error — the exit event's extraction
+                    // (BR#24611 §5.3) already carries the payload into the
+                    // journal store, and the hold-window signal stays the
+                    // tree-state truth the budget pressure acts on.
                     record.retained_value = Some(signal);
                     legacy::no_readers(record.location.root(), self.reader_authority(record)?)?;
                     let mut paths = Vec::new();
@@ -1447,8 +1664,14 @@ impl Owner {
     }
     /// BR#22672 — the affinity clock test shared by retention and the ladder
     /// gate: past the worktree TTL (or never used), the record is expired.
+    /// BR#24611 §5.2 — the per-record `disposal_deadline` is the exit clock
+    /// the event path stamps from the ONE fresh task-liveness decision; a
+    /// past deadline ends retention exactly like TTL expiry (the Adoptable
+    /// grace refresh re-stamps it, so a live hold never re-queries per
+    /// pass). The legacy last-activity leg stands for pre-ledger records.
     fn affinity_expired(record: &Resource) -> bool {
-        record.last_activity_at == 0 || now_ms().saturating_sub(record.last_activity_at) > worktree_ttl().as_millis() as u64
+        let legacy = record.last_activity_at == 0 || now_ms().saturating_sub(record.last_activity_at) > worktree_ttl().as_millis() as u64;
+        legacy || record.disposal_deadline.is_some_and(|deadline| now_ms() > deadline)
     }
     /// BR#22672 — the ladder's value-fence gate. A value fence refused this
     /// tree. If the record is EXPIRED and carries no receipt, the task-liveness
@@ -1481,6 +1704,8 @@ impl Owner {
             },
             TaskLiveness::Adoptable { status } => {
                 record.last_activity_at = now_ms();
+                // BR#24611 §5.2 — same full-window re-stamp as retention's arm.
+                record.disposal_deadline = Some(now_ms().saturating_add(worktree_ttl().as_millis() as u64));
                 record.retained_value = Some(format!("task-liveness grace (BR#22672): task open ({status}), still routable to this host; fence refusal ({refusal})"));
                 Ok(false)
             },
@@ -1658,6 +1883,7 @@ impl Owner {
             reason: record.retained_value.clone().unwrap_or_else(|| "retention ended".into()),
             at: now_ms(),
             observed_bytes: record.observed_bytes,
+            evidence_extracted: self.evidence_proof(record),
             repositories: inventories,
         })
     }

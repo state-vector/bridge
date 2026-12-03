@@ -1863,3 +1863,234 @@ fn a_session_at_its_class_quota_fences_its_own_new_allocation_never_the_pool_br2
     assert!(owner.allocate(&other,None).is_err(),"released class bytes are owed disposal: they hold the session's quota");
     owner.allocate(&ticket("br24613-third"),None).unwrap();
 }
+
+// BR#24611 §5.2/§5.3 (BR#24614) — the release receipt IS the disposal event.
+// The finalize path hands the receipt to Owner::release, which must bind all
+// three obligations BEFORE returning: the bounded evidence extraction (the
+// journal store is the sink), the ephemeral+cache class disposal, and the
+// per-record disposal deadline stamped from the ONE exit-time task-liveness
+// verdict. A release that only flips the phase leaves every obligation to a
+// ladder visit — the poll-bound pile growth this ADR exists to end.
+#[test]
+fn the_release_receipt_is_the_disposal_event_evidence_classes_and_deadline() {
+    let sandbox=Sandbox::new();let mut owner=sandbox.owner();
+    let hub=Hub::new(|request| if request["params"]["name"]=="get_artefact" {
+        Some(json!({"id":"br24614-event","type":"task","status":"todo","meta":{}}))
+    } else { None });
+    owner.cfg.url=hub.url.clone();
+    ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    let t=ticket("br24614-event");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    fs::write(a.work.join(".gitignore"),".quality/\n").unwrap();fs::create_dir_all(a.work.join(".quality")).unwrap();
+    fs::write(a.work.join(".quality/results"),"unique measurement evidence").unwrap();
+    fs::create_dir_all(a.root.join("cache/cargo")).unwrap();
+    fs::write(a.root.join("cache/cargo/object"),vec![7u8;64*1024]).unwrap();
+    fs::create_dir_all(a.root.join("logs")).unwrap();
+    fs::write(a.root.join("logs/output.jsonl"),"{\"turn\":1}\n").unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();let root=a.root.clone();let work=a.work.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    // The event, not a ladder visit, did the work:
+    let record=owner.read(&id).unwrap();
+    // (3) the exit-time liveness verdict stamped the deadline — an open,
+    // unclaimed task is adoptable, so the FULL window applies;
+    let deadline=record.disposal_deadline.expect("the exit event stamps the per-record deadline");
+    assert!(deadline >= now_ms().saturating_add(worktree_ttl().as_millis() as u64).saturating_sub(5000),"adoptable verdict stamps the full window");
+    // (1) the bounded evidence payload is in the journal store — the unique
+    // ignored input AND the run log, which the class disposal is about to
+    // destroy in the tree;
+    let manifest:serde_json::Value=serde_json::from_slice(&fs::read(owner.ledger.join("evidence").join(&id).join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["resource_id"],id.as_str());
+    let payload=owner.ledger.join("evidence").join(&id).join("payload");
+    assert_eq!(fs::read_to_string(payload.join("repo-0/.quality/results")).unwrap(),"unique measurement evidence");
+    assert_eq!(fs::read_to_string(payload.join("logs/output.jsonl")).unwrap(),"{\"turn\":1}\n");
+    // (2) the ephemeral+cache classes are already disposed — no ladder pass
+    // was consulted;
+    assert!(!root.join("cache").exists(),"cache class disposed at the event");
+    assert!(!root.join("logs").exists(),"the run log dies with the ephemeral class; the store holds its copy");
+    // The source_wip boundary is NOT touched by the event: the tree keeps
+    // the ignored input until its stamped deadline ends retention.
+    assert_eq!(fs::read_to_string(work.join(".quality/results")).unwrap(),"unique measurement evidence");
+    // And the subsequent ladder pass holds the tree by policy while naming
+    // the parked input, exactly as before this ADR.
+    owner.reconcile(&[]).unwrap();
+    assert!(root.exists());
+    assert!(owner.read(&id).unwrap().error.unwrap().contains("ignored input"));
+}
+
+// BR#24611 §5.3 — a crash between the durable phase flip and the disposal
+// legs (OOM, SIGKILL, power) leaves a Released record with a PARTIAL
+// evidence payload and NO manifest: the manifest-last proof is absent, so
+// the next event or ladder pass re-extracts from scratch — whole-file law
+// means no torn file is ever trusted — and the class disposal converges
+// through the same journalled state machine. The ladder is the backstop.
+#[test]
+fn a_crash_between_the_journal_write_and_the_disposal_heals_idempotently() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    let t=ticket("br24614-crash");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    fs::write(a.work.join(".gitignore"),".quality/\n").unwrap();fs::create_dir_all(a.work.join(".quality")).unwrap();
+    fs::write(a.work.join(".quality/results"),"unique measurement evidence").unwrap();
+    fs::create_dir_all(a.root.join("cache")).unwrap();fs::write(a.root.join("cache/object"),vec![3u8;32*1024]).unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();let root=a.root.clone();let work=a.work.clone();drop(a);
+    // The crash window, replayed byte-for-byte: the record flip and the
+    // deadline stamp are durable (release()'s save), the extraction began
+    // and tore, the manifest never landed, the class disposal never ran.
+    let mut record=owner.read(&id).unwrap();
+    record.phase=Phase::Released{owner:attempt(&t)};
+    record.last_activity_at=now_ms();record.task_lineage=Some(t.clone());
+    record.disposal_deadline=Some(now_ms().saturating_add(worktree_ttl().as_millis() as u64));
+    owner.save(&record).unwrap();
+    let payload=owner.ledger.join("evidence").join(&id).join("payload");
+    fs::create_dir_all(payload.join("repo-0/.quality")).unwrap();
+    fs::write(payload.join("repo-0/.quality/results"),"unique measurement evi").unwrap(); // torn
+    // The ladder pass heals: re-extraction replaces the torn copy whole, the
+    // manifest lands, the cache class is disposed, the tree stays held.
+    owner.reconcile(&[]).unwrap();
+    assert_eq!(fs::read_to_string(payload.join("repo-0/.quality/results")).unwrap(),"unique measurement evidence","a torn payload is never trusted: re-extracted whole");
+    let manifest:serde_json::Value=serde_json::from_slice(&fs::read(owner.ledger.join("evidence").join(&id).join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["resource_id"],id.as_str());
+    assert_eq!(manifest["truncated"],false);
+    assert!(!root.join("cache").exists(),"the class disposal converges on the healing pass");
+    assert_eq!(fs::read_to_string(work.join(".quality/results")).unwrap(),"unique measurement evidence");
+}
+
+// BR#24611 §5.2 + BR#9843 — the reader fence binds the event disposal: a
+// LIVE process under the root (a straggler shell, a log tail) vetoes the
+// class disposal — the fault is recorded and the ladder heals, never a torn
+// file under a live reader — while a SIGKILLed one (the OOM shape) must NOT
+// hold it: after the kill and the reap, the same disposal converges on the
+// next pass. Real processes, real /proc, real signals.
+#[test]
+fn a_live_writer_holds_the_class_disposal_and_a_sigkilled_one_releases_it() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    let t=ticket("br24614-sigkill");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    // Unpublished WIP makes the tree a source_wip boundary: its exit belongs
+    // to the stamped deadline, so the class-disposal assertions below isolate
+    // exactly the ephemeral class.
+    fs::write(a.work.join("tracked"),"unpublished WIP").unwrap();
+    fs::create_dir_all(a.root.join("cache")).unwrap();fs::write(a.root.join("cache/object"),vec![5u8;48*1024]).unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();let root=a.root.clone();drop(a);
+    let mut straggler=std::process::Command::new("sleep").arg("30").current_dir(&root).spawn().unwrap();
+    owner.release(&released(&attempt(&t))).unwrap();
+    // The release effect itself is durable and never unwinds; the disposal
+    // obligation faulted against the live reader and armed a retry.
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Released { .. }),"the release never unwinds on a disposal fault");
+    assert!(record.error.as_deref().unwrap_or("").contains("event disposal"),"the fault is recorded for the ladder: {:?}",record.error);
+    assert!(record.retry_at>0,"the ladder is armed to heal the fault");
+    assert!(root.join("cache").exists(),"a live reader vetoes the class disposal");
+    // The OOM shape: SIGKILL, reap, retry — the dead writer releases the
+    // fence and the same pass converges.
+    unsafe { libc::kill(straggler.id() as libc::pid_t, libc::SIGKILL); }
+    straggler.wait().unwrap();
+    let mut record=owner.read(&id).unwrap();record.retry_at=0;owner.save(&record).unwrap();
+    owner.reconcile(&[]).unwrap();
+    assert!(!root.join("cache").exists(),"a SIGKILLed writer never holds the class disposal");
+    assert!(root.exists(),"the source_wip boundary still belongs to its stamped deadline");
+}
+
+// BR#9843 consumed by §5.2 — the fence-scoped census the disposal decision
+// trusts: a fully readable same-UID census with zero fence matches is the
+// kernel proof of absence; ANY visibility gap or unparseable fact is a Hold
+// — never a licence to destroy. The verdicts the self-heal release (and
+// through it, this card's event) are bound to.
+#[test]
+fn the_fence_scan_holds_on_unreadable_kernel_facts_and_frees_an_empty_census() {
+    let sandbox=Sandbox::new();
+    let t=ticket("br24614-scan");
+    let target=super::super::writer_scan::ScanTarget::new(&attempt(&t),"token").unwrap();
+    let proc_root=sandbox.0.join("fake-proc");fs::create_dir_all(&proc_root).unwrap();
+    // Empty readable census: proof of absence — the disposal may proceed.
+    let absent=super::super::writer_scan::scan(&proc_root,unsafe { libc::geteuid() },"boot", &target);
+    assert!(matches!(absent,super::super::writer_scan::FenceScan::Absent { .. }),"an empty readable census proves absence");
+    // A same-UID pid whose kernel facts cannot be parsed: Hold. Never
+    // discharge on an unreadable census.
+    let pid_dir=proc_root.join("4242");fs::create_dir_all(&pid_dir).unwrap();
+    fs::write(pid_dir.join("stat"),"garbage").unwrap();
+    let held=super::super::writer_scan::scan(&proc_root,unsafe { libc::geteuid() },"boot", &target);
+    assert!(matches!(&held,super::super::writer_scan::FenceScan::Hold(reason) if reason.contains("unparseable")),"an unparseable census holds");
+}
+
+// BR#24611 §5.2 — SUPERSEDE: the exit-time verdict finds the task claimed by
+// a newer session. The released tree's deadline stamps to now+grace (the
+// short bounded window), NOT the full adoption TTL — a full TTL for value
+// the hub already proved stale is the pile growth this ADR ends. And the
+// stamped deadline is the clock that ends retention: once the grace lapses,
+// the ladder exits the stale tree through the recorded discard WITHOUT the
+// legacy affinity clock ever expiring — with the extracted evidence
+// surviving the removal in the journal store.
+#[test]
+fn a_superseded_session_stamps_the_short_grace_and_exits_without_the_full_ttl() {
+    let sandbox=Sandbox::new();let mut owner=sandbox.owner();
+    let hub=Hub::new(|request| if request["params"]["name"]=="get_artefact" {
+        Some(json!({"id":"br24614-supersede","type":"task","status":"in_progress","meta":{"session":"dispatch-newer"}}))
+    } else { None });
+    owner.cfg.url=hub.url.clone();
+    ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    let t=ticket("br24614-supersede");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    fs::write(a.work.join(".gitignore"),".quality/\n").unwrap();fs::create_dir_all(a.work.join(".quality")).unwrap();
+    fs::write(a.work.join(".quality/results"),"superseded unique evidence").unwrap();
+    fs::write(a.work.join("tracked"),"stale WIP").unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();let root=a.root.clone();let work=a.work.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    let record=owner.read(&id).unwrap();
+    let deadline=record.disposal_deadline.expect("the supersede verdict stamps a deadline");
+    let grace=disposal_grace().as_millis() as u64;
+    assert!(deadline <= now_ms().saturating_add(grace).saturating_add(5000),"supersede stamps the SHORT grace");
+    assert!(deadline < now_ms().saturating_add(worktree_ttl().as_millis() as u64).saturating_sub(60_000),"grace is strictly shorter than the adoptable window");
+    assert!(record.retained_value.as_deref().unwrap_or("").contains("supersede grace"),"the signal names the supersede: {:?}",record.retained_value);
+    // The grace lapses (modelled by advancing the stamp): the ladder exits
+    // the stale tree — the affinity clock (last_activity_at, just stamped
+    // fresh at release) never expired; the per-record deadline drove it.
+    let mut record=owner.read(&id).unwrap();record.disposal_deadline=Some(now_ms()+1);owner.save(&record).unwrap();
+    owner.reconcile(&[]).unwrap();
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Removed { .. }),"the superseded tree exits at its deadline, not at the TTL");
+    assert!(!root.exists());
+    assert!(!work.join(".quality/results").exists());
+    // The bytes survive where the ADR puts them: the journal store holds the
+    // extraction, and the discard receipt records that it does.
+    let payload=owner.ledger.join("evidence").join(&id).join("payload");
+    assert_eq!(fs::read_to_string(payload.join("repo-0/.quality/results")).unwrap(),"superseded unique evidence");
+    let discard:serde_json::Value=serde_json::from_slice(&fs::read(owner.ledger.join("discards").join(format!("{id}.json"))).unwrap()).unwrap();
+    assert_eq!(discard["evidence_extracted"],true,"the discard receipt carries the extraction proof");
+}
+
+// BR#24611 §5.3 — the cap is a WHOLE-FILE law: a file that does not fit the
+// remaining evidence budget is refused whole (never a torn copy), the
+// refusal is recorded in the manifest (never silent), and the refusals do
+// not poison the budget — smaller entries and the run log still land. The
+// oversized file is modelled sparse (set_len): the cap reads sizes, so the
+// test pays no disk.
+#[test]
+fn the_evidence_cap_refuses_whole_files_records_truncation_and_never_tears() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    let t=ticket("br24614-cap");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    fs::write(a.work.join(".gitignore"),".quality/\n").unwrap();fs::create_dir_all(a.work.join(".quality")).unwrap();
+    let huge=fs::File::create(a.work.join(".quality/huge.bin")).unwrap();
+    huge.set_len(Class::Evidence.quota_bytes()+1024).unwrap();drop(huge);
+    fs::write(a.work.join(".quality/small"),"precise").unwrap();
+    fs::create_dir_all(a.root.join("logs")).unwrap();
+    fs::write(a.root.join("logs/output.jsonl"),vec![0u8;1024]).unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    let manifest:serde_json::Value=serde_json::from_slice(&fs::read(owner.ledger.join("evidence").join(&id).join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["cap_bytes"],Class::Evidence.quota_bytes());
+    assert_eq!(manifest["truncated"],true,"the cap refusal is recorded, never silent");
+    let truncated=manifest["truncated_entries"].as_array().unwrap();
+    assert!(truncated.iter().any(|p| p.as_str().unwrap_or("").ends_with(".quality/huge.bin")),"the refused file is named: {truncated:?}");
+    assert_eq!(manifest["entries_count"],2,"the refusals do not poison the budget: small + run log copied");
+    assert_eq!(manifest["copied_bytes"],7+1024);
+    let payload=owner.ledger.join("evidence").join(&id).join("payload");
+    assert!(!payload.join("repo-0/.quality/huge.bin").exists(),"a refusal is never a torn copy");
+    assert_eq!(fs::read_to_string(payload.join("repo-0/.quality/small")).unwrap(),"precise");
+    assert_eq!(fs::read(payload.join("logs/output.jsonl")).unwrap().len(),1024);
+}

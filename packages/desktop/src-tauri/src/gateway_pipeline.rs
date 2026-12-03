@@ -510,6 +510,13 @@ fn retire_proved_writer(cfg: &DispatchConfig, record: &Record, receipt: &WriterR
         journal::write_file(&proof_path, &serde_json::to_vec(&json!({"record":saved,"launch_record":launch,"receipt":receipt})).map_err(|e| e.to_string())?)?;
     }
     writer_release(cfg, &saved)?; // proof and authority rechecked immediately before cleanup
+    // BR#24611 §5.2 — a writer-proof release is a release EVENT: the workspace
+    // allocation exits through the SAME owner contract as finalize (bounded
+    // evidence → ephemeral/cache disposal → stamped deadline), instead of
+    // waiting for a ladder visit. Idempotent; the ladder still heals any
+    // disposal fault the event records.
+    let released = Released::from_writer_receipt(&saved.owner, receipt)?;
+    workspace::Owner::open(cfg)?.release(&released)?;
     if path.exists() && std::fs::read(&path).map_err(|e| e.to_string())? != raw { return Err("Saved result changed during recovery; preserve it".into()); }
     worker_session::retire(cfg, &saved)?; // an actual live worker lock still prevents retirement
     remove_launch(cfg, &saved)?;
@@ -564,6 +571,10 @@ fn reconcile_record(cfg: &DispatchConfig, record: &Record, apply: bool) -> Resul
             if !archive.exists() { journal::write_file(&archive, &original)?; }
             reservation_release(cfg, record)?;
             if std::fs::read(terminal.join(record.name())).map_err(|e| e.to_string())? != original { return Err("Saved reservation changed during reconciliation".into()); }
+            // BR#24611 §5.2 — a reconciled reservation is a release event for
+            // its allocated workspace (an allocation can exist with no launch
+            // ever having happened): same owner contract as finalize.
+            workspace::Owner::open(cfg)?.release(&released)?;
             remove_reservation(cfg, record.ticket())?;
             journal::remove(&terminal, record)?;
         }
