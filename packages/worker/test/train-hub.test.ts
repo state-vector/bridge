@@ -122,6 +122,38 @@ async function queueViaAccept(opts: { repo: string; pr: number; head?: string | 
   return (await queueViaAcceptBoth(opts)).implId;
 }
 
+it("settles a workflow-filename lane using only the proven exact workflow attempt", async () => {
+  const repo = "state-vector/workflow-settle-25261", actor = "gw-workflow-settle-25261";
+  const tip = "a".repeat(40), head = "b".repeat(40);
+  await acquire(repo, actor, { required_workflows: ["deploy-dev.yml"] });
+  const card = await queueViaAccept({ repo, pr: 25261, head });
+  expect((await kbJson("/train.event", { repo, actor, kind: "merged", pr: 25261,
+    task_id: card, head_sha: head, merge_sha: tip })).status).toBe(200);
+
+  const url = `https://github.com/${repo}/actions/runs/47270821193`;
+  const run = { id: 47270821193, run_attempt: 1, name: "Deploy Dev", path: ".github/workflows/deploy-dev.yml",
+    head_sha: tip, status: "completed", conclusion: "success", html_url: url };
+  const checks = [{ id: 2, name: "Cortex Quality Smoke", status: "completed", conclusion: "success" }];
+  const settle = (sha = tip, who = actor) => kbJson("/train.ci", { repo, actor: who, sha, checks });
+  const observe = (runs: unknown[], observed_at = Date.now()) => kbJson("/train.observe_deploy", {
+    repo, actor, observation: { tip_sha: tip, observed_at, runs },
+  });
+  expect((await observe([run])).status).toBe(200);
+  expect((await settle()).body.decided).toBe("pending");
+
+  const successful = { ...run, apply_job_conclusion: "success" };
+  const active = { ...run, run_attempt: 2, status: "in_progress", conclusion: null };
+  expect((await observe([successful, active])).status).toBe(200);
+  expect((await settle()).body.decided).toBe("pending");
+
+  expect((await observe([{ ...successful, run_attempt: 2 }])).status).toBe(200);
+  expect((await settle("c".repeat(40))).status).toBeGreaterThanOrEqual(400);
+  expect((await settle(tip, "unrelated")).status).toBeGreaterThanOrEqual(400);
+  expect((await settle()).body.decided).toBe("landed");
+  expect((await kbJson("/get", { id: card })).body.status).toBe("done");
+  expect((await laneSnap(repo)).currently).toBeNull();
+});
+
 describe("BR#8075 one PR readiness definition", () => {
   it("keeps accepted conflict-free PRs green and counted ready through missing, green, settling, red and stopped main observations", async () => {
     const repo = "state-vector/ready-colours-8075", actor = "gw-colours8075";

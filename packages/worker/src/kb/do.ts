@@ -172,6 +172,7 @@ import {
   reconcileBaseVerdictWithDeployCoverage,
   normalizeBaseStateWithCoverage,
   applyDeployObservation,
+  verifiedWorkflowSettlement,
   latestDeployRunAttempts,
   trainDarkTipAskTitle,
   trainDarkTipAskBrief,
@@ -21184,6 +21185,12 @@ export class KnowledgeHub {
     const phantomRequired: string[] = Array.isArray(meta.lane?.phantom_required)
       ? (meta.lane.phantom_required as unknown[]).map(String)
       : [];
+    const deployBaseState = meta.lane?.queue_facts?.base_state;
+    const deployObservation = DeployObservationSchema.safeParse(meta.lane?.deploy_observation);
+    const verifiedWorkflowUrl = (checks: RequiredRunsVerdict, required: string[]) => verifiedWorkflowSettlement({
+      repo, sha, required, checks, now, baseState: deployBaseState,
+      observation: deployObservation.success ? deployObservation.data : undefined,
+    });
     // BR#5679: when the lane is STOPPED (meta.stop != null) and check-run
     // facts are fed for the stopped sha, evaluate classifyRequiredRuns
     // against the lane's required_workflows. If all required workflows are
@@ -21200,7 +21207,7 @@ export class KnowledgeHub {
         typical_ms: (stopSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000,
         phantom_required: phantomRequired,
       });
-      if (stopV.verdict === "green" && stopChecks.length > 0) {
+      if ((stopV.verdict === "green" && stopChecks.length > 0) || verifiedWorkflowUrl(stopV, stopSpec.required_workflows)) {
         const clearedSha = String(meta.stop.sha ?? sha);
         // BR#25026: consuming the in-flight record assumed the culprit card
         // was bounced at stop time. True for base_red stops, FALSE for the
@@ -21311,15 +21318,16 @@ export class KnowledgeHub {
       });
     }
     const v: RequiredRunsVerdict = classifyRequiredRuns(checks, laneSpec.required_workflows, { merged_at: Number(meta.currently.merged_at ?? now), now, typical_ms: (laneSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000, phantom_required: phantomRequired });
+    const workflowRunUrl = verifiedWorkflowUrl(v, laneSpec.required_workflows);
     const pr = Number(meta.currently.pr);
     const mergeSha = String(meta.currently.merge_sha);
-    if (v.verdict === "green") {
+    if (v.verdict === "green" || workflowRunUrl) {
       // BR#4753: never raw-throw from the green branch — the guard resolves
       // { landed, landed_retry, bounce_gate, bounce_bound } and the bound
       // fires here too after repeated close failures (it used to be
       // reachable only from the pending branch).
       const canary = this.canaryOf(meta.currently?.task_id ?? null, body.canary);
-      return this.landedFlowGuarded(lane, meta, actor, { pr, mergeSha, greenRunUrl: checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null, canary, ...(supersededSettle ? { supersededSettle } : {}) });
+      return this.landedFlowGuarded(lane, meta, actor, { pr, mergeSha, greenRunUrl: workflowRunUrl ?? checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null, canary, ...(supersededSettle ? { supersededSettle } : {}) });
     }
     if (v.verdict === "red") {
       const out = await this.trainEvent({ repo, base, kind: "stopped", pr, merge_sha: mergeSha, failing: v.failing }, actor);

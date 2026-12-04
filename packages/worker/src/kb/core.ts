@@ -5642,6 +5642,41 @@ export function applyDeployObservation(
   return normalized;
 }
 
+/** A filename requirement can be absent from job checks while the exact
+ * required workflow has successfully deployed the merge commit. */
+export function verifiedWorkflowSettlement(input: {
+  repo: string;
+  sha: string;
+  required: string[];
+  checks: RequiredRunsVerdict;
+  baseState: Record<string, unknown> | undefined;
+  observation: DeployObservation | undefined;
+  now: number;
+}): string | null {
+  const { repo, sha, required, checks, baseState, observation, now } = input;
+  const file = soleRequiredWorkflowFile(required);
+  if (!file || checks.verdict !== "pending" || checks.pending.length
+    || checks.missing.length !== 1 || checks.missing[0] !== required[0]) return null;
+  if (!sha || observation?.tip_sha !== sha || baseState?.tip_sha !== sha
+    || now - observation.observed_at > 5 * 60_000) return null;
+
+  // A newer active or failed workflow revokes the previously green receipt.
+  const state = applyDeployObservation(baseState, observation, required);
+  if (state?.verdict !== "green" || state.gate_blocked) return null;
+  const parsed = DeployCoverageStateSchema.safeParse(state.deploy_coverage);
+  if (!parsed.success || parsed.data.phase !== "covered") return null;
+  const coverage = parsed.data;
+  if (coverage.tip_sha !== sha || coverage.covered_by_sha !== sha) return null;
+
+  const run = observation.runs.find(r => r.id === coverage.covered_by_run_id
+    && (r.run_attempt ?? 1) === (coverage.covered_by_run_attempt ?? 1)
+    && r.head_sha === sha && workflowPathMatches(r, file)
+    && r.status === "completed" && r.conclusion === "success"
+    && r.apply_job_conclusion === "success");
+  const url = run ? `https://github.com/${repo}/actions/runs/${run.id}` : null;
+  return url && run?.html_url === url ? url : null;
+}
+
 /** BR#6179 (C) Fast-page deterministic ask title for a dark/uncovered tip past
  *  the grace window — keyed on `(repo, base, tipSha.slice(0, 8))` so at most
  *  ONE ask fires per dark tip SHA. ≤240 chars, ends in "?". */

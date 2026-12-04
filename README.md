@@ -3172,6 +3172,11 @@ Verify duty on a qualified root-fix card (tag + a stamped PR) names the fast
 lane in its body, so the reviewer knows the merge path is pre-cleared before
 they accept.
 
+For a lane with a single workflow filename requirement, a merged batch can
+settle on the fresh verified workflow result for its exact deployed commit.
+The receipt must include a successful apply. A newer in-flight or failed run
+keeps settlement pending or red as appropriate.
+
 ### Structural check and recovery admission (BR#6776)
 
 Checks retain their GitHub source identity: check-run app/suite, or workflow
