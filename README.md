@@ -3156,6 +3156,11 @@ Verify duty on a qualified root-fix card (tag + a stamped PR) names the fast
 lane in its body, so the reviewer knows the merge path is pre-cleared before
 they accept.
 
+For a lane whose sole requirement is a workflow filename, the final landing
+check reads that workflow's runs for the exact base commit. The workflow
+verdict participates in both ordinary merges and priority repairs. An active
+run or incomplete read cannot authorize landing on the starting tip.
+
 ### Structural check and recovery admission (BR#6776)
 
 Checks retain their GitHub source identity: check-run app/suite, or workflow

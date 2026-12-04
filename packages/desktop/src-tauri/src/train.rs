@@ -900,6 +900,30 @@ impl Ctx {
         combined
     }
 
+    fn exact_workflow_runs(&self, repo: &str, file: &str, tip: &str) -> Result<Vec<DeployWorkflowRun>, String> {
+        let url = format!("repos/{repo}/actions/workflows/{file}/runs?head_sha={tip}&per_page=100");
+        let Value::Array(pages) = self.gh_json(&["api", &url, "--paginate", "--slurp"])? else {
+            return Err("GitHub did not return a complete workflow-run list".into());
+        };
+        if pages.is_empty() {
+            return Err("GitHub did not return a workflow-run page".into());
+        }
+        let mut runs = Vec::new();
+        for page in pages {
+            let Some(Value::Array(items)) = page.get("workflow_runs") else {
+                return Err("GitHub returned a malformed workflow-run page".into());
+            };
+            let parsed = parse_deploy_workflow_runs(items);
+            if parsed.len() != items.len()
+                || parsed.iter().any(|run| run.head_sha != tip || !workflow_path_matches(run, file))
+            {
+                return Err("GitHub returned a malformed workflow-run receipt".into());
+            }
+            runs.extend(parsed);
+        }
+        Ok(runs)
+    }
+
     fn pr_commit_rows(&self, repo: &str, n: i64) -> Vec<PrCommit> {
         // Slurp all pages atomically. A malformed or partial reply cannot
         // establish signatures or branch ownership.
@@ -2745,6 +2769,19 @@ fn build_base_state_with_coverage(
 ///    ONCE per `tip_sha` when the tip is uncovered past `DEPLOY_RECONCILE_GRACE_SECS`.
 /// 4. (B) Returns the enriched `base_state` JSON carrying `deploy_coverage`,
 ///    `covered_by`, `coverage_age_secs`, and `cancelled_redundant_runs`.
+fn landing_base_verdict(
+    tip: &str,
+    age: u64,
+    checks: &[MainCheckRun],
+    required: &[String],
+    exact_workflow_runs: Option<&[DeployWorkflowRun]>,
+) -> CheckVerdict {
+    let jobs = classify_base_check_runs(checks, required);
+    let Some(runs) = exact_workflow_runs else { return jobs };
+    let plan = reconcile_deploy_coverage(tip, age, DEPLOY_RECONCILE_GRACE_SECS, &jobs, required, runs, None);
+    reconcile_base_verdict_with_deploy_coverage(&jobs, &plan.coverage, required)
+}
+
 fn reconcile_base_deploy(
     ctx: &mut Ctx,
     lane: &Value,
@@ -4600,16 +4637,31 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
             let mut landing_red = base_class.red.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
             if ctx.base_probe {
                 let (sha, age) = ctx.base_tip_facts(repo, base)?;
-                let checks = ctx.read_check_runs(repo, &sha);
-                let complete = matches!(&checks, CheckRunRead::Complete(_));
-                let runs = checks.into_runs();
-                let mut live = classify_base_check_runs(&runs, &required);
-                if !complete && live.verdict == MainVerdict::Green {
+                // The batch owns only its exact starting tip and the prefix
+                // it landed. A different tip always needs a new scan.
+                if sha != *expected_tip {
+                    ctx.operation_deadline = None;
+                    log(Some(key), "Main changed outside the selected batch; rescan against the new tip");
+                    break 'batch;
+                }
+                let CheckRunRead::Complete(runs) = ctx.read_check_runs(repo, &sha) else {
                     ctx.operation_deadline = None;
                     log(Some(key), "GitHub did not return complete main check evidence; stopping further merges");
                     break 'batch;
-                }
-                exact_own_prefix = complete && pass_merged > 0 && sha == tip_sha;
+                };
+                // Workflow filenames are separate from individual job names.
+                // Reconcile their fresh exact-tip receipt before evaluating
+                // either ordinary green or the reviewed root-fix exception.
+                // This validation is read-only. The next scan owns remedies.
+                let exact_workflow_runs = if let Some(file) = sole_required_workflow_file(&required) {
+                    let mut workflow_runs = ctx.exact_workflow_runs(repo, file, &sha)?;
+                    attach_apply_proof(ctx, repo, &sha, &required, &mut workflow_runs);
+                    Some(workflow_runs)
+                } else {
+                    None
+                };
+                let live = landing_base_verdict(&sha, age, &runs, &required, exact_workflow_runs.as_deref());
+                exact_own_prefix = pass_merged > 0 && sha == tip_sha;
                 // The exact tip we just landed can have no required contexts yet.
                 // Only a complete GitHub read can distinguish that from an outage.
                 // BR#14088: under the settling law the just-landed prefix's
@@ -4623,20 +4675,11 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 let matching_root_fix = cand.root_fix && sha == probed_base_sha && live.verdict == MainVerdict::Red;
                 if live.verdict != MainVerdict::Green && !own_batch_still_running && !matching_root_fix {
                     ctx.operation_deadline = None;
-                    reconcile_base_deploy(ctx, lane, key, repo, base, &sha, age, &mut live, &required, 0)?;
                     if pass_merged > 0 && sha == tip_sha && live.verdict == MainVerdict::Red {
                         ctx.mcp("train_ci", json!({ "repo": repo, "base": base, "sha": sha, "checks": runs }))?;
                         return Ok(());
                     }
                     log(Some(key), "Main has not passed its current checks; stopping further merges");
-                    break 'batch;
-                }
-                // Batch selection belongs to the exact starting tip and any
-                // prefix this executor landed. An unrelated advance needs a new
-                // scan; it does not require rewriting independently green heads.
-                if sha != *expected_tip {
-                    ctx.operation_deadline = None;
-                    log(Some(key), "Main changed outside the selected batch; rescan against the new tip");
                     break 'batch;
                 }
                 landing_red = live.red.iter().map(|r| r.name.clone()).collect();
@@ -6929,6 +6972,49 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::{Read, Write as IoWrite};
     use std::sync::Mutex;
+
+    #[test]
+    fn final_landing_rechecks_the_required_workflow_on_the_exact_base() {
+        // Superpositional #4402: the job list has no entry named deploy-dev.yml.
+        // The priority repair can only be admitted when the final check sees
+        // the same failed workflow as the initial train scan.
+        let tip = "091ef81bb20f39231da0e48262fbc6c919c3b70f";
+        let required = vec!["deploy-dev.yml".to_string()];
+        let checks = vec![MainCheckRun {
+            id: 144_783_611_672,
+            source: crate::train_gate::CheckSource::Unknown,
+            name: "post-deploy / Lodestar Operational Health".into(),
+            status: Some("completed".into()),
+            conclusion: Some("failure".into()),
+            html_url: None,
+        }];
+        let failed = DeployWorkflowRun {
+            id: 47_252_195_871,
+            run_attempt: Some(2),
+            name: "Deploy Dev".into(),
+            path: Some(".github/workflows/deploy-dev.yml".into()),
+            head_sha: tip.into(),
+            status: Some("completed".into()),
+            conclusion: Some("failure".into()),
+            event: Some("workflow_dispatch".into()),
+            html_url: Some("https://github.com/state-vector/superpositional/actions/runs/47252195871".into()),
+            apply_job_conclusion: None,
+        };
+        let fresh = |runs: &[DeployWorkflowRun]| landing_base_verdict(tip, 12_311, &checks, &required, Some(runs));
+        assert_eq!(landing_base_verdict(tip, 12_311, &checks, &required, None).verdict, MainVerdict::Empty);
+        let red = fresh(std::slice::from_ref(&failed));
+        assert_eq!(red.verdict, MainVerdict::Red);
+        assert_eq!(red.red[0].url, failed.html_url.clone().unwrap());
+
+        let without_apply = DeployWorkflowRun { conclusion: Some("success".into()), ..failed.clone() };
+        assert_eq!(fresh(std::slice::from_ref(&without_apply)).verdict, MainVerdict::Settling);
+        let successful = DeployWorkflowRun { apply_job_conclusion: Some("success".into()), ..without_apply };
+        assert_eq!(fresh(std::slice::from_ref(&successful)).verdict, MainVerdict::Green);
+        let active = DeployWorkflowRun { id: failed.id + 1, status: Some("in_progress".into()), conclusion: None, ..failed.clone() };
+        assert_eq!(fresh(&[successful.clone(), active]).verdict, MainVerdict::Settling);
+        let different_head = DeployWorkflowRun { head_sha: "a".repeat(40), ..successful };
+        assert_eq!(fresh(&[different_head]).verdict, MainVerdict::Empty);
+    }
 
     // ---- BR#5376: the batch-stall tracker + merge-method fallback laws ----
 
