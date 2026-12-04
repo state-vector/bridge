@@ -147,6 +147,13 @@ it("settles a workflow-filename lane using only the proven exact workflow attemp
     repo, actor, entries: [], base_state: { verdict, tip_sha: tip, tip_age_secs: 90,
       red: [], unsettled: [], deploy_coverage: { ...coverage, tip_sha: tip, tip_age_secs: 90 } },
   });
+  expect((await facts("settling", { phase: "settling" })).status).toBe(200);
+  expect((await settle()).body.decided).toBe("pending");
+  const earlierRunId = run.id - 1;
+  const earlierRunUrl = `https://github.com/${repo}/actions/runs/${earlierRunId}`;
+  expect((await facts("settling", { phase: "settling", active_run_id: earlierRunId, active_run_url: earlierRunUrl })).status).toBe(200);
+  expect((await laneSnap(repo)).queue_facts.base_state.deploy_coverage).toMatchObject({ phase: "settling", active_run_id: earlierRunId });
+  expect((await settle()).body.decided).toBe("pending");
   expect((await facts("settling", { phase: "settling", active_run_id: run.id, active_run_url: url })).status).toBe(200);
   expect((await laneSnap(repo)).queue_facts.base_state.deploy_coverage.phase).toBe("settling");
   expect((await settle()).body.decided).toBe("pending");

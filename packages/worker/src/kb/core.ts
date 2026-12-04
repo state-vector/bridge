@@ -5617,12 +5617,9 @@ export function applyDeployObservation(
   if (raw.check_observed_at > observation.observed_at && newerCoverage.success && newerCoverage.data.tip_sha === observation.tip_sha) {
     const cov = newerCoverage.data;
     // Fresh exact-tip queue facts can arrive before the workflow observation
-    // for a new attempt. Keep the blocker during that gap.
-    if (requiredFile) {
-      const blockingRun = cov.phase === "settling" ? cov.active_run_id
-        : cov.phase === "failed" ? cov.failing_run_id : null;
-      if (blockingRun != null && blockingRun >= knownRun) return normalizeBaseStateWithCoverage(raw, required);
-    }
+    // for a new attempt. Keep the newer non-covering state while the full
+    // observation catches up. An active retry can reuse an older run ID.
+    if (requiredFile && cov.phase !== "covered") return normalizeBaseStateWithCoverage(raw, required);
     const receipt = cov.phase === "covered" ? cov.covered_by_run_id : cov.phase === "failed" ? cov.failing_run_id : null;
     // A newer, matching terminal receipt supersedes an older observation.
     // This lets an ordinary gateway publish recovery after a watched rerun;
