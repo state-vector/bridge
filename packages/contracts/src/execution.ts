@@ -83,12 +83,32 @@ export function isIdentityProfileResourceFailure(reason: string): boolean {
 export function isStaleGitLockIdentityFailure(reason: string): boolean {
   return reason.includes("could not lock config file") && reason.includes("File exists");
 }
+/** BR#25163 — the resource-held begin refusal: while a gateway sits below
+ * its workspace disk floor the begin gate refuses with the gateway's own
+ * fence text ("gate: gateway readiness before begin: disk headroom: …
+ * bytes free on … below the …-byte floor"). The fence is the designed
+ * fail-closed admission hold — it clears on its own (the reclamation
+ * servo) and a retry changes neither credential nor configuration — but
+ * the refusal carries the "gate:" prefix, so the runner's classifier
+ * stamps it failure_class "prerequisite" and nextExecutorStartBarrier
+ * mints a repair_required barrier that persists long after the disk
+ * crossed back over the floor (observed live 2026-12-04: ready=repair_
+ * required, eligible=0, 73 todo parked, starve watch blind — the barrier
+ * check returns before the resource check, masking a live hold too).
+ * The begin-refusal wrapper plus the fence's byte shape is the evidence:
+ * the bare fence text is already resource-classified by the runner, and
+ * half the shape alone is not the shape. */
+export function isResourceHeldBeginRefusal(reason: string): boolean {
+  return reason.includes("gate: gateway readiness before begin: disk headroom: ")
+    && reason.includes(" bytes free on ") && reason.includes("-byte floor");
+}
 /** The full evidence-bearing set a start barrier may recover from without a
  * changed credential or configuration: transport/scratch resource failures,
- * begin retries, and identity-gated resource refusals. Consumers that must
- * NOT treat a failure as a task prerequisite use this predicate. */
+ * begin retries, identity-gated resource refusals, and resource-held begin
+ * refusals. Consumers that must NOT treat a failure as a task prerequisite
+ * use this predicate. */
 export function isResourceRecoverableStartFailure(reason: string): boolean {
-  return isSigningScratchResourceFailure(reason) || isBeginReadinessRetry(reason) || isIdentityProfileResourceFailure(reason) || isStaleGitLockIdentityFailure(reason);
+  return isSigningScratchResourceFailure(reason) || isBeginReadinessRetry(reason) || isIdentityProfileResourceFailure(reason) || isStaleGitLockIdentityFailure(reason) || isResourceHeldBeginRefusal(reason);
 }
 export function isBeginReadinessRetry(reason: string): boolean {
   // Older hubs used this same rejection for a temporary readiness hold and

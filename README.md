@@ -1863,6 +1863,22 @@ shared checkout keeps its own identity.
   shape on its next readiness pass — identity-gated resource failures that
   change neither credential nor configuration always recover through a
   bounded cooldown, never a new identity fingerprint.
+- **Resource-held begin refusals** (BR#25163): the disk-floor fence is a
+  designed, self-clearing admission hold, so a `begin` refused while the
+  gateway is `resource_held` throws the admission-changed retry shape
+  ("gateway admission changed before begin; retry through the scheduler")
+  — never a dump of the fence text. The 2026-12-04 incident: the begin
+  gate's refusal carried the gateway's verbatim disk-fence reason, the
+  runner classified the `gate:` prefix as a task prerequisite, and the
+  stamped `repair_required` barrier fenced the executor for hours **after
+  the disk crossed back over the floor** (eligible=0, 73 todo parked, the
+  starve watch blind — the barrier check returns before the resource
+  check, masking a live hold too). The loop is closed on both planes: the
+  retry shape is already in the hub's recoverable set, and the hub recovers
+  an existing `repair_required` barrier whose reason carries the
+  begin-refusal + disk-fence shape on its next readiness pass. While the
+  fence genuinely holds, begins still refuse — the class simply stops
+  persisting once the fence clears.
 - **Board surfacing**: Connect nests each gateway's provisioned worker
   agents under it with their identity class, and the pairing screen states
   the class the device declared plus what its runner's dispatches commit

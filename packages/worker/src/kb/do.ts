@@ -10927,7 +10927,17 @@ export class KnowledgeHub {
       }
       const capabilities = ExecutorCapabilitiesSchema.parse({ ...selected, worker: inventory.worker, alternatives: inventory.alternatives, inventory_revision: inventory.inventory_revision });
       const readiness = this.executorReadiness(tokenId, actor, inventory, now);
-      if (readiness.kind === "cooldown" || readiness.kind === "paused" || readiness.kind === "updating" || readiness.kind === "draining") {
+      // BR#25163 — resource_held belongs to the admission-changed retry
+      // class: the disk-floor fence is a designed, self-clearing hold (the
+      // reclamation servo repays it), and a retry changes neither
+      // credential nor configuration. Throwing the generic readiness dump
+      // here minted "gate: gateway readiness before begin: disk headroom…"
+      // reasons that the runner classifies prerequisite → repair_required
+      // barriers that persisted for hours after the fence cleared (live
+      // 2026-12-04: eligible=0, 73 todo parked). The retry shape is already
+      // in the hub-side recoverable set, so even a stale hub message can
+      // never fence the executor permanently.
+      if (readiness.kind === "cooldown" || readiness.kind === "paused" || readiness.kind === "updating" || readiness.kind === "draining" || readiness.kind === "resource_held") {
         throw new Error("gate: gateway admission changed before begin; retry through the scheduler");
       }
       if (readiness.kind !== "ready") throw new Error(`gate: gateway readiness before begin: ${readiness.reason}`);

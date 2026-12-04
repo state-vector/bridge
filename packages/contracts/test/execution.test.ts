@@ -96,6 +96,39 @@ describe("durable execution failure boundaries", () => {
       expect(recoverResourceStartBarrier(barrier, 200)).toBe(barrier);
     }
   });
+  it("recovers the resource-held begin refusal as a bounded resource cooldown, never a permanent prerequisite", () => {
+    // BR#25163 live specimen (2026-12-04): while the gateway sat below its
+    // workspace disk floor the begin gate refused with the gateway's own
+    // fence text; the "gate:" prefix made the runner classify it
+    // prerequisite → repair_required, and the barrier fenced the executor
+    // for hours AFTER the disk crossed back over the floor (eligible=0,
+    // 73 todo parked, starve watch blind). The fence is a designed,
+    // self-clearing admission hold — the wrapper plus the fence's byte
+    // shape is the evidence.
+    const reason = "gate: gateway readiness before begin: disk headroom: 5162160128 bytes free on /home/hermes/bridge-work below the 5368709120-byte floor; workspace reclamation continues";
+    const legacy = { kind: "repair_required", fingerprint: "same-worker/config", failures: 5, reason } as const;
+    const recovered = recoverResourceStartBarrier(legacy, 100);
+    expect(recovered).toMatchObject({ kind: "cooldown", fingerprint: legacy.fingerprint, failures: 1, until_ts: 60_100 });
+    expect(recoverResourceStartBarrier(recovered, 50_000)).toBe(recovered);
+    let repeated = recovered;
+    for (let i = 1; i <= 5; i++) repeated = nextExecutorStartBarrier(repeated, legacy.fingerprint, reason, i * 70_000, "prerequisite");
+    expect(repeated).toMatchObject({ kind: "cooldown", failures: 1 });
+    // The closed list must not widen into arbitrary prose matching: the bare
+    // fence text without the begin-refusal wrapper (a live advertise hold is
+    // resource-classified by the runner already), the wrapper naming a
+    // non-disk readiness cause, and either half of the shape alone all stay
+    // prerequisites.
+    for (const failure of [
+      "disk headroom: 5162160128 bytes free on /home/hermes/bridge-work below the 5368709120-byte floor; workspace reclamation continues",
+      "gate: gateway readiness before begin: Worker credential is missing, revoked or the wrong class",
+      "gate: gateway readiness before begin: disk headroom",
+      "disk headroom: 5162160128 bytes free below the floor",
+    ]) {
+      const barrier = nextExecutorStartBarrier(null, legacy.fingerprint, failure, 100, "prerequisite");
+      expect(barrier.kind).toBe("repair_required");
+      expect(recoverResourceStartBarrier(barrier, 200)).toBe(barrier);
+    }
+  });
   it("bounds unstarted failures across restarts; only changed prerequisites reset their budget", () => {
     const one = nextExecutorStartBarrier(null, "worker/config-one", "begin refused", 100);
     expect(one).toMatchObject({ kind: "cooldown", failures: 1, until_ts: 60_100 });
