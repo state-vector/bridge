@@ -5606,14 +5606,22 @@ export function applyDeployObservation(
   checksObservedAt?: number,
 ): Record<string, unknown> | null | undefined {
   if (!observation || (baseState?.tip_sha && baseState.tip_sha !== observation.tip_sha)) return normalizeBaseStateWithCoverage(baseState, required);
+  const requiredFile = soleRequiredWorkflowFile(required);
+  const evidenceAt = Number(baseState?.check_observed_at ?? 0);
+  const receivedAt = requiredFile ? observation.hub_received_at : undefined;
   const raw: Record<string, unknown> & { check_observed_at: number } = { ...(baseState ?? { verdict: "empty", red: [], unsettled: [] }),
-    check_observed_at: checksObservedAt ?? Number(baseState?.check_observed_at ?? 0) };
-  const matchingRuns = observation.runs.filter(r => r.head_sha === observation.tip_sha);
+    check_observed_at: receivedAt ? evidenceAt : checksObservedAt ?? evidenceAt };
+  const matchingRuns = observation.runs.filter(r => r.head_sha === observation.tip_sha
+    && (!requiredFile || workflowPathMatches(r, requiredFile)));
   const knownRun = Math.max(...matchingRuns.map(r => r.id));
   const knownAttempt = Math.max(1, ...matchingRuns.filter(r => r.id === knownRun).map(r => r.run_attempt ?? 1));
   const newerCoverage = DeployCoverageStateSchema.safeParse(raw.deploy_coverage);
-  if (raw.check_observed_at > observation.observed_at && newerCoverage.success && newerCoverage.data.tip_sha === observation.tip_sha) {
+  if (raw.check_observed_at > (receivedAt ?? observation.observed_at) && newerCoverage.success && newerCoverage.data.tip_sha === observation.tip_sha) {
     const cov = newerCoverage.data;
+    // Fresh exact-tip queue facts can arrive before the workflow observation
+    // for a new attempt. Keep the newer non-covering state while the full
+    // observation catches up. An active retry can reuse an older run ID.
+    if (requiredFile && cov.phase !== "covered") return normalizeBaseStateWithCoverage(raw, required);
     const receipt = cov.phase === "covered" ? cov.covered_by_run_id : cov.phase === "failed" ? cov.failing_run_id : null;
     // A newer, matching terminal receipt supersedes an older observation.
     // This lets an ordinary gateway publish recovery after a watched rerun;
@@ -5640,6 +5648,56 @@ export function applyDeployObservation(
     if (failures.length) return { ...normalized, red: failures };
   }
   return normalized;
+}
+
+/** A filename requirement can be absent from job checks while the exact
+ * required workflow has successfully deployed the merge commit. */
+export function verifiedWorkflowSettlement(input: {
+  repo: string;
+  sha: string;
+  required: string[];
+  checks: RequiredRunsVerdict;
+  baseState: Record<string, unknown> | undefined;
+  observation: DeployObservation | undefined;
+  now: number;
+}): string | null {
+  const { repo, sha, required, checks, baseState, observation, now } = input;
+  const file = soleRequiredWorkflowFile(required);
+  if (!file || checks.verdict !== "pending" || checks.pending.length
+    || checks.missing.length !== 1 || checks.missing[0] !== required[0]) return null;
+  if (!sha || observation?.tip_sha !== sha || !observation.hub_received_at || baseState?.tip_sha !== sha
+    || now - observation.observed_at > 5 * 60_000) return null;
+
+  // A newer active or failed workflow revokes the previously green receipt.
+  const state = applyDeployObservation(baseState, observation, required);
+  if (state?.verdict !== "green" || state.gate_blocked) return null;
+  const parsed = DeployCoverageStateSchema.safeParse(state.deploy_coverage);
+  if (!parsed.success || parsed.data.phase !== "covered") return null;
+  const coverage = parsed.data;
+  if (coverage.tip_sha !== sha || coverage.covered_by_sha !== sha) return null;
+
+  // An aggregate coverage stamp can be fresher than the retained list of
+  // runs. The list itself must agree on the covering attempt, including
+  // older-ID retries that are still active.
+  const observedCoverage = reconcileDeployCoverage({
+    tipSha: sha, tipAgeSecs: coverage.tip_age_secs, required, workflowRuns: observation.runs,
+    baseVerdict: { verdict: "empty", red: [], green: 0, settling: [], unsettled: [] },
+  }).coverage;
+  if (observedCoverage.phase !== "covered" || observedCoverage.covered_by_run_id !== coverage.covered_by_run_id
+    || (observedCoverage.covered_by_run_attempt ?? 1) !== (coverage.covered_by_run_attempt ?? 1)) return null;
+
+  const run = observation.runs.find(r => r.id === coverage.covered_by_run_id
+    && (r.run_attempt ?? 1) === (coverage.covered_by_run_attempt ?? 1)
+    && r.head_sha === sha && workflowPathMatches(r, file)
+    && r.status === "completed" && r.conclusion === "success"
+    && r.apply_job_conclusion === "success");
+  const url = run ? `https://github.com/${repo}/actions/runs/${run.id}` : null;
+  return url && run?.html_url === url ? url : null;
+}
+
+export function nextDeployEvidenceAt(now: number, ...prior: unknown[]): number {
+  const stamps = prior.filter((value): value is number => typeof value === "number" && Number.isSafeInteger(value));
+  return Math.max(now, ...stamps.map(stamp => stamp + 1));
 }
 
 /** BR#6179 (C) Fast-page deterministic ask title for a dark/uncovered tip past

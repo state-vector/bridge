@@ -172,6 +172,8 @@ import {
   reconcileBaseVerdictWithDeployCoverage,
   normalizeBaseStateWithCoverage,
   applyDeployObservation,
+  verifiedWorkflowSettlement,
+  nextDeployEvidenceAt,
   latestDeployRunAttempts,
   trainDarkTipAskTitle,
   trainDarkTipAskBrief,
@@ -18250,12 +18252,15 @@ export class KnowledgeHub {
     const repo = String(input.repo ?? "");
     if (!isValidGitHubRepo(repo)) throw new Error("deployment observation requires a valid repository");
     const base = String(input.base ?? "main");
-    const observation = DeployObservationSchema.parse(input.observation);
+    const reported = DeployObservationSchema.parse(input.observation);
     const now = Date.now();
-    if (observation.observed_at > now + 30_000 || now - observation.observed_at > 5 * 60_000) throw new Error("deployment observation must be first-hand and within five minutes");
+    if (reported.observed_at > now + 30_000 || now - reported.observed_at > 5 * 60_000) throw new Error("deployment observation must be first-hand and within five minutes");
     const row = this.laneRow(laneKey(repo, base));
     if (!row || row.status === "done" || row.status === "superseded") throw new Error("deployment observation requires an active registered lane");
     const meta = JSON.parse(row.meta ?? "{}");
+    const priorState = meta.lane?.queue_facts?.base_state;
+    const observation = { ...reported, hub_received_at: nextDeployEvidenceAt(now,
+      priorState?.check_observed_at, meta.lane?.deploy_observation?.hub_received_at) };
     const tip = meta.lane?.queue_facts?.base_state?.tip_sha;
     if (tip && tip !== observation.tip_sha) throw new Error("deployment observation does not match the lane's current tip");
     const tipRuns = latestDeployRunAttempts(observation.runs.filter(r => r.head_sha === observation.tip_sha));
@@ -18269,7 +18274,7 @@ export class KnowledgeHub {
     }
     if (Number(meta.lane?.deploy_observation?.observed_at ?? 0) > observation.observed_at) throw new Error("deployment observation superseded by a newer observation");
     const cfg = laneOfMeta(meta);
-    const effective = applyDeployObservation(meta.lane?.queue_facts?.base_state, observation, cfg?.required_workflows ?? []);
+    const effective = applyDeployObservation(priorState, observation, cfg?.required_workflows ?? []);
     meta.lane = { ...meta.lane, deploy_observation: observation,
       queue_facts: { ...(meta.lane?.queue_facts ?? {}), at: now, base_observed_at: observation.observed_at, base_state: effective } };
     this.laneSyncReason(row.id, meta, now);
@@ -21184,6 +21189,12 @@ export class KnowledgeHub {
     const phantomRequired: string[] = Array.isArray(meta.lane?.phantom_required)
       ? (meta.lane.phantom_required as unknown[]).map(String)
       : [];
+    const deployBaseState = meta.lane?.queue_facts?.base_state;
+    const deployObservation = DeployObservationSchema.safeParse(meta.lane?.deploy_observation);
+    const verifiedWorkflowUrl = (checks: RequiredRunsVerdict, required: string[]) => verifiedWorkflowSettlement({
+      repo, sha, required, checks, now, baseState: deployBaseState,
+      observation: deployObservation.success ? deployObservation.data : undefined,
+    });
     // BR#5679: when the lane is STOPPED (meta.stop != null) and check-run
     // facts are fed for the stopped sha, evaluate classifyRequiredRuns
     // against the lane's required_workflows. If all required workflows are
@@ -21200,7 +21211,8 @@ export class KnowledgeHub {
         typical_ms: (stopSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000,
         phantom_required: phantomRequired,
       });
-      if (stopV.verdict === "green" && stopChecks.length > 0) {
+      const leaseWorkflowUrl = meta.lease?.holder === actor ? verifiedWorkflowUrl(stopV, stopSpec.required_workflows) : null;
+      if ((stopV.verdict === "green" && stopChecks.length > 0) || leaseWorkflowUrl) {
         const clearedSha = String(meta.stop.sha ?? sha);
         // BR#25026: consuming the in-flight record assumed the culprit card
         // was bounced at stop time. True for base_red stops, FALSE for the
@@ -21311,15 +21323,16 @@ export class KnowledgeHub {
       });
     }
     const v: RequiredRunsVerdict = classifyRequiredRuns(checks, laneSpec.required_workflows, { merged_at: Number(meta.currently.merged_at ?? now), now, typical_ms: (laneSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000, phantom_required: phantomRequired });
+    const workflowRunUrl = verifiedWorkflowUrl(v, laneSpec.required_workflows);
     const pr = Number(meta.currently.pr);
     const mergeSha = String(meta.currently.merge_sha);
-    if (v.verdict === "green") {
+    if (v.verdict === "green" || workflowRunUrl) {
       // BR#4753: never raw-throw from the green branch — the guard resolves
       // { landed, landed_retry, bounce_gate, bounce_bound } and the bound
       // fires here too after repeated close failures (it used to be
       // reachable only from the pending branch).
       const canary = this.canaryOf(meta.currently?.task_id ?? null, body.canary);
-      return this.landedFlowGuarded(lane, meta, actor, { pr, mergeSha, greenRunUrl: checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null, canary, ...(supersededSettle ? { supersededSettle } : {}) });
+      return this.landedFlowGuarded(lane, meta, actor, { pr, mergeSha, greenRunUrl: workflowRunUrl ?? checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null, canary, ...(supersededSettle ? { supersededSettle } : {}) });
     }
     if (v.verdict === "red") {
       const out = await this.trainEvent({ repo, base, kind: "stopped", pr, merge_sha: mergeSha, failing: v.failing }, actor);
@@ -21739,7 +21752,10 @@ export class KnowledgeHub {
     // guard dedupes the per-tick repeats — same shape as the stopped
     // flow's stop ask).
     const rawBaseState = body.base_state && typeof body.base_state === "object" ? body.base_state : null;
-    const baseState = applyDeployObservation(rawBaseState, meta.lane?.deploy_observation, laneOfMeta(meta)?.required_workflows ?? [], Date.now());
+    const deployObservation = meta.lane?.deploy_observation;
+    const checksAt = nextDeployEvidenceAt(Date.now(), meta.lane?.queue_facts?.base_state?.check_observed_at, deployObservation?.hub_received_at);
+    const baseState = applyDeployObservation(rawBaseState ? { ...rawBaseState, check_observed_at: checksAt } : null,
+      deployObservation, laneOfMeta(meta)?.required_workflows ?? [], checksAt);
     // BR#5376: the ACTIVE batch-stall episode rides the stamp (executor-fed;
     // the next stamp after a landing omits it, which clears the state by
     // itself). The lane renders a loud STALLED reason/banner off it and the
