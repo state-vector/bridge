@@ -173,6 +173,7 @@ import {
   normalizeBaseStateWithCoverage,
   applyDeployObservation,
   verifiedWorkflowSettlement,
+  verifiedWorkflowFailureStop,
   verifiedSupersedingDeployFailure,
   nextDeployEvidenceAt,
   latestDeployRunAttempts,
@@ -21435,6 +21436,17 @@ export class KnowledgeHub {
     }
     const v: RequiredRunsVerdict = classifyRequiredRuns(checks, laneSpec.required_workflows, { merged_at: Number(meta.currently.merged_at ?? now), now, typical_ms: (laneSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000, phantom_required: phantomRequired });
     const workflowRunUrl = verifiedWorkflowUrl(v, laneSpec.required_workflows);
+    // BR#25437: the awaited merge commit itself can carry a verified applied
+    // FAILURE of the sole required workflow that no check-run name exposes
+    // (GitHub names job runs after the workflow display name, never the
+    // file) — the same-tip settle path only recognized the green form. Stop
+    // the line on the exact verified failure now instead of burning the
+    // unknown-CI fail-closed bound on evidence that already settled.
+    const workflowFailure = verifiedWorkflowFailureStop({
+      repo, sha, required: laneSpec.required_workflows, checks: v, now,
+      baseState: deployBaseState,
+      observation: deployObservation.success ? deployObservation.data : undefined,
+    });
     const pr = Number(meta.currently.pr);
     const mergeSha = String(meta.currently.merge_sha);
     if (v.verdict === "green" || workflowRunUrl) {
@@ -21445,8 +21457,12 @@ export class KnowledgeHub {
       const canary = this.canaryOf(meta.currently?.task_id ?? null, body.canary);
       return this.landedFlowGuarded(lane, meta, actor, { pr, mergeSha, greenRunUrl: workflowRunUrl ?? checks.find((c) => laneSpec.required_workflows.includes(c.name ?? ""))?.html_url ?? body.run_url ?? null, canary, ...(supersededSettle ? { supersededSettle } : {}) });
     }
-    if (v.verdict === "red") {
-      const out = await this.trainEvent({ repo, base, kind: "stopped", pr, merge_sha: mergeSha, failing: v.failing }, actor);
+    if (v.verdict === "red" || workflowFailure) {
+      const failing = v.failing.length ? v.failing
+        : [{ name: workflowFailure!.name, conclusion: "failure", url: workflowFailure!.url }];
+      const out = await this.trainEvent({ repo, base, kind: "stopped", pr, merge_sha: mergeSha,
+        reason: `required workflow failed on the merge commit itself — verified applied failure: ${failing[0].name}`,
+        failing }, actor);
       return { ...out, decided: "stopped" };
     }
     // Missing deployment and smoke jobs are pending until they register.
