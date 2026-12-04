@@ -3126,6 +3126,11 @@ checks the same reviewed head, the current batch tip, signatures and CI again.
 
 ### The root-fix fast lane (BR#5190, steering BR#5189)
 
+When an earlier deploy wrapper was cancelled and the current descendant has
+applied but failed its required deployment, the train stops on the current
+commit. The exact root fix can proceed through the stopped lane. The older
+merge keeps its settlement receipt pending until a covering green deployment.
+
 Each failing main head gets a repair card tied to its exact commit. Repeat
 observations reuse the same repair. When a different head fails, the new
 repair starts with its own evidence and the earlier task keeps its progress.

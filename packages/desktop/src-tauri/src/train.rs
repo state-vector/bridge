@@ -867,6 +867,18 @@ impl Ctx {
         Ok((sha.trim().trim_matches('"').to_string(), 0))
     }
 
+    fn workflow_runs_for_sha(&self, repo: &str, sha: &str) -> Option<Vec<DeployWorkflowRun>> {
+        match self.gh_json(&[
+            "api",
+            &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
+            "--jq",
+            "[.workflow_runs[] | {id, run_attempt, name, path, head_sha, event, status, conclusion, html_url}]",
+        ]) {
+            Ok(Value::Array(runs)) => Some(parse_deploy_workflow_runs(&runs)),
+            _ => None,
+        }
+    }
+
     /// BR#6179: Read recent workflow runs on `base` (and on `tip_sha`) for
     /// level-based deploy coverage and redundant-queued-run detection.
     fn workflow_runs(&self, repo: &str, base: &str, tip_sha: &str) -> Vec<DeployWorkflowRun> {
@@ -884,23 +896,8 @@ impl Ctx {
             }
         }
         if !tip_sha.is_empty() {
-            if let Ok(Value::Array(sha_runs)) = self.gh_json(&[
-                "api",
-                &format!("repos/{repo}/actions/runs?head_sha={tip_sha}&per_page=100"),
-                "--jq",
-                "[.workflow_runs[] | {id, run_attempt, name, path, head_sha, event, status, conclusion, html_url}]",
-            ]) {
-                for r in parse_deploy_workflow_runs(&sha_runs) {
-                    if let Some(prior) = combined.iter_mut().find(|x| x.id == r.id) {
-                        // Reruns retain the run ID. An older branch-list
-                        // snapshot must not hide the current exact-tip attempt.
-                        if r.run_attempt >= prior.run_attempt {
-                            *prior = r;
-                        }
-                    } else {
-                        combined.push(r);
-                    }
-                }
+            if let Some(sha_runs) = self.workflow_runs_for_sha(repo, tip_sha) {
+                merge_exact_workflow_runs(&mut combined, sha_runs);
             }
         }
         combined
@@ -1408,6 +1405,19 @@ fn dispatch_check_retry(ctx: &mut Ctx, repo: &str, base: &str, task: &str, head:
     result.map(|_| ())
 }
 
+fn merge_exact_workflow_runs(combined: &mut Vec<DeployWorkflowRun>, exact: impl IntoIterator<Item = DeployWorkflowRun>) {
+    for run in exact {
+        if let Some(prior) = combined.iter_mut().find(|prior| prior.id == run.id) {
+            // Reruns retain the run ID; the exact read wins equal attempts.
+            if run.run_attempt >= prior.run_attempt {
+                *prior = run;
+            }
+        } else {
+            combined.push(run);
+        }
+    }
+}
+
 fn parse_deploy_workflow_runs(wf_runs: &[Value]) -> Vec<DeployWorkflowRun> {
     let mut out = Vec::new();
     for r in wf_runs {
@@ -1492,6 +1502,7 @@ fn attach_apply_proof(
     tip_sha: &str,
     required: &[String],
     runs: &mut [DeployWorkflowRun],
+    for_failed_descendant: bool,
 ) {
     if tip_sha.is_empty() {
         return;
@@ -1504,6 +1515,8 @@ fn attach_apply_proof(
         let needs_proof = match r.conclusion.as_deref() {
             Some("cancelled") => is_deploy_workflow_run(r, required),
             Some("success") => sole_required_workflow_file(required).is_some_and(|file| workflow_path_matches(r, file)),
+            Some("failure") if for_failed_descendant =>
+                sole_required_workflow_file(required).is_some_and(|file| workflow_path_matches(r, file)),
             _ => false,
         };
         if !needs_proof {
@@ -2757,7 +2770,7 @@ fn read_deploy_plan(
 ) -> (DeployReconcilePlan, Vec<DeployWorkflowRun>) {
     let mut wf_runs = ctx.workflow_runs(repo, base, tip_sha);
     // A cancelled run may still have applied the exact commit.
-    attach_apply_proof(ctx, repo, tip_sha, required, &mut wf_runs);
+    attach_apply_proof(ctx, repo, tip_sha, required, &mut wf_runs, false);
     let plan = reconcile_deploy_coverage(
         tip_sha, tip_age_secs, DEPLOY_RECONCILE_GRACE_SECS, base_class, required,
         &wf_runs, already_dispatched,
@@ -2803,9 +2816,25 @@ fn reconcile_base_deploy(
     } else {
         hub_dispatched_at.or_else(|| ctx.auto_deploy_dispatched_shas.get(&auto_key).copied())
     };
-    let (mut plan, wf_runs) = read_deploy_plan(
+    let (mut plan, mut wf_runs) = read_deploy_plan(
         ctx, repo, base, tip_sha, tip_age_secs, base_class, required, already_dispatched,
     );
+    if matches!(plan.coverage, DeployCoverageState::Failed { .. })
+        && sole_required_workflow_file(required).is_some()
+        && root_fix_head_under_stop(lane)
+        && lane.pointer("/currently/phase").and_then(Value::as_str) == Some("awaiting-ci")
+    {
+        if let Some(ancestor) = lane.pointer("/currently/merge_sha").and_then(Value::as_str)
+            .filter(|ancestor| *ancestor != tip_sha)
+        {
+            attach_apply_proof(ctx, repo, tip_sha, required, &mut wf_runs, true);
+            if let Some(ancestor_runs) = ctx.workflow_runs_for_sha(repo, ancestor) {
+                merge_exact_workflow_runs(&mut wf_runs, ancestor_runs.into_iter().filter(|run| run.head_sha == ancestor));
+            } else {
+                wf_runs.retain(|run| run.head_sha != ancestor);
+            }
+        }
+    }
     let mut cancelled_ok: Vec<i64> = Vec::new();
     for &run_id in &plan.cancel_run_ids {
         if !ctx.cancelled_redundant_runs.contains(&run_id) {
@@ -3455,12 +3484,27 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 };
                 let mut live_base_class = classify_base_check_runs(&live_runs, &required);
                 let live_base_state = reconcile_base_deploy(ctx, lane, key, repo, base, &live_base_sha, live_base_age_secs, &mut live_base_class, &required, 0)?;
+                let proven_descendant = live_base_sha != merge_sha && ctx.is_ancestor(&merge_sha, &live_base_sha).unwrap_or(false);
+                if proven_descendant && live_base_class.verdict == MainVerdict::Red
+                    && sole_required_workflow_file(&required).is_some() && root_fix_head_under_stop(lane)
+                {
+                    // Reconciliation published the exact current workflow observations.
+                    // Let the hub prove the cancelled ancestor and stop the current
+                    // red base before the stale batch can hold its root fix again.
+                    let current_ci = ctx.mcp("train_ci", json!({
+                        "repo": repo, "base": base, "sha": live_base_sha, "checks": [],
+                        "descendants_of_merge": [merge_sha, live_base_sha],
+                        "stop_on_applied_descendant_failure": true,
+                    }))?;
+                    if vstr(&current_ci, "decided") == Some("stopped") {
+                        return Ok(());
+                    }
+                }
                 let _ = ctx.mcp("train_queue_facts", json!({ "repo": repo, "base": base, "base_state": live_base_state }));
                 // If merge_sha's own runs are all completed with a cancelled required run
                 // or missing/startup_failure required runs (superseded because a hotfix
                 // live_base_sha was pushed on top of merge_sha), judge the settle from
                 // live_base_sha's runs instead of hanging on merge_sha.
-                let proven_descendant = live_base_sha != merge_sha && ctx.is_ancestor(&merge_sha, &live_base_sha).unwrap_or(false);
                 if settle_from_descendant_ci(proven_descendant, &runs, &required) {
                     runs = live_runs;
                 }
@@ -10520,6 +10564,61 @@ mod tests {
                 assert_eq!(call_args(&calls[1]).pointer("/observation/tip_sha"), Some(&json!(tip)));
             }
         }
+    }
+
+    #[test]
+    fn cancelled_ancestor_hands_applied_red_to_the_hub_before_polling_old_ci() {
+        let ancestor = "a".repeat(40);
+        let tip = "b".repeat(40);
+        let (hub, calls) = mock_hub(vec![ok(json!({})), ok(json!({})),
+            ok(json!({})), ok(json!({ "decided": "stopped" }))]);
+        let mut ctx = test_ctx(&hub);
+        ctx.base_probe = true;
+        let old_sha = ancestor.clone();
+        let tip_sha = tip.clone();
+        ctx.sh_mock = Some(std::sync::Arc::new(move |cmd, args| {
+            if cmd == "git" {
+                assert!(matches!(args[0], "fetch" | "merge-base"));
+                return Some(Ok(String::new()));
+            }
+            assert_eq!(cmd, "gh");
+            let endpoint = args[1];
+            let workflow = |id, sha: &str, conclusion| json!({
+                "id": id, "name": "Deploy Dev", "path": ".github/workflows/deploy-dev.yml",
+                "head_sha": sha, "run_attempt": 1, "status": "completed", "conclusion": conclusion,
+                "html_url": format!("https://github.com/o/r/actions/runs/{id}"),
+            });
+            let output = if endpoint.ends_with("/commits/main") {
+                json!({"sha":tip_sha,"committed_at":crate::logging::iso(now_ms())})
+            } else if endpoint.contains("/check-runs?") {
+                json!([])
+            } else if endpoint.contains("head_sha=") && endpoint.contains(&old_sha) {
+                json!([workflow(200, &old_sha, "cancelled")])
+            } else if endpoint.contains("/actions/runs?") {
+                json!([workflow(201, &tip_sha, "failure")])
+            } else if endpoint.contains("/actions/runs/201/attempts/1/jobs?") {
+                json!({"total_count":1,"jobs":[
+                    {"name":"deploy / Deploy to dev","status":"completed","conclusion":"success"}
+                ]})
+            } else {
+                panic!("unexpected shell action: {cmd} {args:?}");
+            };
+            Some(Ok(output.to_string()))
+        }));
+        let lane = json!({"required_workflows":["deploy-dev.yml"],"currently":
+            {"phase":"awaiting-ci","pr":4416,"merge_sha":ancestor,"task_id":"BR#1"},
+            "queue":[{"id":"BR#2","root_fix":true}]});
+        drive_lane_inner(&mut ctx, &lane, "o/r@main", "o/r", "main", 60_000, 10).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.iter().map(call_name).collect::<Vec<_>>(),
+            ["train_lease", "train_queue_facts", "train_observe_deploy", "train_ci"]);
+        let observed = call_args(&calls[2]).pointer("/observation/runs").unwrap().as_array().unwrap();
+        assert!(observed.iter().any(|run| run["id"] == 201 && run["apply_job_conclusion"] == "success"));
+        assert!(observed.iter().any(|run| run["id"] == 200 && run["conclusion"] == "cancelled"
+            && run.get("apply_job_conclusion").is_none()));
+        assert_eq!(call_args(&calls[3])["sha"], tip);
+        assert_eq!(call_args(&calls[3])["descendants_of_merge"], json!([ancestor, tip]));
+        assert_eq!(call_args(&calls[3])["stop_on_applied_descendant_failure"], true);
     }
 
     #[test]
