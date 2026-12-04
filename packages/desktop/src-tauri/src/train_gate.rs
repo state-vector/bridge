@@ -1975,7 +1975,9 @@ pub fn reconcile_deploy_coverage(
     let last_green_run_id = newest_green.map(|r| r.id);
 
     // (D) Redundant queued runs per head_sha:
-    // Preserve first-seen SHA order from `deploy_runs` (already sorted by id desc).
+    // Same-head coverage only makes first-attempt push runs redundant.
+    // An explicit dispatch can request stronger verification, and a retry
+    // can resume jobs an earlier execution never completed.
     let mut by_sha: Vec<(String, Vec<&DeployWorkflowRun>)> = Vec::new();
     for r in &deploy_runs {
         let sha = r.head_sha.trim();
@@ -1996,7 +1998,9 @@ pub fn reconcile_deploy_coverage(
         });
         let queued: Vec<&&DeployWorkflowRun> = list
             .iter()
-            .filter(|r| is_queued_workflow_status(r.status.as_deref()))
+            .filter(|r| is_queued_workflow_status(r.status.as_deref())
+                && r.event.as_deref() == Some("push")
+                && r.run_attempt == Some(1))
             .collect();
         if has_active_or_green {
             for q in queued {
@@ -4584,6 +4588,31 @@ mod tests {
             plan_settling.coverage,
             DeployCoverageState::Settling { active_run_id: Some(41798951196), .. }
         ));
+
+        // A same-SHA success does not cover an explicit request for fresh
+        // smoke, a later attempt, or a run whose intent was not observed.
+        let mut green = wf_runs_redundant[0].clone();
+        green.status = Some("completed".into());
+        green.conclusion = Some("success".into());
+        for (event, attempt) in [
+            (Some("workflow_dispatch"), Some(1)),
+            (Some("push"), Some(2)),
+            (Some("push"), None),
+            (None, Some(1)),
+        ] {
+            let mut deliberate = wf_runs_redundant[1].clone();
+            deliberate.id = 47248908687;
+            deliberate.event = event.map(str::to_owned);
+            deliberate.run_attempt = attempt;
+            let plan = reconcile_deploy_coverage(
+                prev_green_tip, 30, DEPLOY_RECONCILE_GRACE_SECS,
+                &unsettled_verdict, &required, &[green.clone(), deliberate], None,
+            );
+            assert!(plan.cancel_run_ids.is_empty());
+            assert!(matches!(plan.coverage, DeployCoverageState::Settling {
+                active_run_id: Some(47248908687), ..
+            }));
+        }
 
         // 5b. Stage-1 Spot build (exact 20b508b328 PR #2899 incident, BR#6389):
         //     `check_runs` has only `deploy / Prepare deploy to dev (build on spot)` (0 of 4 required runs),
