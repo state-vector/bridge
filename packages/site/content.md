@@ -169,6 +169,20 @@ unpublished worktree itself exits through its recorded discard when that
 deadline lapses, with the evidence already in the store; the ladder remains
 the backstop for records that missed their event.
 
+Adoption re-creates the ephemeral class (BR#25199): the disposal above strips
+`tmp/` and `logs/` from a Released record, and `adopt()` used to re-key the
+record on the `work/.git` check alone — so every repeat-card generation
+adopted a workspace whose `logs/` was gone, and the 1s status publisher's
+first `logs/output.jsonl` write died ENOENT (`OpenOptions.create(true)`
+creates the file, never its parent directories): `status_io_failed` inside
+the startup-interrupt window cancelled the session (`acp_startup_interrupt`),
+the scheduler re-reserved the same workspace, and the card died again ~7s
+later — a self-sustaining churn storm. `adopt()` now re-creates `tmp/` and
+`logs/` exactly like allocation before the allocation returns, and the status
+writer degrades instead of dying: the persist re-creates the parent directory,
+a failed line stays pending for the next 1s tick, and only three consecutive
+failures stop the writer — bookkeeping IO no longer kills a healthy writer.
+
 Agents with OS read access on the same host can run
 `bridge workspaces inspect 'BR#123' --file path/to/test.ts`. Bridge uses the
 active managed workspace or a unique local registration. The command shows
@@ -645,7 +659,18 @@ dead-at-launch corpse is budget-exempt, strategy-less, operation-free and
 already quiesced, so the hold's own card shape was invisible to every other
 candidate arm and the escalation parked with no spawn owner; the accepted
 diagnosis stamp also resets the cadence counter, so the post-diagnosis probe
-restarts the backoff ladder instead of re-tripping per blip). A provider account that blocks dispatch is a typed incident
+restarts the backoff ladder instead of re-tripping per blip). The per-card
+exemption stays per-card (BR#25199): a storm — ≥6 interrupt corpses across ≥3
+distinct cards in 15m — is host-level evidence that rides the fleet circuit as
+its own trigger (claim pauses + one class alarm naming the storm; the rolling
+window survives the trip so the probe re-trips on live evidence) and surfaces
+on its own `startup_blip_storm` stats key before it trips; and the accepted
+`startup_reconcile` stamp is receipt-gated — it stamps only once a young
+signalling launch exists on the attempt's host (the sweep's own first-signal
+law, fail-closed), because the stamp is exactly "admissible for fresh
+dispatch": without the receipt the acceptance defers and the sweep's self-heal
+completes it on a later pass, so dispatch never re-arms into the same broken
+workspace. A provider account that blocks dispatch is a typed incident
 (BR#8821): only the adapter's typed discriminators classify (a generic 429
 or no-deployment text never becomes "buy credits" advice), the failure never
 charges the task's retry budget, and the route is held under the distinct
