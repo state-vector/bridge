@@ -4660,7 +4660,7 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 } else {
                     None
                 };
-                let live = landing_base_verdict(&sha, age, &runs, &required, exact_workflow_runs.as_deref());
+                let mut live = landing_base_verdict(&sha, age, &runs, &required, exact_workflow_runs.as_deref());
                 exact_own_prefix = pass_merged > 0 && sha == tip_sha;
                 // The exact tip we just landed can have no required contexts yet.
                 // Only a complete GitHub read can distinguish that from an outage.
@@ -4675,6 +4675,11 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 let matching_root_fix = cand.root_fix && sha == probed_base_sha && live.verdict == MainVerdict::Red;
                 if live.verdict != MainVerdict::Green && !own_batch_still_running && !matching_root_fix {
                     ctx.operation_deadline = None;
+                    if exact_workflow_runs.is_none() {
+                        // Keep the existing observation/recovery handoff for
+                        // lanes configured with job names.
+                        reconcile_base_deploy(ctx, lane, key, repo, base, &sha, age, &mut live, &required, 0)?;
+                    }
                     if pass_merged > 0 && sha == tip_sha && live.verdict == MainVerdict::Red {
                         ctx.mcp("train_ci", json!({ "repo": repo, "base": base, "sha": sha, "checks": runs }))?;
                         return Ok(());
