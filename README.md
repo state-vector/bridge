@@ -3226,6 +3226,26 @@ reconcile deploy coverage as a closed 6-state machine (`DeployCoverageState`:
   concurrency group, the executor cancels the redundant queued run (`gh run
   cancel <id>`, audited as `train:redundant_runs_cancelled`), saving ~15m of
   extra line hold per occurrence.
+- **E. Apply-phase proof — a cancelled-after-apply run is NOT a redeploy
+  trigger (BR#25129)**: GitHub's run conclusion is run-level, so a deploy that
+  landed and then lost a trailing job to an external cancellation reads
+  `completed/cancelled` — the old dark-tip arm read that as an uncovered tip
+  and auto-dispatched a FRESH workflow, a second apply of an
+  already-applied commit (live receipts: run 47236568342 applied
+  091ef81bb at 01:11:31Z, was cancelled at 01:17:58Z, and dispatch
+  47242502743 re-applied the same SHA 105s later). Now the executor attaches
+  `apply_job_conclusion` to each cancelled deploy run on the tip by reading
+  the run's job list once (process-lifetime cached; a completed run's jobs
+  are immutable): if the stage-mutation job (`deploy / Deploy to dev` — the
+  dry-run twin never counts) succeeded, the tip is apply-PROVEN. The
+  reconciler then substitutes the narrow same-run remedy for the fresh
+  dispatch — `gh run rerun <id> --failed` re-runs only the cancelled/
+  failed jobs of the SAME run (the success apply job is not re-run, so the
+  applied stage is retained) at most once per run id, mirrored in
+  `core.ts` and the contracts `DeployObservationSchema`. Fail-closed: proof
+  absent ⇒ the fresh-dispatch remedy stands (a genuinely uncovered tip);
+  proof never redeems a RED run (Failed verdicts keep their smoke teeth);
+  and the remedy never fires while any run is in flight on the tip.
 
 - **The banner (BR#4849)**: a red main is the loudest thing on the Top view — the merge
   trains panel opens with a red STOP-THE-LINE banner per red lane answering the two

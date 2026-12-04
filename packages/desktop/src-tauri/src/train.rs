@@ -330,6 +330,13 @@ struct Ctx {
     auto_deploy_dispatched_shas: std::collections::HashMap<String, u64>,
     /// BR#6179: Redundant queued workflow run IDs already cancelled this process lifetime.
     cancelled_redundant_runs: std::collections::HashSet<i64>,
+    /// BR#25129: Deploy workflow run IDs whose cancelled-run apply-phase proof
+    /// (apply-job conclusion) has already been fetched this process lifetime —
+    /// a completed run's jobs are immutable, so one fetch per run id.
+    apply_proof_fetched_runs: std::collections::HashSet<i64>,
+    /// BR#25129: Deploy workflow run IDs already narrow-re-run (`gh run rerun
+    /// <id> --failed`) this process lifetime — one same-run retry per run.
+    rerun_failed_runs: std::collections::HashSet<i64>,
     #[cfg(test)]
     sh_mock: Option<std::sync::Arc<dyn Fn(&str, &[&str]) -> Option<Result<String, String>> + Send + Sync>>,
     // ---- token-rot visibility (BR#4754) ----
@@ -472,6 +479,8 @@ impl Ctx {
             auto_rerun_shas: std::collections::HashSet::new(),
             auto_deploy_dispatched_shas: std::collections::HashMap::new(),
             cancelled_redundant_runs: std::collections::HashSet::new(),
+            apply_proof_fetched_runs: std::collections::HashSet::new(),
+            rerun_failed_runs: std::collections::HashSet::new(),
             #[cfg(test)]
             sh_mock: None,
             last_lane_card: None,
@@ -1412,9 +1421,76 @@ fn parse_deploy_workflow_runs(wf_runs: &[Value]) -> Vec<DeployWorkflowRun> {
             status: r.get("status").and_then(|v| v.as_str()).map(String::from),
             conclusion: r.get("conclusion").and_then(|v| v.as_str()).map(String::from),
             html_url: r.get("html_url").and_then(|v| v.as_str()).map(String::from),
+            apply_job_conclusion: None,
         });
     }
     out
+}
+
+/// BR#25129: the deploy workflow's actual stage-mutation job — the job whose
+/// success proves the apply landed (e.g. `deploy / Deploy to dev`, the
+/// reusable `deploy.yml` apply). The dry-run twin ("deploy / Dry-run deploy
+/// (no mutation)") never mutates and never counts as proof.
+fn is_apply_job_name(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    n.starts_with("deploy /") && !n.contains("dry-run") && !n.contains("no mutation")
+}
+
+/// BR#25129: attach apply-phase proof to CANCELLED deploy workflow runs on the
+/// tip by reading each run's job list once per process lifetime (a completed
+/// run's jobs are immutable). This is the exact receipt the reconcile needs to
+/// distinguish "cancelled after the apply succeeded" from "cancelled before or
+/// during the apply" — the missing proof that made the reconciler re-dispatch
+/// a fresh (second) apply of an already-applied commit.
+fn attach_apply_proof(
+    ctx: &mut Ctx,
+    repo: &str,
+    tip_sha: &str,
+    runs: &mut [DeployWorkflowRun],
+) {
+    if tip_sha.is_empty() {
+        return;
+    }
+    for r in runs.iter_mut() {
+        if r.head_sha != tip_sha
+            || r.apply_job_conclusion.is_some()
+            || r.status.as_deref().map(|s| !s.eq_ignore_ascii_case("completed")).unwrap_or(true)
+            || !r.conclusion.as_deref().map(|c| c.eq_ignore_ascii_case("cancelled")).unwrap_or(false)
+            || ctx.apply_proof_fetched_runs.contains(&r.id)
+        {
+            continue;
+        }
+        ctx.apply_proof_fetched_runs.insert(r.id);
+        let run_id = r.id;
+        let jobs = ctx.gh_json(&[
+            "api",
+            &format!("repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"),
+            "--jq",
+            "[.jobs[] | {name: .name, conclusion: .conclusion}]",
+        ]);
+        let Ok(Value::Array(job_rows)) = jobs else {
+            log(
+                None,
+                &format!("deploy reconcile (R): apply-proof fetch failed for cancelled run #{run_id} (BR#25129)"),
+            );
+            continue;
+        };
+        let proof = job_rows
+            .iter()
+            .find(|j| {
+                j.get("name").and_then(|v| v.as_str()).map(is_apply_job_name).unwrap_or(false)
+                    && j.get("conclusion").and_then(|v| v.as_str()) == Some("success")
+            })
+            .and_then(|j| j.get("conclusion").and_then(|v| v.as_str()))
+            .map(String::from);
+        if proof.is_some() {
+            log(
+                None,
+                &format!("deploy reconcile (R): cancelled run #{run_id} on tip {} carries apply-phase proof (apply job success) — BR#25129", &tip_sha[..tip_sha.len().min(8)]),
+            );
+        }
+        r.apply_job_conclusion = proof;
+    }
 }
 
 /// BR#4694 (L4.3): is this card the train canary's synthetic fixture?
@@ -2589,6 +2665,7 @@ fn build_base_state_with_coverage(
     pass_merged: u32,
     plan: Option<&DeployReconcilePlan>,
     cancelled_runs: &[i64],
+    rerun_done: Option<i64>,
 ) -> Value {
     let reconciled_class = match plan {
         Some(p) => reconcile_base_verdict_with_deploy_coverage(base_class, &p.coverage, required),
@@ -2617,6 +2694,12 @@ fn build_base_state_with_coverage(
             }
             if !cancelled_runs.is_empty() {
                 obj.insert("cancelled_redundant_runs".into(), json!(cancelled_runs));
+            }
+            // BR#25129: the narrow same-run remedy receipt — stamped only for
+            // a rerun this walk ACTUALLY fired (`gh run rerun --failed`
+            // succeeded), never for a merely planned one.
+            if let Some(run_id) = rerun_done {
+                obj.insert("rerun_failed_run".into(), json!(run_id));
             }
         }
     }
@@ -2647,7 +2730,12 @@ fn reconcile_base_deploy(
     if tip_sha.is_empty() || !ctx.base_probe {
         return Ok(build_base_state(base_class, required, pass_merged));
     }
-    let wf_runs = ctx.workflow_runs(repo, base, tip_sha);
+    let mut wf_runs = ctx.workflow_runs(repo, base, tip_sha);
+    // BR#25129: attach apply-phase proof to cancelled deploy runs on the tip
+    // (one jobs fetch per run id, process-lifetime cached) so the reconcile
+    // can tell "cancelled after a successful apply" from "cancelled before or
+    // during the apply" and never re-dispatches an already-applied commit.
+    attach_apply_proof(ctx, repo, tip_sha, &mut wf_runs);
     let auto_key = format!("{key}:{tip_sha}");
     let manual_redispatch = lane.get("dispatch_deploy").filter(|v| !v.is_null()).is_some();
     let hub_dispatched_at = if manual_redispatch {
@@ -2687,6 +2775,42 @@ fn reconcile_base_deploy(
             }
         }
     }
+    // BR#25129 (R): narrow same-run remedy — the tip's deploy run was
+    // cancelled AFTER its apply job succeeded, so the stage already carries
+    // this commit. Re-run the SAME run's failed/cancelled jobs (`gh run
+    // rerun <id> --failed`): the success apply job is not re-run (the apply
+    // is retained) and the cancelled/skipped verification jobs complete
+    // normally in a new attempt. A fresh `workflow_dispatch` would apply the
+    // same commit a second time and is never produced alongside this id.
+    // One retry per run id per process lifetime; a run we cancelled as
+    // redundant is never resurrected.
+    let mut rerun_ok: Option<i64> = None;
+    if pass_merged == 0 {
+        if let Some(run_id) = plan.rerun_failed_run_id {
+            if run_id > 0
+                && !ctx.rerun_failed_runs.contains(&run_id)
+                && !ctx.cancelled_redundant_runs.contains(&run_id)
+            {
+                if ctx.sh("gh", &["run", "rerun", &run_id.to_string(), "--failed", "--repo", repo]).is_ok() {
+                    ctx.rerun_failed_runs.insert(run_id);
+                    rerun_ok = Some(run_id);
+                    log(
+                        Some(key),
+                        &format!(
+                            "deploy reconcile (R): re-ran failed jobs of cancelled-applied deploy run #{run_id} on {base} — apply retained, no second dispatch (BR#25129)"
+                        ),
+                    );
+                } else {
+                    log(
+                        Some(key),
+                        &format!(
+                            "deploy reconcile (R): `gh run rerun {run_id} --failed` failed — leaving the lane's existing recovery paths in charge (BR#25129)"
+                        ),
+                    );
+                }
+            }
+        }
+    }
     if pass_merged == 0 {
         if let Some(ref wf) = plan.dispatch_workflow.clone() {
             if ctx.sh("gh", &["workflow", "run", wf, "--repo", repo, "--ref", base]).is_ok() {
@@ -2722,7 +2846,7 @@ fn reconcile_base_deploy(
         }
     }
     *base_class = reconcile_base_verdict_with_deploy_coverage(base_class, &plan.coverage, required);
-    let base_state = build_base_state_with_coverage(base_class, required, pass_merged, Some(&plan), &cancelled_ok);
+    let base_state = build_base_state_with_coverage(base_class, required, pass_merged, Some(&plan), &cancelled_ok, rerun_ok);
     if pass_merged == 0 {
         // Current main evidence is independent of candidate admission. Publish
         // it BEFORE any candidate fetch/check/repair can fail or take minutes,
@@ -5907,6 +6031,8 @@ fn ctx_for_daemon(cfg: &DaemonTrainConfig) -> Result<Ctx, String> {
         auto_rerun_shas: std::collections::HashSet::new(),
         auto_deploy_dispatched_shas: std::collections::HashMap::new(),
         cancelled_redundant_runs: std::collections::HashSet::new(),
+        apply_proof_fetched_runs: std::collections::HashSet::new(),
+        rerun_failed_runs: std::collections::HashSet::new(),
         #[cfg(test)]
         sh_mock: None,
         last_lane_card: None,
@@ -7750,6 +7876,8 @@ mod tests {
             auto_rerun_shas: std::collections::HashSet::new(),
             auto_deploy_dispatched_shas: std::collections::HashMap::new(),
             cancelled_redundant_runs: std::collections::HashSet::new(),
+            apply_proof_fetched_runs: std::collections::HashSet::new(),
+            rerun_failed_runs: std::collections::HashSet::new(),
             #[cfg(test)]
             sh_mock: None,
             last_lane_card: None,
@@ -8622,6 +8750,8 @@ mod tests {
                 auto_rerun_shas: std::collections::HashSet::new(),
                 auto_deploy_dispatched_shas: std::collections::HashMap::new(),
                 cancelled_redundant_runs: std::collections::HashSet::new(),
+                apply_proof_fetched_runs: std::collections::HashSet::new(),
+                rerun_failed_runs: std::collections::HashSet::new(),
                 #[cfg(test)]
                 sh_mock: None,
                 last_lane_card: None,

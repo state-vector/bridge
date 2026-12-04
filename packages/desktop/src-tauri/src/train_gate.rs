@@ -1665,6 +1665,14 @@ pub struct DeployWorkflowRun {
     pub conclusion: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
+    /// BR#25129 apply-phase proof: conclusion of the deploy workflow's actual
+    /// stage-mutation job (e.g. `deploy / Deploy to dev`), fetched only for
+    /// cancelled deploy runs on the tip. `None` = unknown / no proof — the
+    /// reconcile fails CLOSED (a cancelled run without proven apply never
+    /// counts as applied). Mirrored in `core.ts` `DeployWorkflowRun` and the
+    /// contracts `DeployObservationSchema.runs` element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_job_conclusion: Option<String>,
 }
 
 /// Closed 6-state discriminated union on `phase` representing whether the base
@@ -1754,6 +1762,14 @@ pub struct DeployReconcilePlan {
     pub coverage: DeployCoverageState,
     pub dispatch_workflow: Option<String>,
     pub cancel_run_ids: Vec<i64>,
+    /// BR#25129: narrow same-run remedy for a tip whose deploy run was
+    /// CANCELLED after the apply job already succeeded — re-run the same
+    /// run's failed/cancelled jobs (`gh run rerun <id> --failed`) instead of
+    /// dispatching a fresh workflow. The apply is retained (the success job
+    /// is not re-run) and the cancelled/skipped verification jobs complete
+    /// normally in a new attempt of the same run. Mutually exclusive with
+    /// `dispatch_workflow` (both Some is never produced).
+    pub rerun_failed_run_id: Option<i64>,
     pub covered_by_sha: Option<String>,
     pub coverage_age_secs: u64,
 }
@@ -2035,6 +2051,25 @@ pub fn reconcile_deploy_coverage(
             && r.conclusion.as_deref().map(|c| c != "cancelled" && is_red_conclusion(c)).unwrap_or(false)
     });
 
+    // BR#25129 apply-phase proof: the newest tip run that was CANCELLED (or
+    // skipped) AFTER its actual stage-mutation job succeeded. GitHub's run
+    // conclusion is run-level (any cancelled job flips it), so a push deploy
+    // that applied at 01:11:31Z and had a later job cancelled at 01:17:30Z
+    // reads `cancelled` even though the deployment itself landed. Without
+    // this proof the reconciler would classify the tip as all-cancelled
+    // dark and auto-dispatch a FRESH workflow — a second apply of an
+    // already-applied commit (BR#25129 receipts: 47236568342 → 47242502743
+    // on 091ef81bb; 47233350439 on b9e6468e after a fully green 47228295998).
+    let apply_proven = |r: &DeployWorkflowRun| -> bool {
+        r.status.as_deref().unwrap_or("").eq_ignore_ascii_case("completed")
+            && matches!(
+                r.conclusion.as_deref().unwrap_or("").to_lowercase().as_str(),
+                "cancelled" | "skipped"
+            )
+            && r.apply_job_conclusion.as_deref().unwrap_or("").eq_ignore_ascii_case("success")
+    };
+    let tip_applied_run = tip_runs.iter().copied().find(|r| apply_proven(r));
+
     // Workflow evidence outranks a green SUBSET of job checks. Never attach an
     // older SHA's green run to this tip (the false-green incident, BR#6458).
     let newest_tip = tip_runs.iter().copied().find(|r| !matches!(
@@ -2057,6 +2092,7 @@ pub fn reconcile_deploy_coverage(
             },
             dispatch_workflow: None,
             cancel_run_ids,
+            rerun_failed_run_id: None,
             covered_by_sha: Some(tip_sha),
             coverage_age_secs: 0,
         };
@@ -2080,6 +2116,7 @@ pub fn reconcile_deploy_coverage(
             },
             dispatch_workflow: None,
             cancel_run_ids,
+            rerun_failed_run_id: None,
             covered_by_sha: last_green_sha,
             coverage_age_secs: tip_age_secs,
         };
@@ -2087,10 +2124,33 @@ pub fn reconcile_deploy_coverage(
 
     // BR#14088: a SETTLING base (required checks in flight) is the same
     // wait class as an unsettled read — the tip's verdict is not known yet.
+    // BR#25129: with NO active run and every tip run cancelled/skipped, the
+    // wait has no driver — the run is dead. If the apply phase is PROVEN
+    // (the stage-mutation job succeeded before the cancellation), the
+    // remedy is the narrow same-run retry: re-run the same run's failed
+    // jobs, which retains the applied stage and completes the cancelled
+    // verification in a new attempt. Never a fresh workflow (that would
+    // re-apply an applied commit), and never while a run is actually
+    // in flight on the tip. Cancelled runs WITHOUT apply proof keep the
+    // plain settling read (fail-closed — unknown apply state is not a
+    // redeploy trigger).
     if base_verdict.verdict == MainVerdict::Unsettled
         || base_verdict.verdict == MainVerdict::Settling
         || tip_active.is_some()
     {
+        let rerun_failed_run_id = if tip_active.is_none()
+            && !tip_runs.is_empty()
+            && tip_runs.iter().all(|r| {
+                matches!(
+                    r.conclusion.as_deref().unwrap_or("").to_lowercase().as_str(),
+                    "cancelled" | "skipped"
+                )
+            })
+        {
+            tip_applied_run.map(|r| r.id)
+        } else {
+            None
+        };
         return DeployReconcilePlan {
             coverage: DeployCoverageState::Settling {
                 tip_sha,
@@ -2102,6 +2162,7 @@ pub fn reconcile_deploy_coverage(
             },
             dispatch_workflow: None,
             cancel_run_ids,
+            rerun_failed_run_id,
             covered_by_sha: last_green_sha,
             coverage_age_secs: tip_age_secs,
         };
@@ -2120,6 +2181,7 @@ pub fn reconcile_deploy_coverage(
             },
             dispatch_workflow: None,
             cancel_run_ids,
+            rerun_failed_run_id: None,
             covered_by_sha: last_green_sha,
             coverage_age_secs: tip_age_secs,
         };
@@ -2137,6 +2199,7 @@ pub fn reconcile_deploy_coverage(
             },
             dispatch_workflow: None,
             cancel_run_ids,
+            rerun_failed_run_id: None,
             covered_by_sha: last_green_sha,
             coverage_age_secs: tip_age_secs,
         };
@@ -2149,12 +2212,29 @@ pub fn reconcile_deploy_coverage(
                 "cancelled" | "skipped"
             )
         });
-    let reason = if only_cancelled_or_skipped {
+    // BR#25129: an all-cancelled/skipped tip whose apply phase is PROVEN is
+    // NOT a dark tip — the deployment landed; only the trailing verification
+    // was cut. The remedy is the narrow same-run retry (re-run the same
+    // run's failed jobs; the apply job stays success and is not re-run), so
+    // a fresh workflow — a second apply of the same commit — is never
+    // dispatched here. A cancelled run WITHOUT apply proof (apply failed or
+    // never started — the BR#25027 class) keeps the fresh-dispatch remedy:
+    // that is a genuinely uncovered tip.
+    let (dispatch_workflow, rerun_failed_run_id) = if only_cancelled_or_skipped && tip_applied_run.is_some() {
+        (None, tip_applied_run.map(|r| r.id))
+    } else {
+        (if tip_sha.is_empty() { None } else { workflow.clone() }, None)
+    };
+    let reason = if only_cancelled_or_skipped && tip_applied_run.is_some() {
+        format!(
+            "tip's deploy run #{} was cancelled after its apply succeeded — re-running the same run's failed jobs (apply retained, BR#25129)",
+            tip_applied_run.map(|r| r.id).unwrap_or_default()
+        )
+    } else if only_cancelled_or_skipped {
         "all deploy runs on tip were cancelled/skipped".to_string()
     } else {
         "no deploy workflow run fired on tip (push trigger suppressed or run deleted)".to_string()
     };
-    let dispatch_workflow = if tip_sha.is_empty() { None } else { workflow.clone() };
 
     DeployReconcilePlan {
         coverage: DeployCoverageState::UncoveredDark {
@@ -2168,6 +2248,7 @@ pub fn reconcile_deploy_coverage(
         },
         dispatch_workflow,
         cancel_run_ids,
+        rerun_failed_run_id,
         covered_by_sha: last_green_sha,
         coverage_age_secs: tip_age_secs,
     }
@@ -2618,6 +2699,7 @@ mod tests {
             id: run_id, run_attempt: Some(1), name: "Deploy Dev".into(), path: Some(".github/workflows/deploy-dev.yml".into()),
             head_sha: tip.into(), event: Some("push".into()), status: Some("completed".into()),
             conclusion: Some("failure".into()), html_url: Some(run_url.into()),
+            apply_job_conclusion: None,
         };
         let second = DeployWorkflowRun { run_attempt: Some(2), status: Some("in_progress".into()), conclusion: None, ..first.clone() };
         let plan = reconcile_deploy_coverage(tip, 1350, 300, &scoped, &required, &[first.clone(), second.clone()], None);
@@ -2655,7 +2737,8 @@ mod tests {
         assert_eq!(scoped.verdict, MainVerdict::Green);
         let workflow = |id, sha: &str, conclusion: &str| DeployWorkflowRun { id, run_attempt: Some(1), name: "Deploy Dev".into(),
             path: Some(".github/workflows/deploy-dev.yml".into()), head_sha: sha.into(), event: Some("push".into()),
-            status: Some("completed".into()), conclusion: Some(conclusion.into()), html_url: Some(format!("https://github.com/actions/runs/{id}")) };
+            status: Some("completed".into()), conclusion: Some(conclusion.into()), html_url: Some(format!("https://github.com/actions/runs/{id}")),
+            apply_job_conclusion: None };
         let workflows = vec![workflow(41926939169, "78760d10", "failure"), workflow(41924676992, "e99f74f8", "success")];
         let plan = reconcile_deploy_coverage("78760d10", 7800, 300, &scoped, &required, &workflows, None);
         assert!(matches!(plan.coverage, DeployCoverageState::Failed { failing_run_id: Some(41926939169), .. }));
@@ -2668,6 +2751,120 @@ mod tests {
         let newer_failure = vec![workflow(3, "tip", "failure"), workflow(2, "tip", "success")];
         assert!(matches!(reconcile_deploy_coverage("tip", 900, 300, &scoped, &required, &newer_failure, None).coverage,
             DeployCoverageState::Failed { .. }));
+    }
+
+    #[test]
+    fn cancelled_after_apply_success_is_covered_and_reruns_same_run_never_redispatches_br25129() {
+        // The exact BR#25129 incident shape (run 47236568342 on
+        // 091ef81bb20f): the push deploy applied at 01:11:31Z, a trailing
+        // job was cancelled at 01:17:30Z, so the RUN reads completed/
+        // cancelled past grace. With the apply-phase proof attached (the
+        // `deploy / Deploy to dev` job succeeded) the plan must NOT
+        // dispatch a fresh workflow — a second apply of the same commit —
+        // and must instead carry the narrow same-run remedy
+        // (`gh run rerun <id> --failed`) that retains the applied stage.
+        let required: Vec<String> = vec!["deploy / Deploy to dev".into(), "post-deploy / Post-Deploy Smoke".into()];
+        let runs: Vec<MainCheckRun> = required.iter().enumerate().map(|(i, name)| run(i as i64, name, Some("success"))).collect();
+        let scoped = classify_base_check_runs(&runs, &required);
+        assert_eq!(scoped.verdict, MainVerdict::Green);
+        let applied = DeployWorkflowRun {
+            id: 47_236_568_342, run_attempt: Some(1), name: "Deploy Dev".into(),
+            path: Some(".github/workflows/deploy-dev.yml".into()), head_sha: "091ef81b".into(),
+            event: Some("push".into()), status: Some("completed".into()), conclusion: Some("cancelled".into()),
+            html_url: Some("https://github.com/state-vector/superpositional/actions/runs/47236568342".into()),
+            apply_job_conclusion: Some("success".into()),
+        };
+        let plan = reconcile_deploy_coverage("091ef81b", 900, 300, &scoped, &required, &[applied], None);
+        assert_eq!(plan.dispatch_workflow, None, "apply-proven cancelled tip is never re-dispatched");
+        assert_eq!(plan.rerun_failed_run_id, Some(47_236_568_342), "the narrow same-run retry is the only remedy");
+        assert!(matches!(&plan.coverage, DeployCoverageState::UncoveredDark { reason, .. } if reason.contains("apply succeeded")),
+            "the reason names the proof, got: {:?}", plan.coverage);
+    }
+
+    #[test]
+    fn cancelled_without_apply_proof_keeps_the_fresh_dispatch_remedy_br25129() {
+        // Fail-closed: a cancelled run whose apply job did NOT succeed (or
+        // whose jobs were never fetched — proof unknown) is a genuinely
+        // uncovered tip. The fresh-dispatch remedy stands (that class is
+        // owned by BR#25027 on the superpositional side; here the tip must
+        // still become covered).
+        let required: Vec<String> = vec!["deploy / Deploy to dev".into(), "post-deploy / Post-Deploy Smoke".into()];
+        let runs: Vec<MainCheckRun> = required.iter().enumerate().map(|(i, name)| run(i as i64, name, Some("success"))).collect();
+        let scoped = classify_base_check_runs(&runs, &required);
+        let mk = |proof: Option<&str>| DeployWorkflowRun {
+            id: 47_242_502_743, run_attempt: Some(1), name: "Deploy Dev".into(),
+            path: Some(".github/workflows/deploy-dev.yml".into()), head_sha: "091ef81b".into(),
+            event: Some("workflow_dispatch".into()), status: Some("completed".into()), conclusion: Some("cancelled".into()),
+            html_url: Some("https://github.com/state-vector/superpositional/actions/runs/47242502743".into()),
+            apply_job_conclusion: proof.map(String::from),
+        };
+        for proof in [None, Some("failure".as_ref()), Some("skipped".as_ref())] {
+            let plan = reconcile_deploy_coverage("091ef81b", 900, 300, &scoped, &required, &[mk(proof)], None);
+            assert!(matches!(plan.coverage, DeployCoverageState::UncoveredDark { .. }));
+            assert_eq!(plan.dispatch_workflow.as_deref(), Some("deploy-dev.yml"), "no proof ⇒ genuinely dark");
+            assert_eq!(plan.rerun_failed_run_id, None, "no proof ⇒ no same-run remedy");
+        }
+    }
+
+    #[test]
+    fn red_run_with_successful_apply_job_still_classifies_failed_br25129() {
+        // Apply-proof only REDEEMS cancelled/skipped runs. A red run whose
+        // apply job happened to succeed keeps the Failed verdict — the
+        // required smoke verdicts must never be laundered green/covered.
+        let required: Vec<String> = vec!["deploy / Deploy to dev".into(), "post-deploy / Post-Deploy Smoke".into()];
+        let runs: Vec<MainCheckRun> = required.iter().enumerate().map(|(i, name)| run(i as i64, name, Some("success"))).collect();
+        let scoped = classify_base_check_runs(&runs, &required);
+        let red = DeployWorkflowRun {
+            id: 900, run_attempt: Some(1), name: "Deploy Dev".into(),
+            path: Some(".github/workflows/deploy-dev.yml".into()), head_sha: "deadbeef".into(),
+            event: Some("push".into()), status: Some("completed".into()), conclusion: Some("failure".into()),
+            html_url: Some("https://github.com/state-vector/superpositional/actions/runs/900".into()),
+            apply_job_conclusion: Some("success".into()),
+        };
+        let plan = reconcile_deploy_coverage("deadbeef", 900, 300, &scoped, &required, &[red], None);
+        assert!(matches!(plan.coverage, DeployCoverageState::Failed { failing_run_id: Some(900), .. }));
+        assert_eq!(plan.dispatch_workflow, None);
+        assert_eq!(plan.rerun_failed_run_id, None);
+    }
+
+    #[test]
+    fn settling_arm_carries_the_same_run_remedy_only_with_apply_proof_br25129() {
+        // Settling base (required checks in flight) + NO active run + every
+        // tip run cancelled: with the apply-phase proof the dead wait gets a
+        // driver — the same-run retry; without proof the read stays plain
+        // settling (fail-closed), and with an ACTIVE run on the tip there is
+        // never any remedy (the settling arm already prevents re-fire).
+        let required: Vec<String> = vec!["deploy / Deploy to dev".into(), "post-deploy / Post-Deploy Smoke".into()];
+        let mk = |proof: Option<&str>| DeployWorkflowRun {
+            id: 777, run_attempt: Some(1), name: "Deploy Dev".into(),
+            path: Some(".github/workflows/deploy-dev.yml".into()), head_sha: "cafe1234".into(),
+            event: Some("push".into()), status: Some("completed".into()), conclusion: Some("cancelled".into()),
+            html_url: Some("https://github.com/state-vector/superpositional/actions/runs/777".into()),
+            apply_job_conclusion: proof.map(String::from),
+        };
+        // Base verdict with checks in flight (settling): one success, one pending.
+        let runs: Vec<MainCheckRun> = vec![
+            run(0, &required[0], Some("success")),
+            MainCheckRun {
+                id: 1,
+                source: CheckSource::Unknown,
+                name: required[1].clone(),
+                status: Some("in_progress".into()),
+                conclusion: None,
+                html_url: None,
+            },
+        ];
+        let settling = classify_base_check_runs(&runs, &required);
+        assert_eq!(settling.verdict, MainVerdict::Settling);
+
+        let proven = reconcile_deploy_coverage("cafe1234", 120, 300, &settling, &required, &[mk(Some("success"))], None);
+        assert!(matches!(proven.coverage, DeployCoverageState::Settling { active_run_id: None, .. }));
+        assert_eq!(proven.rerun_failed_run_id, Some(777));
+
+        let unproven = reconcile_deploy_coverage("cafe1234", 120, 300, &settling, &required, &[mk(None)], None);
+        assert!(matches!(unproven.coverage, DeployCoverageState::Settling { active_run_id: None, .. }));
+        assert_eq!(unproven.rerun_failed_run_id, None);
+        assert_eq!(unproven.dispatch_workflow, None, "settling never dispatches");
     }
 
     #[test]
@@ -4423,6 +4620,7 @@ mod tests {
                 status: Some("completed".into()),
                 conclusion: Some("success".into()),
                 html_url: None,
+                apply_job_conclusion: None,
             },
             DeployWorkflowRun {
                 id: 41780000001,
@@ -4434,6 +4632,7 @@ mod tests {
                 status: Some("completed".into()),
                 conclusion: Some("success".into()),
                 html_url: Some("https://github.com/state-vector/superpositional/actions/runs/41780000001".into()),
+                apply_job_conclusion: None,
             },
         ];
         assert!(!is_deploy_workflow_run(&wf_runs_with_dhr[0], &required));
@@ -4455,6 +4654,7 @@ mod tests {
             status: Some("completed".into()),
             conclusion: Some("success".into()),
             html_url: None,
+            apply_job_conclusion: None,
         };
         assert!(is_deploy_workflow_run(&dev_build_run, &required));
         let dev_build_name_only = DeployWorkflowRun {
@@ -4549,6 +4749,7 @@ mod tests {
                 status: Some("in_progress".into()),
                 conclusion: None,
                 html_url: Some("https://github.com/state-vector/superpositional/actions/runs/41798951196".into()),
+                apply_job_conclusion: None,
             },
             DeployWorkflowRun {
                 id: 41798949143,
@@ -4560,6 +4761,7 @@ mod tests {
                 status: Some("queued".into()),
                 conclusion: None,
                 html_url: Some("https://github.com/state-vector/superpositional/actions/runs/41798949143".into()),
+                apply_job_conclusion: None,
             },
         ];
         let unsettled_verdict = classify_base_check_runs(
@@ -4648,6 +4850,7 @@ mod tests {
                 status: Some("in_progress".into()),
                 conclusion: None,
                 html_url: Some("https://github.com/state-vector/superpositional/actions/runs/41911085476".into()),
+                apply_job_conclusion: None,
             }],
             None,
         );
@@ -4682,6 +4885,7 @@ mod tests {
                 status: Some("completed".into()),
                 conclusion: Some("failure".into()),
                 html_url: Some("https://github.com/state-vector/superpositional/actions/runs/41911085476".into()),
+                apply_job_conclusion: None,
             }],
             None,
         );
