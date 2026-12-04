@@ -185,6 +185,60 @@ it("settles a workflow-filename lane using only the proven exact workflow attemp
   expect((await laneSnap(repo)).currently).toBeNull();
 });
 
+it("stops a verified red descendant without blaming or settling its cancelled ancestor", async () => {
+  const repo = "state-vector/descendant-red", actor = "gw-descendant-red";
+  const ancestor = "a".repeat(40), tip = "b".repeat(40), head = "c".repeat(40);
+  await acquire(repo, actor, { required_workflows: ["deploy-dev.yml"] });
+  const parked = await queueViaAccept({ repo, pr: 4416, head });
+  expect((await kbJson("/train.event", { repo, actor, kind: "merged", pr: 4416,
+    task_id: parked, head_sha: head, merge_sha: ancestor })).status).toBe(200);
+  const cure = await queueViaAccept({ repo, pr: 4421, head: "d".repeat(40) });
+  await kbJson("/update", { id: cure, tags: ["root_blocker", "main-red"],
+    meta: { root_fix: { repo, base: "main", head_sha: tip } } });
+  const ordinary = await queueViaAccept({ repo, pr: 4422, head: "e".repeat(40) });
+
+  const workflow = (id: number, sha: string, conclusion: string) => ({
+    id, run_attempt: 1, name: "Deploy Dev", path: ".github/workflows/deploy-dev.yml",
+    head_sha: sha, status: "completed", conclusion, html_url: `https://github.com/${repo}/actions/runs/${id}`,
+  });
+  // This cancelled wrapper has zero job records, so it carries no apply proof.
+  const older = workflow(47299232173, ancestor, "cancelled");
+  const failed = workflow(47306403247, tip, "failure");
+  const applied = { ...failed, apply_job_conclusion: "success" };
+  const earlierGreen = { ...workflow(47299931463, tip, "success"), apply_job_conclusion: "success" };
+  let observedAt = Date.now();
+  const observe = (runs: unknown[]) => kbJson("/train.observe_deploy", {
+    repo, actor, observation: { tip_sha: tip, observed_at: ++observedAt, runs },
+  });
+  const stop = (ancestry = [ancestor, tip], who = actor) => kbJson("/train.ci", { repo, actor: who, sha: tip,
+    descendants_of_merge: ancestry, checks: [], stop_on_applied_descendant_failure: true });
+
+  expect((await observe([older, failed, earlierGreen])).status).toBe(200);
+  expect((await stop()).body.decided).toBe("pending");
+  expect((await observe([applied, earlierGreen])).status).toBe(200);
+  expect((await stop()).body.decided).toBe("pending");
+  const activeRetry = { ...earlierGreen, run_attempt: 2, status: "in_progress", conclusion: null, apply_job_conclusion: undefined };
+  expect((await observe([older, applied, activeRetry])).status).toBe(200);
+  expect((await stop()).body.decided).toBe("pending");
+  expect((await observe([older, applied, earlierGreen])).status).toBe(200);
+  expect((await stop([ancestor.slice(0, 12), tip])).body.decided).toBe("pending");
+  expect((await stop([], actor)).status).toBeGreaterThanOrEqual(400);
+  expect((await stop([ancestor, tip], "another-gateway")).status).toBeGreaterThanOrEqual(400);
+  expect((await laneSnap(repo)).stop).toBeNull();
+
+  expect((await stop()).body.decided).toBe("stopped");
+  const lane = await laneSnap(repo);
+  expect(lane.stop).toMatchObject({ kind: "base_red", sha: tip, failing: [{ url: failed.html_url }] });
+  expect(lane.stop).not.toHaveProperty("culprit_task");
+  expect(lane.stop).not.toHaveProperty("bisect");
+  expect(lane.currently).toMatchObject({ phase: "stopped", merge_sha: ancestor, task_id: parked });
+  expect(lane.queue.find((row: any) => row.id === cure)?.root_fix).toBe(true);
+  expect(lane.queue.find((row: any) => row.id === ordinary)).toMatchObject({ priority: "normal" });
+  const parkedCard = (await kbJson("/get", { id: parked })).body;
+  expect(parkedCard.status).toBe("blocked");
+  expect(parkedCard.meta.merge_train.state).toBe("awaiting-ci");
+});
+
 describe("BR#8075 one PR readiness definition", () => {
   it("keeps accepted conflict-free PRs green and counted ready through missing, green, settling, red and stopped main observations", async () => {
     const repo = "state-vector/ready-colours-8075", actor = "gw-colours8075";

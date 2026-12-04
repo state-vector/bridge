@@ -5695,6 +5695,42 @@ export function verifiedWorkflowSettlement(input: {
   return url && run?.html_url === url ? url : null;
 }
 
+/** A failed applied descendant can stop the current base while an older,
+ * cancelled wrapper stays unsettled. Cancellation says nothing about old apply. */
+export function verifiedSupersedingDeployFailure(input: {
+  repo: string;
+  sha: string;
+  ancestorSha: string;
+  required: string[];
+  baseState: Record<string, unknown> | undefined;
+  observation: DeployObservation | undefined;
+  now: number;
+}): { failed: DeployWorkflowRun; cancelled: DeployWorkflowRun } | null {
+  const { repo, sha, ancestorSha, required, baseState, observation, now } = input;
+  const file = soleRequiredWorkflowFile(required);
+  if (!file || !ancestorSha || ancestorSha === sha || baseState?.tip_sha !== sha
+    || observation?.tip_sha !== sha || !observation.hub_received_at
+    || observation.hub_received_at < Number(baseState.check_observed_at ?? 0)
+    || now - observation.observed_at > 5 * 60_000) return null;
+
+  const runs = latestDeployRunAttempts(observation.runs.filter(run => workflowPathMatches(run, file)));
+  const ancestorRuns = runs.filter(run => run.head_sha === ancestorSha);
+  const cancelled = ancestorRuns[0];
+  if (!cancelled || ancestorRuns.some(run => run.status !== "completed" || run.conclusion !== "cancelled")) return null;
+  const tipRuns = runs.filter(run => run.head_sha === sha);
+  if (tipRuns.some(run => run.status !== "completed")) return null;
+  const failed = tipRuns[0];
+  if (failed?.conclusion !== "failure" || failed.apply_job_conclusion !== "success") return null;
+
+  const effective = applyDeployObservation(baseState, observation, required);
+  const coverage = DeployCoverageStateSchema.safeParse(effective?.deploy_coverage);
+  const runUrl = (run: DeployWorkflowRun) => `https://github.com/${repo}/actions/runs/${run.id}`;
+  if (effective?.verdict !== "red" || !coverage.success || coverage.data.phase !== "failed"
+    || coverage.data.failing_run_id !== failed.id
+    || failed.html_url !== runUrl(failed) || cancelled.html_url !== runUrl(cancelled)) return null;
+  return { failed, cancelled };
+}
+
 export function nextDeployEvidenceAt(now: number, ...prior: unknown[]): number {
   const stamps = prior.filter((value): value is number => typeof value === "number" && Number.isSafeInteger(value));
   return Math.max(now, ...stamps.map(stamp => stamp + 1));

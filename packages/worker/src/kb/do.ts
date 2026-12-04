@@ -173,6 +173,7 @@ import {
   normalizeBaseStateWithCoverage,
   applyDeployObservation,
   verifiedWorkflowSettlement,
+  verifiedSupersedingDeployFailure,
   nextDeployEvidenceAt,
   latestDeployRunAttempts,
   trainDarkTipAskTitle,
@@ -21270,6 +21271,27 @@ export class KnowledgeHub {
       const tips = parseSupersedingAncestry(body.descendants_of_merge);
       if (!ancestryCovers(tips, sha)) {
         throw new Error(`stale CI report — the lane's in-flight merge is ${String(meta.currently.merge_sha).slice(0, 9)}, not ${sha.slice(0, 9)}; to settle a cancelled-as-superseded wrapper on a newer tip's receipts, feed descendants_of_merge (executor-verified commit ancestry) covering ${sha.slice(0, 9)} (BR#25026)`);
+      }
+      if (body.stop_on_applied_descendant_failure === true) {
+        const ancestorSha = String(meta.currently.merge_sha).toLowerCase();
+        const proof = tips.includes(ancestorSha) && !meta.stop && meta.currently.phase === "awaiting-ci"
+          ? verifiedSupersedingDeployFailure({ repo, sha, ancestorSha, required: laneSpec.required_workflows,
+            baseState: deployBaseState, observation: deployObservation.success ? deployObservation.data : undefined, now })
+          : null;
+        if (!proof) return { ok: true, decided: "pending", lane: laneKey(repo, base), sha };
+        // Keep the ancestor's merge receipt and do not blame or bounce its
+        // card. A later covering green deployment still settles that work.
+        const reasonText = `Current Deploy Dev #${proof.failed.id} applied and failed; ancestor #${proof.cancelled.id} was cancelled`;
+        const failing = [{ name: proof.failed.name, url: proof.failed.html_url, conclusion: "failure" }];
+        meta.stop = { kind: "base_red", sha, at: now, reason: reasonText, failing };
+        meta.currently = { ...meta.currently, phase: "stopped" };
+        const reason = this.laneSyncReason(lane.id, meta, now);
+        this.saveLaneState(lane.id, meta, now);
+        this.version(lane.id, actor, "train:stopped", reasonText, {
+          stop: meta.stop, awaiting_merge_sha: ancestorSha,
+          failed_attempt: proof.failed.run_attempt ?? 1, cancelled_attempt: proof.cancelled.run_attempt ?? 1,
+        });
+        return { ok: true, decided: "stopped", lane: laneKey(repo, base), sha, stop: meta.stop, reason };
       }
       const tipVerdict: RequiredRunsVerdict = classifyRequiredRuns(checks, laneSpec.required_workflows, { merged_at: now, now, typical_ms: (laneSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000, phantom_required: phantomRequired });
       if (tipVerdict.verdict === "red") {
