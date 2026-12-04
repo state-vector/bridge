@@ -346,12 +346,26 @@ function schedulerRouteKey(scope: SchedulerRouteScope): string {
  *  class alarm fires. Two dead launches is dispatch noise; three in a row is
  *  an environment fault. */
 const LAUNCH_FENCE_TRIP_THRESHOLD = 3;
-/** BR#14696 (W1) / BR#24504 — the persisted launch-circuit state: consecutive
- *  dead-at-launch fences with no healthy launch in between, whether the
- *  breaker is tripped, the tokens whose claim pauses it owns (deleted on
- *  reset), and when the last fence landed. Strong shape — every field is
- *  load-bearing, never a bag of booleans. */
-type LaunchFenceState = { consecutive: number; trip: boolean; trip_at?: number; tokens?: string[]; last_failed_ts?: number };
+/** BR#25199 — the startup-blip STORM signature the fleet circuit counts:
+ *  acp_startup_interrupt corpses across MANY DISTINCT cards inside one short
+ *  window. The BR#24916 exemption stays intact for ONE card's churn (the
+ *  card's own escalation owns that cadence — 8 blips on a single card once
+ *  wrongly parked a healthy host for 33 minutes); a storm is a HOST-level
+ *  fault instead: every repeat card adopts the same broken workspace (the
+ *  BR#25199 root defect), the per-card ladders cannot see each other, and
+ *  each acceptance re-arms dispatch into the same environment. ≥3 distinct
+ *  cards × ≥6 blips / 15m sits far above transient single-card noise and far
+ *  below the observed storm (a corpse every ~30–45s, 6+ cards held). */
+const LAUNCH_STORM_WINDOW_MS = 15 * 60_000;
+const LAUNCH_STORM_BLIP_THRESHOLD = 6;
+const LAUNCH_STORM_CARD_THRESHOLD = 3;
+/** BR#25199 — the persisted launch-circuit state: consecutive dead-at-launch
+ *  fences with no healthy launch in between, whether the breaker is tripped,
+ *  the tokens whose claim pauses it owns (deleted on reset), when the last
+ *  fence landed, and the rolling startup-blip storm window (bounded — the
+ *  freshest events only). Strong shape — every field is load-bearing, never
+ *  a bag of booleans. */
+type LaunchFenceState = { consecutive: number; trip: boolean; trip_at?: number; tokens?: string[]; last_failed_ts?: number; storm?: { ts: number; task: string }[] };
 /** BR#14696 (W1) / BR#24504 — how long a tripped circuit pauses a worker
  *  token's claims. Matches the pause_claims command budget cap (execution.ts).
  *  The pause arms on the trip and re-arms ONLY on a fence that lands while
@@ -1874,6 +1888,11 @@ export class KnowledgeHub {
     // so it can lapse and a probe claim can launch.
     const fenceBaseline = { consecutive: fence.consecutive, lastFailedTs: fence.last_failed_ts ?? 0 };
     const fenceTokens = new Set<string>();
+    // BR#25199 — the storm's own token evidence, collected per blip but only
+    // materialized into claim pauses when the storm trip actually fires (a
+    // lone blip never pauses anything — the BR#24916 fire-#5 law).
+    const stormTokens = new Set<string>();
+    let stormActive = false;
     let healthyLaunch = false;
     for await (const r of this.stallCandidates(trace)) {
       try {
@@ -2103,11 +2122,25 @@ export class KnowledgeHub {
         const blipEvidence = String(blipOutcome?.stderr_tail ?? stderrTail ?? "").trim();
         if (isAcpStartupInterrupt({ kind: String(blipOutcome?.kind ?? ""), cause: blipOutcome?.cause })
           || (!!blipEvidence && blipEvidence.includes(ACP_STARTUP_INTERRUPT_STDERR))) {
+          // BR#25199 — the exemption stays per-CARD; a STORM across distinct
+          // cards is host-level evidence the exemption was never meant to
+          // hide. The rolling window advances here; the trip (claim pauses +
+          // the one class alarm) applies below with the dead-launch trip.
+          const stormBlips = [...(fence.storm ?? []), { ts: now, task: String(r.id) }]
+            .filter(b => now - b.ts <= LAUNCH_STORM_WINDOW_MS).slice(-48);
+          const stormCards = new Set(stormBlips.map(b => b.task)).size;
+          fence.storm = stormBlips;
+          stormActive = stormBlips.length >= LAUNCH_STORM_BLIP_THRESHOLD && stormCards >= LAUNCH_STORM_CARD_THRESHOLD;
+          if (stormActive) {
+            const blipToken = String(this.one(`SELECT token_id FROM executor_start_claims WHERE task_id = ?`, String(r.id))?.token_id ?? "");
+            if (blipToken) stormTokens.add(blipToken);
+          }
           await this.audit("system:watchdog", "startup_blip_fenced", r.id, {
             claimed_ago_ms: now - claimedAt, fence_ms: fenceMs,
             cause_class: "acp_startup_interrupt",
             evidence_line: blipEvidence.slice(0, 200) || null,
             circuit_exempt: true,
+            storm_blips: stormBlips.length, storm_cards: stormCards, storm_active: stormActive,
           });
           await this.transition({
             id: r.id, to: "todo",
@@ -2365,25 +2398,28 @@ export class KnowledgeHub {
         }
         fence = { consecutive: 0, trip: false };
       }
-    } else if (fence.consecutive >= LAUNCH_FENCE_TRIP_THRESHOLD) {
+    } else if (fence.consecutive >= LAUNCH_FENCE_TRIP_THRESHOLD || stormActive) {
       // BR#24504 — the pause re-arms ONLY on a fence that landed during THIS
-      // sweep (consecutive up / last_failed_ts moved past the baseline) or on
-      // the trip itself. Re-arming on the bare sweep evaluation was the
-      // permanent latch: until_ts stayed ~5m ahead on every ~1m tick, claims
-      // were refused forever (executorReadiness + the claim-grant gate), so
-      // healthyLaunch was unreachable and resume_claims was re-absorbed by
-      // the next sweep. Gated on a new fence, the trip's own window lapses
-      // into a probe — a healthy probe resets the circuit above; a dead probe
-      // IS a new fence and re-trips here with a fresh window.
+      // sweep (consecutive/last_failed_ts move past the baseline) or on the
+      // trip itself; BR#25199 adds the storm trigger — storm-qualifying blips
+      // landed during THIS sweep are the same "new evidence" class.
+      const stormTrip = stormActive && fence.consecutive < LAUNCH_FENCE_TRIP_THRESHOLD;
       const newFence = fence.consecutive > fenceBaseline.consecutive
-        || (fence.last_failed_ts ?? 0) > fenceBaseline.lastFailedTs;
+        || (fence.last_failed_ts ?? 0) > fenceBaseline.lastFailedTs
+        || stormActive;
       const rearm = newFence || !fence.trip;
-      const tokens = [...new Set([...(fence.tokens ?? []), ...fenceTokens])].filter(Boolean);
+      const tokens = [...new Set([...(fence.tokens ?? []), ...fenceTokens, ...(stormTrip ? stormTokens : [])])].filter(Boolean);
       const untilTs = now + LAUNCH_FENCE_PAUSE_MS;
-      const reason = `launch-fence: ${fence.consecutive} consecutive dead-at-launch launches (BR#14696) — claims paused ${Math.round(LAUNCH_FENCE_PAUSE_MS / 60_000)}m, then one probe launch per window (BR#24504); a healthy launch resets the circuit`;
+      const stormBlips = fence.storm?.length ?? 0;
+      const stormCards = new Set((fence.storm ?? []).map(b => b.task)).size;
+      const reason = stormTrip
+        ? `launch-fence: startup-blip storm — ${stormBlips} acp_startup_interrupt corpses across ${stormCards} distinct cards in ${Math.round(LAUNCH_STORM_WINDOW_MS / 60_000)}m (BR#25199) — the host environment is dispatching writers into the same broken state; claims paused ${Math.round(LAUNCH_FENCE_PAUSE_MS / 60_000)}m, then one probe launch per window (BR#24504); a healthy launch resets the circuit`
+        : `launch-fence: ${fence.consecutive} consecutive dead-at-launch launches (BR#14696) — claims paused ${Math.round(LAUNCH_FENCE_PAUSE_MS / 60_000)}m, then one probe launch per window (BR#24504); a healthy launch resets the circuit`;
+      if (stormTrip) fence.last_failed_ts = now;
       if (!fence.trip) {
         this.audit("system:watchdog", "launch_circuit_open", null, {
           consecutive: fence.consecutive, tokens, until_ts: untilTs, threshold: LAUNCH_FENCE_TRIP_THRESHOLD,
+          ...(stormTrip ? { trigger: "startup_blip_storm", storm_blips: stormBlips, storm_cards: stormCards } : {}),
         });
         try {
           await this.ensureTaskRecovery(this.settingValue("train_alarm_sink_id", TRAIN_ALARM_SINK_ID), "execution_environment");
@@ -2404,7 +2440,10 @@ export class KnowledgeHub {
           );
         }
       }
-      fence = { consecutive: fence.consecutive, trip: true, trip_at: fence.trip_at ?? now, tokens, last_failed_ts: fence.last_failed_ts ?? now };
+      fence = { consecutive: fence.consecutive, trip: true, trip_at: fence.trip_at ?? now, tokens, last_failed_ts: fence.last_failed_ts ?? now,
+        // BR#25199 — the storm window survives the trip: the pause's probe
+        // re-trips on fresh blips against LIVE storm evidence, not a reset list
+        ...(fence.storm ? { storm: fence.storm } : {}) };
     }
     this.saveLaunchFenceState(fence, now);
   }
@@ -2461,6 +2500,8 @@ export class KnowledgeHub {
         ...(Number(st.trip_at) > 0 ? { trip_at: Number(st.trip_at) } : {}),
         ...(Array.isArray(st.tokens) ? { tokens: st.tokens.map(String).filter(Boolean) } : {}),
         ...(Number(st.last_failed_ts) > 0 ? { last_failed_ts: Number(st.last_failed_ts) } : {}),
+        // BR#25199 — the bounded rolling storm window (freshest events only)
+        ...(Array.isArray(st.storm) ? { storm: st.storm.slice(-48).map((b: any) => ({ ts: Number(b?.ts ?? 0), task: String(b?.task ?? "") })).filter(b => b.ts > 0 && b.task) } : {}),
       };
     } catch { return { consecutive: 0, trip: false }; }
   }
@@ -11198,6 +11239,8 @@ export class KnowledgeHub {
             consecutive: circuit.consecutive + 1, trip: circuit.trip, trip_at: circuit.trip_at,
             tokens: [...new Set([...(circuit.tokens ?? []), fenceToken])].filter(Boolean),
             last_failed_ts: now,
+            // BR#25199 — a resource fence must not wipe the rolling storm window
+            ...(circuit.storm ? { storm: circuit.storm } : {}),
           }, now);
         }
         this.state.storage.sql.exec(`UPDATE artefacts SET status='todo',owner='',status_ts=?,updated_ts=?,meta=? WHERE id=?`, now, now, JSON.stringify(meta), req.id);
@@ -14213,12 +14256,27 @@ export class KnowledgeHub {
     } catch { /* ledger shape varies — best-effort */ }
     // BR#14696 (W1) — the launch circuit breaker itself on the stats surface:
     // consecutive dead-at-launch fences + trip state, so an open circuit is
-    // named on the operator read (not re-derived from card notes).
+    // named on the operator read (not re-derived from card notes). The key
+    // stays ABSENT while only blips fired (the BR#24916 law — the circuit
+    // never moves on blips), so the storm signature surfaces on its own
+    // BR#25199 key below, not here.
     let launch_circuit: { consecutive: number; tripped: boolean; tripped_at?: number } | undefined;
     try {
       const st = this.launchFenceState();
       if (st.consecutive > 0 || st.trip) {
         launch_circuit = { consecutive: st.consecutive, tripped: st.trip, ...(st.trip_at ? { tripped_at: st.trip_at } : {}) };
+      }
+    } catch { /* best-effort */ }
+    // BR#25199 — the rolling startup-blip storm signature: how many
+    // acp_startup_interrupt corpses across how many DISTINCT cards sit in the
+    // 15m window right now. A storm building toward the fleet-circuit trip is
+    // visible on the operator read before it trips (the threshold: ≥6 blips /
+    // ≥3 cards tripped the breaker in the sweep).
+    let startup_blip_storm: { blips_15m: number; cards: number } | undefined;
+    try {
+      const storm = (this.launchFenceState().storm ?? []).filter(b => Date.now() - b.ts <= LAUNCH_STORM_WINDOW_MS);
+      if (storm.length > 0) {
+        startup_blip_storm = { blips_15m: storm.length, cards: new Set(storm.map(b => b.task)).size };
       }
     } catch { /* best-effort */ }
     // BR#14703 (W3) — scheduler starvation + hold visibility: the dispatch
@@ -14279,6 +14337,9 @@ export class KnowledgeHub {
       ...(starved_1h ? { starved_1h } : {}),
       ...(lifecycle_parked ? { lifecycle_parked } : {}),
       ...(launch_circuit ? { launch_circuit } : {}),
+      // BR#25199 — the startup-blip storm signature, its own key (the
+      // circuit key stays absent while only blips fired — the BR#24916 law)
+      ...(startup_blip_storm ? { startup_blip_storm } : {}),
       ...(scheduler?.length ? { scheduler } : {}),
       channel: {
         window_started_ts: this.routeStatsStarted,
@@ -24012,10 +24073,29 @@ export class KnowledgeHub {
     if (prior && prior.generation === attempt.generation && prior.attempt_id === attempt.attempt_id) return true;
     const current = this.executionState(taskId);
     if (!current) return false;
+    // BR#25199 — the environment-health receipt gate. The diagnosis stamp IS
+    // "admissible for fresh dispatch": contracts executionAdmissionHold reads
+    // the stamp (attemptDiagnosisCoversAttempt → hold null), so an acceptance
+    // that stamps without proof the environment recovered re-arms dispatch
+    // into the SAME broken workspace (the storm re-fenced every card within
+    // minutes). Until a young healthy launch exists on the attempt's host,
+    // the acceptance defers: no stamp, the counter keeps its startup_reconcile
+    // hold (the card stays undelivered), and the diagnosis sweep's self-heal
+    // retries the stamp on every pass — the receipt completes it, no new duty.
+    if (hold === "startup_reconcile" && !this.hostHasYoungHealthyLaunch(String(attempt.host), Date.now())) {
+      if (!this.one(`SELECT seq FROM ledger WHERE kind='signal' AND action='diagnosis_receipt_deferred' AND artefact_id=? AND ts>? LIMIT 1`, taskId, Date.now() - 3_600_000)) {
+        this.audit("system:recovery", "diagnosis_receipt_deferred", taskId,
+          { generation: attempt.generation, attempt_id: attempt.attempt_id, hold, duty: dutyId, host: String(attempt.host),
+            why: "no young healthy launch on this host — stamping now would re-arm dispatch into the same broken environment (BR#25199)" });
+      }
+      return false;
+    }
     try {
       const next = reduceExecution(current, { kind: "diagnosis_accepted", generation: attempt.generation,
         attempt_id: attempt.attempt_id, hold, duty: dutyId, accepted_by: acceptedBy }, "system:recovery", "", Date.now(), "legacy");
       this.state.storage.sql.exec(`UPDATE execution_state SET state=? WHERE task_id=?`, JSON.stringify(next), taskId);
+      // BR#25199 — by here the receipt gate has passed (a deferred acceptance
+      // returned false above), so the stamp IS admissible for fresh dispatch.
       this.version(taskId, "system:recovery", "diagnosis_accepted",
         `Accepted recovery diagnosis ${dutyId} stamped into the durable execution record — the scheduler's reservation owns the retry`,
         { generation: attempt.generation, attempt_id: attempt.attempt_id, hold, duty: dutyId });
@@ -24026,6 +24106,35 @@ export class KnowledgeHub {
       this.audit("system:recovery", "diagnosis_stamp_refused", taskId, { duty: dutyId, error: String(e).slice(0, 240) });
       return false;
     }
+  }
+
+  /** BR#25199 — the environment-health receipt: a dispatched run ON THIS HOST
+   *  signaled life within the BR#14696 healthy-launch window. The evidence is
+   *  exactly the sweep's own first-signal law: a claim younger than the
+   *  window whose post-claim signal exists — the BR#23279 durable probe (a
+   *  progress-ledger row newer than the claim, skew-tolerant) or the runner's
+   *  liveness vouch (session_alive_ts). Per host via the claim→token binding
+   *  and the token's host label. Fail-closed: no readable receipt is no
+   *  receipt, and a deferred reset is always the safe direction (the card
+   *  stays held; it never re-arms into an unproven environment). */
+  private hostHasYoungHealthyLaunch(host: string, now: number): boolean {
+    if (!host) return false;
+    try {
+      return !!this.one(
+        `SELECT 1 AS n
+           FROM executor_start_claims c
+           JOIN auth_tokens t ON t.id = c.token_id
+           JOIN artefacts a ON a.id = c.task_id AND a.status = 'in_progress'
+          WHERE t.label = ?
+            AND CAST(a.status_ts AS INTEGER) > ?
+            AND (EXISTS (SELECT 1 FROM artefact_versions v
+                          WHERE v.artefact_id = c.task_id AND v.action = 'progress'
+                            AND v.ts > CAST(a.status_ts AS INTEGER) + ${LAUNCH_SIGNAL_SKEW_MS})
+              OR json_extract(a.meta,'$.session_alive_ts') > CAST(a.status_ts AS INTEGER) + ${LAUNCH_SIGNAL_SKEW_MS})
+          LIMIT 1`,
+        host, now - LAUNCH_HEALTHY_LAUNCH_WINDOW_MS,
+      );
+    } catch { return false; }
   }
 
   /** BR#18198 — a covered attempt stays in the pool as schedulable work; the
@@ -24218,6 +24327,24 @@ export class KnowledgeHub {
             && review.phase === "accepted" && review.result.kind === "accepted_execution"
             && this.acceptAttemptDiagnosis(id, state, hold, dutyId, "system:recovery")) {
             this.diagnosisAcceptedSkip(id, state);
+            continue;
+          }
+          // BR#25199 — an accepted startup_reconcile duty whose stamp is
+          // receipt-DEFERRED (no young healthy launch on the host yet) must
+          // NOT re-arm a fresh duty: the acceptance is complete, the stamp
+          // completes the moment the receipt exists on a later pass. A
+          // throttled receipt names the wait; the card keeps its
+          // startup_reconcile hold (nothing re-arms into an unproven
+          // environment). Any OTHER stamp refusal is genuinely unreconciled
+          // work and falls through to the re-arm as before.
+          if (hold === "startup_reconcile"
+            && state.attempt && !state.attempt_diagnosis
+            && !this.hostHasYoungHealthyLaunch(String(state.attempt.host), Date.now())) {
+            if (!this.one(`SELECT seq FROM ledger WHERE kind='signal' AND action='diagnosis_receipt_deferred' AND artefact_id=? AND ts>? LIMIT 1`, id, Date.now() - 3_600_000)) {
+              this.audit("system:recovery", "diagnosis_receipt_deferred", id,
+                { generation: state.attempt.generation, attempt_id: state.attempt.attempt_id, hold, duty: dutyId,
+                  host: String(state.attempt.host), why: "accepted duty, stamp waits for an environment-health receipt (BR#25199)" });
+            }
             continue;
           }
         }
