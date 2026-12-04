@@ -169,6 +169,15 @@ unpublished worktree itself exits through its recorded discard when that
 deadline lapses, with the evidence already in the store; the ladder remains
 the backstop for records that missed their event.
 
+Evidence is bounded, not accumulating (BR#25360): identical payload content
+is content-addressed through a shared hardlink store (each capture pays a
+hash read, the bytes are stored once), a GONE verdict at the exit compacts
+the task's older captures immediately, and a sweep keeps the newest 2
+captures per task (`BRIDGE_EVIDENCE_KEEP`), compacts past a 6h TTL
+(`BRIDGE_EVIDENCE_TTL_HOURS`), clears crash-orphaned captures and
+garbage-collects unreferenced store blobs. Compaction stamps
+`compacted_at` into the manifest (always retained) and removes the payload.
+
 Adoption re-creates the ephemeral class (BR#25199): the disposal above strips
 `tmp/` and `logs/` from a Released record, and `adopt()` used to re-key the
 record on the `work/.git` check alone — so every repeat-card generation
