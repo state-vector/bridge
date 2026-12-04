@@ -163,13 +163,21 @@ it("settles a workflow-filename lane using only the proven exact workflow attemp
   expect((await settle()).body.decided).toBe("pending");
 
   const active = { ...run, run_attempt: 2, status: "in_progress", conclusion: null };
+  const earlierActive = { ...active, id: earlierRunId, html_url: earlierRunUrl };
+  expect((await facts("settling", { phase: "settling", active_run_id: earlierRunId, active_run_url: earlierRunUrl })).status).toBe(200);
+  expect((await observe([successful, earlierActive], gatewayTime + 1)).status).toBe(200);
+  expect((await facts("green", { phase: "covered", covered_by_sha: tip, covered_by_run_id: run.id,
+    covered_by_run_attempt: 1, covered_by_run_url: url })).status).toBe(200);
+  expect((await laneSnap(repo)).queue_facts.base_state.deploy_coverage.phase).toBe("covered");
+  expect((await settle()).body.decided).toBe("pending");
+
   expect((await facts("settling", { phase: "settling", active_run_id: run.id, active_run_url: url })).status).toBe(200);
-  expect((await observe([successful, active], gatewayTime + 1)).status).toBe(200);
+  expect((await observe([successful, active], gatewayTime + 2)).status).toBe(200);
   expect((await settle()).body.decided).toBe("pending");
 
   expect((await facts("green", { phase: "covered", covered_by_sha: tip, covered_by_run_id: run.id,
     covered_by_run_attempt: 2, covered_by_run_url: url })).status).toBe(200);
-  expect((await observe([{ ...successful, run_attempt: 2 }], gatewayTime + 2)).status).toBe(200);
+  expect((await observe([{ ...successful, run_attempt: 2 }], gatewayTime + 3)).status).toBe(200);
   expect((await settle("c".repeat(40))).status).toBeGreaterThanOrEqual(400);
   expect((await settle(tip, "unrelated")).status).toBeGreaterThanOrEqual(400);
   expect((await settle()).body.decided).toBe("landed");

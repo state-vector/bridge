@@ -5676,6 +5676,16 @@ export function verifiedWorkflowSettlement(input: {
   const coverage = parsed.data;
   if (coverage.tip_sha !== sha || coverage.covered_by_sha !== sha) return null;
 
+  // An aggregate coverage stamp can be fresher than the retained list of
+  // runs. The list itself must agree on the covering attempt, including
+  // older-ID retries that are still active.
+  const observedCoverage = reconcileDeployCoverage({
+    tipSha: sha, tipAgeSecs: coverage.tip_age_secs, required, workflowRuns: observation.runs,
+    baseVerdict: { verdict: "empty", red: [], green: 0, settling: [], unsettled: [] },
+  }).coverage;
+  if (observedCoverage.phase !== "covered" || observedCoverage.covered_by_run_id !== coverage.covered_by_run_id
+    || (observedCoverage.covered_by_run_attempt ?? 1) !== (coverage.covered_by_run_attempt ?? 1)) return null;
+
   const run = observation.runs.find(r => r.id === coverage.covered_by_run_id
     && (r.run_attempt ?? 1) === (coverage.covered_by_run_attempt ?? 1)
     && r.head_sha === sha && workflowPathMatches(r, file)
