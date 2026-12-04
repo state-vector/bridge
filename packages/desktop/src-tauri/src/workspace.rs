@@ -83,6 +83,49 @@ fn disposal_grace() -> Duration {
         .map(|minutes| Duration::from_secs(minutes.saturating_mul(60))).unwrap_or(DISPOSAL_GRACE)
 }
 
+/// BR#25360 — the evidence leak (the BR#6992 root cause): `ensure_exit_evidence`
+/// copies unique ignored inputs into `ledger/evidence/<id>/payload/` at every
+/// workspace exit and NOTHING retired them — measured on the gateway host at
+/// ~190GB/day (226GiB / 6,157 dirs in ~28h, 99% identical `layers/` binaries).
+/// The cure is three bounded retention authorities, all LOCAL (the ladder must
+/// not add hub exchanges; the hub audit stream + manifest already hold the
+/// durable verdict record — the payload is working material, not the record):
+/// - VERDICT: the release event already ran the exit-time task-liveness
+///   decision (the ONE hub exchange). A GONE verdict (task closed, or
+///   superseded by a newer claim — the bounce case) compacts the task's
+///   older captures immediately; the fresh capture stays.
+/// - LATEST-N: the per-pass sweep keeps the newest `BRIDGE_EVIDENCE_KEEP`
+///   captures per task (manifest `task` attribution) and compacts older ones.
+/// - TTL: a capture older than `BRIDGE_EVIDENCE_TTL_HOURS` (default 6h — the
+///   emergency cron's proven retention on this host) compacts regardless of
+///   count, so a task that never exits cleanly still cannot accumulate.
+/// Compaction removes `payload/` and stamps `compacted_at` into the manifest
+/// atomically AFTER the payload is gone; the KB manifest remains the record.
+const EVIDENCE_KEEP_PER_TASK: usize = 2;
+fn evidence_keep_per_task() -> usize {
+    std::env::var("BRIDGE_EVIDENCE_KEEP").ok().and_then(|v| v.parse::<usize>().ok())
+        .filter(|keep| *keep > 0).unwrap_or(EVIDENCE_KEEP_PER_TASK)
+}
+const EVIDENCE_PAYLOAD_TTL: Duration = Duration::from_secs(6 * 3600);
+fn evidence_payload_ttl() -> Duration {
+    std::env::var("BRIDGE_EVIDENCE_TTL_HOURS").ok().and_then(|v| v.parse::<u64>().ok())
+        .map(|hours| Duration::from_secs(hours.saturating_mul(3600))).unwrap_or(EVIDENCE_PAYLOAD_TTL)
+}
+/// A capture is atomic-by-manifest (the manifest lands last), so a
+/// manifest-less evidence dir older than this grace is a capture that died
+/// mid-copy (crash/restart) — an orphan above every retention bound, removed
+/// whole by the sweep. A live capture cannot survive this long.
+const EVIDENCE_CAPTURE_GRACE: Duration = Duration::from_secs(3600);
+/// The content-addressed store GC grace: a blob freshly written but not yet
+/// hardlinked by a concurrent capture reads nlink==1 for that window; never
+/// GC a blob younger than the grace (the hardlink fallback keeps correctness
+/// even in the race window, this just avoids the churn).
+const EVIDENCE_STORE_GC_GRACE: Duration = Duration::from_secs(3600);
+/// The sweep rides the reconcile pass but runs at most this often — parsing
+/// every manifest on the 30s pass cadence would be wasted work on a converged
+/// store; after a burst the sweep needs minutes, not seconds, to converge.
+const EVIDENCE_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all="snake_case")]
 enum CacheAuthority { ExclusiveAllocation, #[default] LegacyDiscovery }
@@ -307,9 +350,13 @@ struct LocalRef { reference: String, tip: String }
 
 /// BR#24611 §5.3 — the bounded evidence-extraction report the manifest
 /// records: what was copied, and every refusal (the cap law is recorded,
-/// never silent).
+/// never silent). The dedup fields (BR#25360) record the content-addressed
+/// store's hits: content bytes satisfied by an existing blob instead of a
+/// fresh store write — the manifest stays honest about both the captured
+/// content (the cap law counts it either way) and what the store actually
+/// absorbed.
 #[derive(Default)]
-struct Extraction { copied_bytes: u64, entries: usize, truncated: bool, truncated_entries: Vec<String> }
+struct Extraction { copied_bytes: u64, entries: usize, truncated: bool, truncated_entries: Vec<String>, dedup_bytes: u64, dedup_hits: usize }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -483,7 +530,11 @@ pub(super) struct Owner { cfg: DispatchConfig, ledger: PathBuf, allocations: Pat
     /// Allocation holds one) share these cells, so a pass started through any
     /// handle is visible to every other handle — per-clone copies would
     /// silence the crawl exactly as before.
-    pending_progress: std::sync::Arc<std::sync::Mutex<Option<PassProgress>>> }
+    pending_progress: std::sync::Arc<std::sync::Mutex<Option<PassProgress>>>,
+    /// BR#25360 — the evidence compaction sweep's last run (ms epoch, shared
+    /// through clones like the other cells): the sweep rides the reconcile
+    /// pass at most once per EVIDENCE_SWEEP_INTERVAL.
+    evidence_swept_at: std::sync::Arc<std::sync::atomic::AtomicU64> }
 
 /// A preparation holds its exact resource lock until launch intent is durable.
 /// The persistent InUse state then protects it across controller/worker swaps.
@@ -539,7 +590,7 @@ impl Owner {
         if !ledger.exists() { return Ok(vec![]); }
         Self { cfg: cfg.clone(), ledger, allocations,
             pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)) }.active_paths_for_task(task)
+            pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)), evidence_swept_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)) }.active_paths_for_task(task)
     }
 
     fn active_paths_for_task(&self, task: &str) -> Result<Vec<PathBuf>, String> {
@@ -569,7 +620,7 @@ impl Owner {
         // degrades to the pre-reserve behaviour.
         journal::ensure_reserve(&gateway_pipeline::root(&cfg)?);
         journal::ensure_reserve(Path::new(&cfg.workdir));
-        Ok(Self { cfg, ledger, allocations, pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)) })
+        Ok(Self { cfg, ledger, allocations, pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)), evidence_swept_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)) })
     }
     fn file(&self, id: &str) -> PathBuf { self.ledger.join(format!("{id}.json")) }
     fn archive_file(&self,id:&str)->PathBuf {self.ledger.join("archive").join(format!("{id}.json"))}
@@ -878,13 +929,13 @@ impl Owner {
                 // task-liveness decision (task status is fresh at exit),
                 // then the phase flip + stamp land durably before anything
                 // else runs.
-                self.stamp_exit_retention(&mut record);
+                let verdict = self.stamp_exit_retention(&mut record);
                 self.save(&record)?;
                 // The release effect is durable above; the disposal
                 // obligations run best-effort — a fault is recorded on the
                 // record for the ladder (the orphan sweeper) to heal, and
                 // never unwinds the release itself.
-                if let Err(error) = self.event_disposal(&mut record) {
+                if let Err(error) = self.event_disposal(&mut record, Some(&verdict)) {
                     crate::logging::emit("dispatch", "workspace", &format!("event disposal fault for {id}; ladder heals: {error}"));
                     record.error = Some(format!("event disposal (BR#24611 §5.2): {error}"));
                     record.retry_at = now_ms().saturating_add(30_000);
@@ -908,18 +959,24 @@ impl Owner {
     ///   per pass while the window lives;
     /// - unknown (hub unreachable): the allocation stamp stands unchanged —
     ///   the conservative full window; never a licence to destroy.
-    fn stamp_exit_retention(&self, record: &mut Resource) {
+    /// BR#25360 — the verdict is also RETURNED: it is the verdict landing
+    /// the evidence retention is bound to (a gone task retires its older
+    /// evidence captures at the same exit, `event_disposal`).
+    fn stamp_exit_retention(&self, record: &mut Resource) -> TaskLiveness {
         match self.task_liveness(record) {
             TaskLiveness::Gone { reason } => {
                 record.disposal_deadline = Some(now_ms().saturating_add(disposal_grace().as_millis() as u64));
                 record.retained_value = Some(format!("exit retention (BR#24611 §5.2): task liveness gone at exit ({reason}); supersede grace stamped"));
+                TaskLiveness::Gone { reason }
             },
             TaskLiveness::Adoptable { status } => {
                 record.disposal_deadline = Some(now_ms().saturating_add(worktree_ttl().as_millis() as u64));
                 record.retained_value = Some(format!("exit retention (BR#24611 §5.2): task open ({status}); adoptable window stamped"));
+                TaskLiveness::Adoptable { status }
             },
             TaskLiveness::Unknown { error } => {
                 record.retained_value = Some(format!("exit retention (BR#24611 §5.2): task liveness unavailable ({error}); conservative window holds"));
+                TaskLiveness::Unknown { error }
             },
         }
     }
@@ -932,8 +989,23 @@ impl Owner {
     /// proves the writer stopped (the live-writer fence), so the class
     /// retirement runs exactly like the Hold arm's — journalled child
     /// records through the same state machine, no additional fences.
-    fn event_disposal(&self, record: &mut Resource) -> Result<(), String> {
+    /// BR#25360 — `verdict` carries the exit-time task-liveness decision
+    /// when the caller has one (the release event): a GONE verdict is the
+    /// verdict LANDING, and it retires the task's older evidence captures
+    /// right here (the fresh capture of the terminal attempt stays). The
+    /// ladder's orphan path passes `None` — it must not add hub exchanges,
+    /// and the sweep's latest-N + TTL backstops still bound its evidence.
+    fn event_disposal(&self, record: &mut Resource, verdict: Option<&TaskLiveness>) -> Result<(), String> {
         self.ensure_exit_evidence(record)?;
+        // BR#25360 — verdict-lifecycle retention. Compaction faults are
+        // soft here (logged; the sweep re-converges every interval): the
+        // release is already durable and the payload is working material,
+        // never a reason to mark the record errored.
+        if let Some(TaskLiveness::Gone { reason }) = verdict {
+            if let Err(error) = self.compact_task_evidence(&record.id, record.task_lineage.as_ref().map(|ticket| ticket.task_id.as_str())) {
+                crate::logging::emit("dispatch", "workspace", &format!("evidence compaction (BR#25360) deferred to the sweep for {}: {error} (verdict: {reason})", record.id));
+            }
+        }
         // The reader fence is the SAME one the ladder's arms run: an open
         // descriptor under the root (a tail on the log, a straggler shell)
         // vetoes the class disposal — the fault is recorded and the ladder
@@ -948,6 +1020,15 @@ impl Owner {
     }
     fn evidence_dir(&self, id: &str) -> PathBuf { self.ledger.join("evidence").join(id) }
     fn evidence_manifest(&self, id: &str) -> PathBuf { self.evidence_dir(id).join("manifest.json") }
+    /// BR#25360 — the shared content-addressed evidence store: blobs keyed
+    /// by SHA-256, sharded by their first byte, hardlinked into each
+    /// capture's payload tree. The near-identical `layers/` binaries the
+    /// host measured (the same 62MiB libduckdb.so per capture) cost their
+    /// bytes ONCE here; every further capture pays a hash read plus a
+    /// hardlink — KB-scale metadata, not 37MiB of bytes. Deletion needs no
+    /// separate refcount: payload trees hold links, and a sweep removes
+    /// blobs whose link count fell back to 1 past the grace window.
+    fn evidence_store(&self) -> PathBuf { self.ledger.join("evidence-store") }
     /// BR#24611 §5.3 — the extraction proof, BY CONTENT (the same law as
     /// `reset_proof`): a manifest whose `resource_id` matches the record.
     /// The manifest is written atomically LAST, so its presence proves the
@@ -973,6 +1054,7 @@ impl Owner {
         let mut report = Extraction::default();
         let work = record.location.work();
         let payload = self.evidence_dir(&record.id).join("payload");
+        let store = self.evidence_store();
         // Sources: unique ignored inputs per repository …
         let mut repositories_list = Vec::new();
         repositories(&work, &mut repositories_list)?;
@@ -983,13 +1065,13 @@ impl Owner {
                 let entry = entry.trim_end_matches('/');
                 if disposable(entry.rsplit('/').next().unwrap_or("")) { continue; } // cache by class, never evidence
                 if entry.split('/').any(|part| part.is_empty() || part == "..") { continue; } // never escape the repo layout
-                Self::copy_evidence_entry(&repository.join(entry), &payload.join(format!("repo-{index}")).join(entry), &mut budget, &mut report)?;
+                Self::copy_evidence_entry(&repository.join(entry), &payload.join(format!("repo-{index}")).join(entry), &mut budget, &mut report, &store)?;
             }
         }
         // … and the run's output log (the ephemeral class below dies with it).
         let output = record.location.root().join("logs/output.jsonl");
         if output.is_file() {
-            Self::copy_evidence_entry(&output, &payload.join("logs").join("output.jsonl"), &mut budget, &mut report)?;
+            Self::copy_evidence_entry(&output, &payload.join("logs").join("output.jsonl"), &mut budget, &mut report, &store)?;
         }
         // The manifest rides the BR#22672 discard-receipt inventory (one
         // inventory authority): HEADs, subjects, dirty lists, refs, stash,
@@ -1005,6 +1087,8 @@ impl Owner {
             "entries_count": report.entries,
             "truncated": report.truncated,
             "truncated_entries": report.truncated_entries,
+            "dedup_bytes": report.dedup_bytes,
+            "dedup_hits": report.dedup_hits,
             "inventory": serde_json::to_value(&receipt).map_err(|e| e.to_string())?,
         });
         journal::write_file(&self.evidence_manifest(&record.id), &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?)?;
@@ -1013,7 +1097,17 @@ impl Owner {
     /// One bounded whole-file copy. Refusals (over the remaining budget)
     /// are recorded, never partial: the cap law is about the copy decision,
     /// and a truncated store must never hold a torn file.
-    fn copy_evidence_entry(source: &Path, target: &Path, budget: &mut u64, report: &mut Extraction) -> Result<(), String> {
+    ///
+    /// BR#25360 — the copy is CONTENT-ADDRESSED through the shared store:
+    /// hash the source, link the store blob into the payload tree. The first
+    /// capture of a given content pays one store write; every later capture
+    /// of identical content pays a hash read plus a hardlink (the measured
+    /// leak was the same 62MiB layer binary re-copied per capture). A store
+    /// write or hardlink that cannot land (storage full, GC race, a
+    /// filesystem without hardlinks) falls back to a plain copy — evidence
+    /// correctness never depends on the store, and the refusal/hit is
+    /// recorded in the report either way.
+    fn copy_evidence_entry(source: &Path, target: &Path, budget: &mut u64, report: &mut Extraction, store: &Path) -> Result<(), String> {
         let metadata = match fs::symlink_metadata(source) {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), // vanished mid-listing
@@ -1026,7 +1120,7 @@ impl Owner {
             for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?.path();
                 let name = entry.file_name().ok_or("evidence entry without a name")?.to_string_lossy().into_owned();
-                Self::copy_evidence_entry(&entry, &target.join(name), budget, report)?;
+                Self::copy_evidence_entry(&entry, &target.join(name), budget, report, store)?;
             }
             return Ok(());
         }
@@ -1037,11 +1131,214 @@ impl Owner {
             return Ok(());
         }
         if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        fs::copy(source, target).map_err(|e| e.to_string())?;
+        let dedup_hit = match Self::store_blob(source, length, store) {
+            Ok((blob, freshly_written)) => {
+                // A dedup HIT is content served by an existing blob; a fresh
+                // store write paid the bytes once and is not a hit.
+                let hit = freshly_written.is_none();
+                if fs::hard_link(&blob, target).is_err() {
+                    // Link refused (cross-device is impossible inside one
+                    // ledger; GC raced the blob away; exotic filesystem):
+                    // fall back to the blob if it is there, else the source.
+                    let linked_from = if blob.is_file() { blob.clone() } else { source.to_path_buf() };
+                    fs::copy(&linked_from, target).map_err(|e| e.to_string())?;
+                }
+                hit
+            },
+            Err(refusal) => {
+                // The store cannot serve this entry (hash/write fault — the
+                // storage-full class): record the refusal and copy plainly,
+                // never partial, never silent.
+                if report.truncated_entries.len() < 50 { report.truncated_entries.push(format!("{} ({refusal})", source.display())); }
+                fs::copy(source, target).map_err(|e| e.to_string())?;
+                false
+            },
+        };
         *budget = budget.saturating_sub(length);
         report.copied_bytes = report.copied_bytes.saturating_add(length);
         report.entries += 1;
+        if dedup_hit { report.dedup_bytes = report.dedup_bytes.saturating_add(length); report.dedup_hits += 1; }
         Ok(())
+    }
+    /// BR#25360 — resolve (or publish) the store blob for a source file's
+    /// content. `Ok((blob, None))` = dedup hit (the blob already existed, no
+    /// new bytes); `Ok((blob, Some(())))` = a fresh store write paid the
+    /// bytes this once; `Err(refusal)` = the store cannot serve this entry.
+    /// The publish is atomic (temp inside the shard dir + rename), so a
+    /// concurrent capture either sees the complete blob or publishes its own
+    /// identical one — rename over an existing blob is a no-op win, and a
+    /// lost publish race still leaves SOME complete blob at the key.
+    fn store_blob(source: &Path, length: u64, store: &Path) -> Result<(PathBuf, Option<()>), String> {
+        let hash = Self::sha256_hex(source)?;
+        let shard = store.join(&hash[..2]);
+        let blob = shard.join(&hash);
+        if blob.is_file() { return Ok((blob, None)); }
+        fs::create_dir_all(&shard).map_err(|e| e.to_string())?;
+        let tmp = shard.join(format!(".tmp-{}-{}", std::process::id(), journal::stable_key(&[&hash, &length.to_string()])));
+        let copied = fs::copy(source, &tmp).map_err(|e| e.to_string())?;
+        if copied != length {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("store copy shortened: {copied} of {length}"));
+        }
+        let published = fs::rename(&tmp, &blob);
+        if published.is_err() {
+            // Either the blob appeared concurrently (use it) or the rename
+            // failed for real — either way discard the temp and re-check.
+            let _ = fs::remove_file(&tmp);
+            if blob.is_file() { return Ok((blob, None)); }
+            return Err(format!("store publish failed: {}", published.unwrap_err()));
+        }
+        Ok((blob, Some(())))
+    }
+    /// BR#25360 — streaming SHA-256 of a file, hex-encoded. Content identity
+    /// for the evidence store (not a security boundary): the same
+    /// hand-rolled-primitive convention as the journal's stable_key, with
+    /// the standard known-answer vectors proved in the tests.
+    fn sha256_hex(path: &Path) -> Result<String, String> {
+        use std::io::Read;
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut state = Sha256::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut chunk).map_err(|e| e.to_string())?;
+            if read == 0 { break; }
+            state.update(&chunk[..read]);
+        }
+        Ok(state.finish_hex())
+    }
+    /// BR#25360 — verdict-linked compaction: retire every OTHER capture of
+    /// this task. Bound to the exit-time GONE verdict (task closed, or
+    /// superseded by a newer claim — the bounce case): the hub audit stream
+    /// + the manifests are the durable record, so the superseded attempts'
+    /// payloads have no future reader. `keep_id` (the fresh capture that
+    /// just landed) always survives this call.
+    fn compact_task_evidence(&self, keep_id: &str, task: Option<&str>) -> Result<(), String> {
+        let Some(task) = task else { return Ok(()) };
+        let dir = self.ledger.join("evidence");
+        let entries = match fs::read_dir(&dir) { Ok(entries) => entries, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e.to_string()) };
+        let mut faults = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let Some(id) = path.file_name().and_then(|name| name.to_str()) else { continue };
+            if id == keep_id { continue; }
+            let manifest = match fs::read(self.evidence_manifest(id)) { Ok(bytes) => bytes, Err(_) => continue };
+            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest) else { continue }; // corrupt manifest: never fenced by this path alone
+            if manifest["task"].as_str() != Some(task) { continue; }
+            if manifest.get("compacted_at").is_some_and(|at| at.is_u64()) { continue; } // already compacted
+            if let Err(error) = self.compact_evidence_payload(id) { faults.push(format!("{id}: {error}")); }
+        }
+        if faults.is_empty() { Ok(()) } else { Err(faults.join("; ")) }
+    }
+    /// BR#25360 — the per-pass evidence sweep (cadence-gated): the local
+    /// retention authorities over `ledger/evidence/`. Per-capture faults
+    /// demote to sweep faults (BR#24197 law): one unreadable capture never
+    /// aborts the sweep that converges every other one.
+    fn maybe_compact_evidence(&self) {
+        let now = now_ms();
+        let last = self.evidence_swept_at.load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < EVIDENCE_SWEEP_INTERVAL.as_millis() as u64 { return; }
+        self.evidence_swept_at.store(now, std::sync::atomic::Ordering::Relaxed);
+        if let Err(error) = self.compact_evidence() {
+            crate::logging::emit("dispatch", "workspace", &format!("evidence compaction sweep fault (BR#25360); retried next interval: {error}"));
+        }
+    }
+    fn compact_evidence(&self) -> Result<(), String> {
+        let dir = self.ledger.join("evidence");
+        let entries = match fs::read_dir(&dir) { Ok(entries) => entries, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e.to_string()) };
+        // One pass over the manifests: per-task, newest first.
+        let mut captures: Vec<(String, String, u64)> = Vec::new(); // (id, task, at)
+        let mut orphans = Vec::new();
+        let mut faults = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let Some(id) = path.file_name().and_then(|name| name.to_str().map(str::to_owned)) else { continue };
+            match fs::read(self.evidence_manifest(&id)) {
+                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(manifest) => captures.push((id, manifest["task"].as_str().unwrap_or("").to_owned(), manifest["at"].as_u64().unwrap_or(0))),
+                    Err(_) => faults.push(format!("{id}: manifest unreadable; capture left untouched")),
+                },
+                Err(_) => {
+                    // No manifest = a capture that died mid-copy (the
+                    // manifest lands atomically last), or a legacy dir
+                    // predating manifests. Above the capture grace it is an
+                    // orphan above every retention bound: removed whole.
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) => {
+                            let age = std::time::SystemTime::now().duration_since(metadata.modified().unwrap_or(std::time::UNIX_EPOCH)).unwrap_or_default();
+                            if age > EVIDENCE_CAPTURE_GRACE { orphans.push(path); }
+                        },
+                        Err(_) => {},
+                    }
+                },
+            }
+        }
+        // The retention decision per task: newest EVIDENCE_KEEP_PER_TASK
+        // survive; everything older compacts. The TTL is the independent
+        // backstop (a capture past it compacts regardless of its rank), so
+        // even a pathological single-task burst converges to the bound.
+        let keep = evidence_keep_per_task();
+        let ttl_deadline = now_ms().saturating_sub(evidence_payload_ttl().as_millis() as u64);
+        captures.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+        let mut compact = std::collections::HashSet::new();
+        let mut per_task_rank: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (id, task, at) in &captures {
+            let rank = per_task_rank.entry(task.clone()).or_insert(0);
+            *rank += 1;
+            if *rank > keep || *at < ttl_deadline { compact.insert(id.clone()); }
+        }
+        for id in &compact {
+            if let Err(error) = self.compact_evidence_payload(id) { faults.push(format!("{id}: {error}")); }
+        }
+        for path in orphans {
+            if let Err(error) = fs::remove_dir_all(&path) {
+                if error.kind() != io::ErrorKind::NotFound { faults.push(format!("{}: orphan capture: {}", path.display(), error)); }
+            } else {
+                crate::logging::emit("dispatch", "workspace", &format!("removed orphaned evidence capture (BR#25360): {}", path.display()));
+            }
+        }
+        self.gc_evidence_store();
+        if faults.is_empty() { Ok(()) } else { Err(faults.join("; ")) }
+    }
+    /// Compact ONE capture: the payload goes first (the expensive bytes),
+    /// the `compacted_at` stamp lands atomically afterwards — a crash
+    /// between the two leaves the payload gone and the manifest unstamped,
+    /// and the next sweep finishes it (payload removal is idempotent). The
+    /// manifest itself (KB) always survives: it is the durable record.
+    fn compact_evidence_payload(&self, id: &str) -> Result<(), String> {
+        let manifest_path = self.evidence_manifest(id);
+        let bytes = fs::read(&manifest_path).map_err(|e| e.to_string())?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let payload = self.evidence_dir(id).join("payload");
+        match fs::remove_dir_all(&payload) {
+            Ok(()) => {},
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.to_string()),
+        }
+        manifest["compacted_at"] = json!(now_ms());
+        journal::write_file(&manifest_path, &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?)
+    }
+    /// The store's refcount is the filesystem link count: payload trees
+    /// hold hardlinks, and a blob back down to nlink==1 is referenced by no
+    /// capture. Past the grace window (a concurrent capture may be between
+    /// hash and hardlink) it is unlinkable. Stale `.tmp-*` publishes die
+    /// here too — a crash mid-publish must not accumulate temp copies.
+    fn gc_evidence_store(&self) {
+        let store = self.evidence_store();
+        let Ok(shards) = fs::read_dir(&store) else { return };
+        let grace_ago = std::time::SystemTime::now() - EVIDENCE_STORE_GC_GRACE;
+        for shard in shards.flatten() {
+            let Ok(blobs) = fs::read_dir(shard.path()) else { continue };
+            for blob in blobs.flatten() {
+                let path = blob.path();
+                let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
+                if !metadata.is_file() { continue; }
+                let stale = metadata.modified().map(|modified| modified < grace_ago).unwrap_or(false);
+                if !stale { continue; }
+                let unlinkable = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(".tmp-"))
+                    || std::os::unix::fs::MetadataExt::nlink(&metadata) <= 1;
+                if unlinkable { let _ = fs::remove_file(&path); }
+            }
+        }
     }
     pub fn output_path(&self, ticket: &Ticket) -> Result<Option<PathBuf>, String> {
         let id = journal::stable_key(&[&ticket.task_id, &ticket.session]);
@@ -1088,6 +1385,14 @@ impl Owner {
         if let Err(error) = legacy::adopt(self) {
             if !journal::is_storage_full(&error) { return Err(error); }
         }
+        // BR#25360 — the evidence compaction sweep rides the pass (gated to
+        // its own interval, never the 30s cadence): verdict-lifecycle
+        // retention already ran at the release event; this backstops the
+        // ladder-orphan captures with latest-N-per-task + TTL, clears
+        // crash-orphaned partial captures, and GCs the content store. The
+        // sweep frees the bytes the ladder's budget leg starves for, and a
+        // sweep fault never aborts the pass.
+        self.maybe_compact_evidence();
         // BR#24197 — the listing is fault-tolerant per record: one unreadable
         // record (truncated/foreign file, permission fault) is demoted to a
         // pass fault and skipped; the pass reconciles every OTHER record. The
@@ -1471,7 +1776,7 @@ impl Owner {
                 // event-released record instead of waiting for a Hold arm.
                 record.disposal_deadline = Some(now_ms().saturating_add(worktree_ttl().as_millis() as u64));
                 self.save(record)?;
-                self.event_disposal(record)?; },
+                self.event_disposal(record, None)?; },
             Phase::LegacyUnproved => { legacy::prove(self, record)?; },
             _ => {},
         }
@@ -2741,3 +3046,86 @@ pub(super) fn pin_available_bytes(value: Option<u64>) {
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
 mod tests;
+
+/// BR#25360 — minimal SHA-256 (FIPS 180-4) for evidence content identity:
+/// the shared store dedups payload by content hash. Not a security
+/// boundary; the same in-repo-primitive convention as the journal's
+/// `stable_key` (a persistence contract not delegated to a dependency),
+/// with the standard known-answer vectors proved in the tests.
+struct Sha256 { state: [u32; 8], buffer: [u8; 64], buffered: usize, length: u64 }
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    fn new() -> Self {
+        Sha256 { state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], buffer: [0; 64], buffered: 0, length: 0 }
+    }
+    fn update(&mut self, data: &[u8]) {
+        self.length = self.length.wrapping_add(data.len() as u64);
+        self.absorb(data);
+    }
+    /// The compression core: fills the 64-byte block buffer, compresses
+    /// whole blocks, keeps the tail. (Padding reuses it without counting
+    /// length — `length` is already folded into the padded bits below.)
+    fn absorb(&mut self, mut data: &[u8]) {
+        if self.buffered > 0 {
+            let take = (64 - self.buffered).min(data.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
+            self.buffered += take;
+            data = &data[take..];
+            if self.buffered == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffered = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffered = data.len();
+        }
+    }
+    fn finish_hex(mut self) -> String {
+        let bits = self.length.wrapping_mul(8);
+        self.absorb(&[0x80]);
+        while self.buffered != 56 { self.absorb(&[0]); }
+        self.absorb(&bits.to_be_bytes());
+        self.state.iter().map(|word| format!("{word:08x}")).collect()
+    }
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for t in 16..64 {
+            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+            w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for t in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[t]).wrapping_add(w[t]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g; g = f; f = e; e = d.wrapping_add(temp1);
+            d = c; c = b; b = a; a = temp1.wrapping_add(temp2);
+        }
+        let deltas = [a, b, c, d, e, f, g, h];
+        for (state, delta) in self.state.iter_mut().zip(deltas) { *state = state.wrapping_add(delta); }
+    }
+}

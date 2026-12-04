@@ -29,7 +29,7 @@ impl Sandbox {
         let ledger = self.0.join("journal"); let allocations = self.0.join("disk/workspaces");
         fs::create_dir_all(&ledger).unwrap(); fs::create_dir_all(&allocations).unwrap();
         Owner { cfg, ledger, allocations: allocations.canonicalize().unwrap(),
-            pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)) }
+            pending_faults: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), pending_progress: std::sync::Arc::new(std::sync::Mutex::new(None)), evidence_swept_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)) }
     }
 }
 impl Drop for Sandbox {
@@ -2125,4 +2125,216 @@ fn the_evidence_cap_refuses_whole_files_records_truncation_and_never_tears() {
     assert!(!payload.join("repo-0/.quality/huge.bin").exists(),"a refusal is never a torn copy");
     assert_eq!(fs::read_to_string(payload.join("repo-0/.quality/small")).unwrap(),"precise");
     assert_eq!(fs::read(payload.join("logs/output.jsonl")).unwrap().len(),1024);
+}
+
+// BR#25360 — the evidence retention root-fix. The store dedups content;
+// the verdict lands via the exit liveness; the sweep bounds accumulation.
+
+fn sha256_of_file(path:&std::path::Path)->String{
+    let mut state=Sha256::new();
+    state.update(&fs::read(path).unwrap());
+    state.finish_hex()
+}
+
+#[test]
+fn sha256_known_answer_vectors() {
+    let mut state=crate::dispatch::workspace::Sha256::new();
+    assert_eq!(state.finish_hex(),"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","empty input (FIPS 180-4)");
+    let mut state=crate::dispatch::workspace::Sha256::new();
+    state.update(b"abc");
+    assert_eq!(state.finish_hex(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","'abc'");
+    let mut state=crate::dispatch::workspace::Sha256::new();
+    state.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    assert_eq!(state.finish_hex(),"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1","the 448-bit vector exercises padding across block boundaries");
+    let mut state=crate::dispatch::workspace::Sha256::new();
+    for _ in 0..1000 { state.update(&[b'a';1000]); } // 1,000,000 x 'a' in non-64-multiple chunks
+    assert_eq!(state.finish_hex(),"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0","the million-'a' vector exercises chunked updates");
+}
+
+fn evidence_manifest_value(owner:&Owner,id:&str)->serde_json::Value{
+    serde_json::from_slice(&fs::read(owner.ledger.join("evidence").join(id).join("manifest.json")).unwrap()).unwrap()
+}
+fn evidence_payload_dir(owner:&Owner,id:&str)->std::path::PathBuf{ owner.ledger.join("evidence").join(id).join("payload") }
+fn backdate_mtime(path:&std::path::Path,seconds_ago:i64){
+    let cpath=std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let now=unsafe{libc::time(std::ptr::null_mut())};
+    let times=[libc::timeval{tv_sec:now-seconds_ago,tv_usec:0},libc::timeval{tv_sec:now-seconds_ago,tv_usec:0}];
+    let rc=unsafe{libc::utimes(cpath.as_ptr(),times.as_ptr())};
+    assert_eq!(rc,0,"utimes backdate on {}",path.display());
+}
+
+/// The measured leak shape: identical ignored binaries per capture. Two
+/// captures of the same task with byte-identical big files must produce ONE
+/// store blob and payload trees that hold LINKS to it — the second capture
+/// pays a hash read, not the bytes.
+#[test]
+fn evidence_capture_dedups_identical_layers_through_the_shared_store() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    fs::write(source.join(".gitignore"),"blob.bin\n").unwrap();
+    git(&source,&["add",".gitignore"]).unwrap();
+    git(&source,&["commit","-m","Declare layer binaries ignored"]).unwrap();
+    let store=owner.ledger.join("evidence-store");
+    let big=vec![7u8;1024*1024];
+    let mut ids=Vec::new();
+    for session in ["attempt-1","attempt-2"] {
+        let t=Ticket{task_id:"br25360-dedup".into(),session:session.into()};
+        let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+        fs::write(a.work.join("blob.bin"),&big).unwrap();
+        a.bind(&attempt(&t)).unwrap();drop(a);
+        owner.release(&released(&attempt(&t))).unwrap();
+        ids.push(journal::stable_key(&[&t.task_id,&t.session]));
+    }
+    let first=evidence_manifest_value(&owner,&ids[0]);let second=evidence_manifest_value(&owner,&ids[1]);
+    assert_eq!(first["dedup_hits"],0,"the first capture pays the store write");
+    assert_eq!(second["dedup_bytes"],1024*1024,"the second capture's identical content is a dedup hit: {:?}",second);
+    assert_eq!(second["dedup_hits"],1);
+    // ONE blob for the shared content, linked from both payloads.
+    let mut blobs=Vec::new();
+    for shard in fs::read_dir(&store).unwrap() { for blob in fs::read_dir(shard.unwrap().path()).unwrap() { blobs.push(blob.unwrap().path()); } }
+    assert_eq!(blobs.len(),1,"identical content is stored once: {:?}",blobs);
+    let link_a=evidence_payload_dir(&owner,&ids[0]).join("repo-0/blob.bin");
+    let link_b=evidence_payload_dir(&owner,&ids[1]).join("repo-0/blob.bin");
+    assert_eq!(sha256_of_file(&link_a),sha256_of_file(&blobs[0]),"the payload link reads the stored content");
+    let meta_a=fs::symlink_metadata(&link_a).unwrap();let meta_b=fs::symlink_metadata(&link_b).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(meta_a.ino(),meta_b.ino(),"both payload trees hardlink the same blob (dedup, not two copies)");
+    assert!(meta_b.nlink()>=2,"the store blob counts its payload links");
+}
+
+/// Verdict-lifecycle retention: the exit-time GONE verdict (task closed) is
+/// the verdict landing — the just-released capture stays, the task's OLDER
+/// captures compact immediately, no sweep wait, no extra hub exchange.
+#[test]
+fn verdict_gone_compacts_older_task_evidence_at_the_exit() {
+    let sandbox=Sandbox::new();let mut owner=sandbox.owner();
+    let hub=Hub::new(|request| if request["params"]["name"]=="get_artefact" {
+        Some(json!({"id":"br25360-verdict","type":"task","status":"done","meta":{}}))
+    } else { None });
+    owner.cfg.url=hub.url.clone();
+    ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    fs::write(source.join(".gitignore"),"blob.bin\n").unwrap();
+    git(&source,&["add",".gitignore"]).unwrap();
+    git(&source,&["commit","-m","Declare layer binaries ignored"]).unwrap();
+    for (index,session) in ["attempt-1","attempt-2"].into_iter().enumerate() {
+        let t=Ticket{task_id:"br25360-verdict".into(),session:session.into()};
+        let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+        fs::write(a.work.join("blob.bin"),vec![index as u8;4096]).unwrap();
+        a.bind(&attempt(&t)).unwrap();drop(a);
+        owner.release(&released(&attempt(&t))).unwrap();
+    }
+    let older=journal::stable_key(&["br25360-verdict","attempt-1"]);
+    let newer=journal::stable_key(&["br25360-verdict","attempt-2"]);
+    assert!(evidence_manifest_value(&owner,&older).get("compacted_at").is_some(),"the superseded attempt's evidence compacted at the newer exit");
+    assert!(!evidence_payload_dir(&owner,&older).exists(),"the compacted payload is gone");
+    assert_eq!(evidence_manifest_value(&owner,&older)["resource_id"],older.as_str(),"the manifest (the durable record) survives compaction");
+    assert!(evidence_payload_dir(&owner,&newer).join("repo-0/blob.bin").exists(),"the terminal attempt's fresh capture stays");
+}
+
+/// The sweep's latest-N bound: three captures of one task converge to the
+/// newest two; the compacted one keeps its manifest, loses its payload.
+#[test]
+fn the_sweep_keeps_latest_n_captures_per_task_and_stamps_compaction() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    fs::write(source.join(".gitignore"),"blob.bin\n").unwrap();
+    git(&source,&["add",".gitignore"]).unwrap();
+    git(&source,&["commit","-m","Declare layer binaries ignored"]).unwrap();
+    let mut ids=Vec::new();
+    for (index,session) in ["attempt-1","attempt-2","attempt-3"].into_iter().enumerate() {
+        let t=Ticket{task_id:"br25360-latestn".into(),session:session.into()};
+        let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+        fs::write(a.work.join("blob.bin"),vec![index as u8+1;4096]).unwrap();
+        a.bind(&attempt(&t)).unwrap();drop(a);
+        owner.release(&released(&attempt(&t))).unwrap();
+        ids.push(journal::stable_key(&[&t.task_id,&t.session]));
+    }
+    owner.compact_evidence().unwrap();
+    let compacted=ids.iter().filter(|id| evidence_manifest_value(&owner,id).get("compacted_at").is_some()).count();
+    assert_eq!(compacted,1,"latest-N=2 keeps the two newest captures: {:?}",ids.iter().map(|id| (id,evidence_manifest_value(&owner,id).get("compacted_at").is_some())).collect::<Vec<_>>());
+    for id in &ids {
+        let manifest=evidence_manifest_value(&owner,id);
+        assert_eq!(manifest["resource_id"],id.as_str(),"the manifest always survives");
+        if manifest.get("compacted_at").is_some() { assert!(!evidence_payload_dir(&owner,id).exists(),"compacted payload removed"); }
+        else { assert!(evidence_payload_dir(&owner,id).join("repo-0/blob.bin").exists(),"retained capture keeps its payload"); }
+    }
+    // Idempotent: a second sweep converges to the same end state, no faults.
+    owner.compact_evidence().unwrap();
+    assert_eq!(ids.iter().filter(|id| evidence_manifest_value(&owner,id).get("compacted_at").is_some()).count(),1);
+}
+
+/// The TTL backstop: a capture past the retention window compacts even at
+/// rank 1 — a task that never exits cleanly still cannot accumulate.
+#[test]
+fn the_ttl_backstop_compacts_a_stale_capture_even_at_rank_one() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    fs::write(source.join(".gitignore"),"blob.bin\n").unwrap();
+    git(&source,&["add",".gitignore"]).unwrap();
+    git(&source,&["commit","-m","Declare layer binaries ignored"]).unwrap();
+    let t=Ticket{task_id:"br25360-ttl".into(),session:"attempt-1".into()};
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    fs::write(a.work.join("blob.bin"),vec![9u8;4096]).unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    // Backdate the capture's `at` beyond the 6h TTL.
+    let manifest_path=owner.ledger.join("evidence").join(&id).join("manifest.json");
+    let mut manifest=evidence_manifest_value(&owner,&id);
+    manifest["at"]=json!(manifest["at"].as_u64().unwrap()-7*3600*1000);
+    fs::write(&manifest_path,serde_json::to_vec(&manifest).unwrap()).unwrap();
+    owner.compact_evidence().unwrap();
+    assert!(evidence_manifest_value(&owner,&id).get("compacted_at").is_some(),"the stale capture compacts despite being the task's newest");
+    assert!(!evidence_payload_dir(&owner,&id).exists());
+    assert_eq!(evidence_manifest_value(&owner,&id)["task"],"br25360-ttl");
+}
+
+/// Crash mid-capture: a manifest-less evidence dir is a dead capture; past
+/// the capture grace the sweep removes it whole — no orphaned partial
+/// payload above any retention bound. A fresh manifest-less dir (a LIVE
+/// capture) is never touched.
+#[test]
+fn the_sweep_removes_crash_orphaned_captures_but_never_a_live_one() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();
+    let dead=owner.ledger.join("evidence").join("dead-capture");
+    fs::create_dir_all(dead.join("payload/repo-0")).unwrap();
+    fs::write(dead.join("payload/repo-0/partial.bin"),vec![0u8;1024]).unwrap();
+    let live=owner.ledger.join("evidence").join("live-capture");
+    fs::create_dir_all(live.join("payload")).unwrap();
+    fs::write(live.join("payload/partial.bin"),vec![0u8;1024]).unwrap();
+    backdate_mtime(&dead,2*3600);
+    owner.compact_evidence().unwrap();
+    assert!(!dead.exists(),"the orphaned dead capture is removed whole");
+    assert!(live.exists(),"a live capture inside the grace window is untouched");
+    assert!(live.join("payload/partial.bin").exists());
+}
+
+/// Store GC: when the last capture referencing a blob compacts, the blob
+/// (nlink back to 1, past the grace window) unlinks — the store never
+/// accumulates dead content. A YOUNG nlink==1 blob (a capture mid-link)
+/// survives the grace window.
+#[test]
+fn the_store_gc_unlinks_blobs_whose_last_capture_compacted() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    fs::write(source.join(".gitignore"),"blob.bin\n").unwrap();
+    git(&source,&["add",".gitignore"]).unwrap();
+    git(&source,&["commit","-m","Declare layer binaries ignored"]).unwrap();
+    let t=Ticket{task_id:"br25360-gc".into(),session:"attempt-1".into()};
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    fs::write(a.work.join("blob.bin"),vec![3u8;8192]).unwrap();
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    let store=owner.ledger.join("evidence-store");
+    let blob=||{let mut found=None;for shard in fs::read_dir(&store).unwrap(){for b in fs::read_dir(shard.unwrap().path()).unwrap(){found=Some(b.unwrap().path());}}found};
+    assert!(blob().is_some(),"the capture published its blob");
+    // A YOUNG blob with nlink==1 (if the payload link somehow dropped) is
+    // grace-protected: compaction alone must not unlink it this sweep.
+    fs::remove_file(evidence_payload_dir(&owner,&id).join("repo-0/blob.bin")).unwrap();
+    owner.compact_evidence().unwrap();
+    assert!(blob().is_some(),"a young blob survives the GC grace window");
+    // Past the grace window the unreferenced blob unlinks.
+    backdate_mtime(&blob().unwrap(),2*3600);
+    owner.compact_evidence().unwrap();
+    assert!(blob().is_none(),"the unreferenced blob is gone from the store");
 }
