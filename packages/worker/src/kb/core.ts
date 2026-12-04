@@ -5217,10 +5217,8 @@ export function reconcileDeployCoverage(input: {
   const lastGreenSha = newestGreen?.head_sha ? newestGreen.head_sha : null;
   const lastGreenRunId = newestGreen?.id ?? null;
 
-  // (D) Redundant queued runs per head_sha:
-  // If a head_sha already has an in_progress or completed/success deploy run,
-  // any queued/waiting/pending/requested deploy run for that same head_sha is redundant.
-  // If a head_sha has multiple queued runs, all but the newest queued run are redundant.
+  // (D) Same-head coverage only makes first-attempt push runs redundant.
+  // Explicit dispatches can request stronger proof and retries can resume it.
   const bySha = new Map<string, DeployWorkflowRun[]>();
   for (const r of deployRuns) {
     const sha = (r.head_sha ?? "").trim();
@@ -5236,7 +5234,9 @@ export function reconcileDeployCoverage(input: {
         isInProgressWorkflowStatus(r.status) ||
         ((r.status ?? "").toLowerCase() === "completed" && (r.conclusion ?? "").toLowerCase() === "success"),
     );
-    const queued = list.filter((r) => isQueuedWorkflowStatus(r.status));
+    const queued = list.filter((r) =>
+      isQueuedWorkflowStatus(r.status) && r.event === "push" && r.run_attempt === 1,
+    );
     if (hasActiveOrGreen) {
       for (const q of queued) {
         if (q.id > 0 && !cancelRunIds.includes(q.id)) cancelRunIds.push(q.id);

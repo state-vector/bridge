@@ -2473,6 +2473,7 @@ describe("BR#5674 P1 + P4 — empty-is-loud base classifier + starvation ask/dut
       },
       {
         id: 41798949143,
+        run_attempt: 1,
         name: "Deploy Dev",
         path: ".github/workflows/deploy-dev.yml",
         head_sha: prevGreenTip,
@@ -2495,6 +2496,23 @@ describe("BR#5674 P1 + P4 — empty-is-loud base classifier + starvation ask/dut
     expect(planSettling.cancel_run_ids).toEqual([41798949143]);
     expect(planSettling.dispatch_workflow).toBeNull();
     expect(planSettling.coverage.phase).toBe("settling");
+
+    for (const [event, run_attempt] of [
+      ["workflow_dispatch", 1], ["push", 2], ["push", undefined], [undefined, 1],
+    ] as const) {
+      const plan = reconcileDeployCoverage({
+        tipSha: prevGreenTip,
+        tipAgeSecs: 30,
+        baseVerdict: unsettledVerdict,
+        required,
+        workflowRuns: [
+          { ...wfRunsRedundant[0], status: "completed", conclusion: "success" },
+          { ...wfRunsRedundant[1], id: 47248908687, event, run_attempt },
+        ],
+      });
+      expect(plan.cancel_run_ids).toEqual([]);
+      expect(plan.coverage).toMatchObject({ phase: "settling", active_run_id: 47248908687 });
+    }
 
     // 7. ISO-8601 parser parity with Rust
     expect(parseIso8601EpochMs("2026-11-04T08:01:57Z")).toBe(1_793_779_317_000);

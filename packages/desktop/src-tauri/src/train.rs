@@ -866,7 +866,7 @@ impl Ctx {
             "api",
             &format!("repos/{repo}/actions/runs?branch={base}&per_page=30"),
             "--jq",
-            "[.workflow_runs[] | {id, name, path, head_sha, event, status, conclusion, html_url}]",
+            "[.workflow_runs[] | {id, run_attempt, name, path, head_sha, event, status, conclusion, html_url}]",
         ]) {
             for r in parse_deploy_workflow_runs(&branch_runs) {
                 if !combined.iter().any(|x| x.id == r.id) {
@@ -879,7 +879,7 @@ impl Ctx {
                 "api",
                 &format!("repos/{repo}/actions/runs?head_sha={tip_sha}&per_page=100"),
                 "--jq",
-                "[.workflow_runs[] | {id, name, path, head_sha, event, status, conclusion, html_url}]",
+                "[.workflow_runs[] | {id, run_attempt, name, path, head_sha, event, status, conclusion, html_url}]",
             ]) {
                 for r in parse_deploy_workflow_runs(&sha_runs) {
                     if !combined.iter().any(|x| x.id == r.id) {
@@ -2625,7 +2625,7 @@ fn build_base_state_with_coverage(
 
 /// BR#6179 level-based deploy reconciler (A + B + D):
 /// 1. Evaluates `reconcile_deploy_coverage` on `tip_sha`.
-/// 2. (D) Cancels redundant queued deploy runs (`gh run cancel <id>`) when the
+/// 2. (D) Cancels redundant queued first-attempt push runs when the
 ///    same `head_sha` is already covered by an `in_progress` or `completed/success`
 ///    deploy run (or duplicate queued runs).
 /// 3. (A) Auto-dispatches `workflow_dispatch` (`gh workflow run <wf> --ref <base>`)
@@ -10582,7 +10582,7 @@ mod tests {
                             ]).to_string(),
                             2 => json!([
                                 { "id": 41798951196_i64, "name": "Deploy Dev", "path": ".github/workflows/deploy-dev.yml", "head_sha": dark_tip, "event": "workflow_dispatch", "status": "in_progress", "conclusion": null, "html_url": "https://github.com/state-vector/superpositional/actions/runs/41798951196" },
-                                { "id": 41798949143_i64, "name": "Deploy Dev", "path": ".github/workflows/deploy-dev.yml", "head_sha": dark_tip, "event": "push", "status": "queued", "conclusion": null, "html_url": "https://github.com/state-vector/superpositional/actions/runs/41798949143" },
+                                { "id": 41798949143_i64, "run_attempt": 1, "name": "Deploy Dev", "path": ".github/workflows/deploy-dev.yml", "head_sha": dark_tip, "event": "push", "status": "queued", "conclusion": null, "html_url": "https://github.com/state-vector/superpositional/actions/runs/41798949143" },
                                 { "id": 41780000001_i64, "name": "Deploy Dev", "path": ".github/workflows/deploy-dev.yml", "head_sha": prev_green, "event": "push", "status": "completed", "conclusion": "success", "html_url": "https://github.com/state-vector/superpositional/actions/runs/41780000001" }
                             ]).to_string(),
                             _ => json!([
