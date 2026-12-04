@@ -171,6 +171,8 @@ export type DeployCoveragePhase = DeployCoverageState["phase"];
 export const DeployObservationSchema = z.object({
   tip_sha: z.string().regex(/^[0-9a-f]{40}$/),
   observed_at: z.number().int().positive(),
+  // Assigned by the hub at ingress. Gateway clocks only establish freshness.
+  hub_received_at: z.number().int().positive().optional(),
   failures: z.array(z.object({ run_id: z.number().int().positive(), name: z.string().min(1), url: z.string().url(),
     cause: RecoveryCauseSchema.optional(), repair_task_id: z.string().regex(/^BR#\d+$/).optional(),
   })).max(100).optional(),

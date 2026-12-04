@@ -5606,15 +5606,17 @@ export function applyDeployObservation(
   checksObservedAt?: number,
 ): Record<string, unknown> | null | undefined {
   if (!observation || (baseState?.tip_sha && baseState.tip_sha !== observation.tip_sha)) return normalizeBaseStateWithCoverage(baseState, required);
-  const raw: Record<string, unknown> & { check_observed_at: number } = { ...(baseState ?? { verdict: "empty", red: [], unsettled: [] }),
-    check_observed_at: checksObservedAt ?? Number(baseState?.check_observed_at ?? 0) };
   const requiredFile = soleRequiredWorkflowFile(required);
+  const evidenceAt = Number(baseState?.check_observed_at ?? 0);
+  const receivedAt = requiredFile ? observation.hub_received_at : undefined;
+  const raw: Record<string, unknown> & { check_observed_at: number } = { ...(baseState ?? { verdict: "empty", red: [], unsettled: [] }),
+    check_observed_at: receivedAt ? evidenceAt : checksObservedAt ?? evidenceAt };
   const matchingRuns = observation.runs.filter(r => r.head_sha === observation.tip_sha
     && (!requiredFile || workflowPathMatches(r, requiredFile)));
   const knownRun = Math.max(...matchingRuns.map(r => r.id));
   const knownAttempt = Math.max(1, ...matchingRuns.filter(r => r.id === knownRun).map(r => r.run_attempt ?? 1));
   const newerCoverage = DeployCoverageStateSchema.safeParse(raw.deploy_coverage);
-  if (raw.check_observed_at > observation.observed_at && newerCoverage.success && newerCoverage.data.tip_sha === observation.tip_sha) {
+  if (raw.check_observed_at > (receivedAt ?? observation.observed_at) && newerCoverage.success && newerCoverage.data.tip_sha === observation.tip_sha) {
     const cov = newerCoverage.data;
     // Fresh exact-tip queue facts can arrive before the workflow observation
     // for a new attempt. Keep the newer non-covering state while the full
@@ -5663,7 +5665,7 @@ export function verifiedWorkflowSettlement(input: {
   const file = soleRequiredWorkflowFile(required);
   if (!file || checks.verdict !== "pending" || checks.pending.length
     || checks.missing.length !== 1 || checks.missing[0] !== required[0]) return null;
-  if (!sha || observation?.tip_sha !== sha || baseState?.tip_sha !== sha
+  if (!sha || observation?.tip_sha !== sha || !observation.hub_received_at || baseState?.tip_sha !== sha
     || now - observation.observed_at > 5 * 60_000) return null;
 
   // A newer active or failed workflow revokes the previously green receipt.
@@ -5681,6 +5683,11 @@ export function verifiedWorkflowSettlement(input: {
     && r.apply_job_conclusion === "success");
   const url = run ? `https://github.com/${repo}/actions/runs/${run.id}` : null;
   return url && run?.html_url === url ? url : null;
+}
+
+export function nextDeployEvidenceAt(now: number, ...prior: unknown[]): number {
+  const stamps = prior.filter((value): value is number => typeof value === "number" && Number.isSafeInteger(value));
+  return Math.max(now, ...stamps.map(stamp => stamp + 1));
 }
 
 /** BR#6179 (C) Fast-page deterministic ask title for a dark/uncovered tip past

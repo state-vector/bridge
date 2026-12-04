@@ -142,7 +142,8 @@ it("settles a workflow-filename lane using only the proven exact workflow attemp
   expect((await settle()).body.decided).toBe("pending");
 
   const successful = { ...run, apply_job_conclusion: "success" };
-  expect((await observe([successful], Date.now() - 4_000)).status).toBe(200);
+  const gatewayTime = Date.now() + 20_000;
+  expect((await observe([successful], gatewayTime)).status).toBe(200);
   const facts = (verdict: string, coverage: object) => kbJson("/train.queue_facts", {
     repo, actor, entries: [], base_state: { verdict, tip_sha: tip, tip_age_secs: 90,
       red: [], unsettled: [], deploy_coverage: { ...coverage, tip_sha: tip, tip_age_secs: 90 } },
@@ -163,12 +164,12 @@ it("settles a workflow-filename lane using only the proven exact workflow attemp
 
   const active = { ...run, run_attempt: 2, status: "in_progress", conclusion: null };
   expect((await facts("settling", { phase: "settling", active_run_id: run.id, active_run_url: url })).status).toBe(200);
-  expect((await observe([successful, active])).status).toBe(200);
+  expect((await observe([successful, active], gatewayTime + 1)).status).toBe(200);
   expect((await settle()).body.decided).toBe("pending");
 
   expect((await facts("green", { phase: "covered", covered_by_sha: tip, covered_by_run_id: run.id,
     covered_by_run_attempt: 2, covered_by_run_url: url })).status).toBe(200);
-  expect((await observe([{ ...successful, run_attempt: 2 }])).status).toBe(200);
+  expect((await observe([{ ...successful, run_attempt: 2 }], gatewayTime + 2)).status).toBe(200);
   expect((await settle("c".repeat(40))).status).toBeGreaterThanOrEqual(400);
   expect((await settle(tip, "unrelated")).status).toBeGreaterThanOrEqual(400);
   expect((await settle()).body.decided).toBe("landed");
