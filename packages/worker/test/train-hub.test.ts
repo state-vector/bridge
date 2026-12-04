@@ -207,8 +207,8 @@ it("stops a verified red descendant without blaming or settling its cancelled an
   const applied = { ...failed, apply_job_conclusion: "success" };
   const earlierGreen = { ...workflow(47299931463, tip, "success"), apply_job_conclusion: "success" };
   let observedAt = Date.now();
-  const observe = (runs: unknown[]) => kbJson("/train.observe_deploy", {
-    repo, actor, observation: { tip_sha: tip, observed_at: ++observedAt, runs },
+  const observe = (runs: unknown[], target = tip) => kbJson("/train.observe_deploy", {
+    repo, actor, observation: { tip_sha: target, observed_at: ++observedAt, runs },
   });
   const stop = (ancestry = [ancestor, tip], who = actor) => kbJson("/train.ci", { repo, actor: who, sha: tip,
     descendants_of_merge: ancestry, checks: [], stop_on_applied_descendant_failure: true });
@@ -237,6 +237,45 @@ it("stops a verified red descendant without blaming or settling its cancelled an
   const parkedCard = (await kbJson("/get", { id: parked })).body;
   expect(parkedCard.status).toBe("blocked");
   expect(parkedCard.meta.merge_train.state).toBe("awaiting-ci");
+
+  // The root-only gateway pass still uses burst settlement, even with one
+  // merge. The initial settle feed saves git-proven prior train merges.
+  const repaired = "f".repeat(40);
+  expect((await kbJson("/train.event", { repo, actor, kind: "merged", pr: 4421,
+    task_id: cure, head_sha: "d".repeat(40), merge_sha: repaired, root_fix: true,
+    burst_merged: 1, burst_cap: 10, burst_settling: false })).status).toBe(200);
+  expect((await kbJson("/train.ci", { repo, actor, sha: repaired, checks: [],
+    ancestors_of_settled: [ancestor] })).body.decided).toBe("pending");
+  const waiting = await laneSnap(repo);
+  expect(waiting.currently).toMatchObject({ phase: "awaiting-ci", merge_sha: repaired,
+    burst_merged: 1, burst_ancestors: [ancestor] });
+  expect((await kbJson("/get", { id: parked })).body.status).toBe("blocked");
+
+  const covering = { ...workflow(47306403248, repaired, "success"), apply_job_conclusion: "success" };
+  expect((await kbJson("/train.queue_facts", { repo, actor, base_state: {
+    tip_sha: repaired, tip_age_secs: 0, verdict: "settling", red: [], unsettled: [],
+    deploy_coverage: { tip_sha: repaired, tip_age_secs: 0, phase: "settling" },
+  } })).status).toBe(200);
+  expect((await laneSnap(repo)).currently).toMatchObject({ burst_merged: 1, burst_ancestors: [ancestor] });
+  expect((await observe([covering], repaired)).status).toBe(200);
+  expect((await laneSnap(repo)).currently).toMatchObject({ burst_merged: 1, burst_ancestors: [ancestor] });
+  expect((await laneSnap(repo)).queue_facts.base_state.deploy_coverage).toMatchObject({
+    phase: "covered", covered_by_run_id: covering.id, covered_by_sha: repaired,
+  });
+  expect((await kbJson("/train.lease", { repo, actor, action: "release", line_green: true })).status).toBe(200);
+  expect((await laneSnap(repo)).currently).toMatchObject({ burst_merged: 1, burst_ancestors: [ancestor] });
+  expect((await acquire(repo, actor)).status).toBe(200);
+  expect((await laneSnap(repo)).currently).toMatchObject({ burst_merged: 1, burst_ancestors: [ancestor] });
+  // The restarted settle poll needs no ancestry from memory. The hub uses its
+  // persisted receipt, and cannot close these deliveries until exact green.
+  expect((await kbJson("/train.ci", { repo, actor, sha: repaired, checks: [] })).body.decided).toBe("landed");
+  const settledAncestor = (await kbJson("/get", { id: parked })).body;
+  expect(settledAncestor.status, JSON.stringify(settledAncestor.meta)).toBe("done");
+  expect(settledAncestor.meta.merge_train.legs["4416"]).toMatchObject({
+    state: "landed", merge_sha: ancestor, evidence_sha: repaired, via: "burst-settle",
+  });
+  expect((await kbJson("/get", { id: cure })).body.status).toBe("done");
+  expect((await laneSnap(repo)).currently).toBeNull();
 });
 
 describe("BR#8075 one PR readiness definition", () => {

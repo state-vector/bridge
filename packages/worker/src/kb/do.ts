@@ -26237,13 +26237,19 @@ Keep changes and disposition receipts on the affected task. Finish this recovery
           (!brBase || String(brBase.verdict ?? "") !== "red")
         ) {
           delete meta.stop;
-          meta.currently = {
-            pr: rf.mergedPr.number,
-            merge_sha: rf.mergedPr.merge_sha,
-            phase: "awaiting-ci",
-            task_id: rf.card?.id ?? null,
-            merged_at: now0,
-          };
+          const current = meta.currently;
+          // The gateway may already have recorded this exact cure as a burst.
+          // Keep its original clock and ancestry so covering green can also
+          // settle older parked deliveries.
+          meta.currently = current?.pr === rf.mergedPr.number && current.merge_sha === rf.mergedPr.merge_sha
+            ? { ...current, phase: "awaiting-ci" }
+            : {
+              pr: rf.mergedPr.number,
+              merge_sha: rf.mergedPr.merge_sha,
+              phase: "awaiting-ci",
+              task_id: rf.card?.id ?? null,
+              merged_at: now0,
+            };
           this.laneSyncReason(l.id, meta, now0);
           this.saveLaneState(l.id, meta, now0);
         }
