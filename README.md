@@ -4118,6 +4118,19 @@ an observed event when a stability bar needs several distinct successful runs;
 polls never count as additional successes and requirements cannot be weakened
 by later observations. New failures reset consecutive evidence.
 
+Recovery history is retained, not bounded (BR#25336): admission counts a
+lane's active episodes, and every admission first sweeps terminal history
+(`recovered` or `superseded`) beyond the newest 16-episode retention window
+into the durable `recovery_episode_archive` table — full failure sources,
+repair attempts, verification receipts and history ride along verbatim, so
+the active budget can never exhaust on recovered history again. Open
+episodes (`diagnosing`, `repairing`, `verifying`, `exhausted`) are never
+moved. An exact archived episode that relapses at its key re-materializes
+into the live ledger and continues its own lineage instead of silently
+opening a fresh incident over the archived one, and archival never deletes:
+`train.recovery_archive {repo, base?, limit?}` lists a lane's archived
+episodes newest-first for audits and postmortems.
+
 The stop-line banner shows every cause, bound repair owner, stage, explicit
 next step, attempts/results/receipts, and an expandable history. Structured
 `log_progress` and task-submission events update the journal automatically.
@@ -5229,7 +5242,7 @@ Review clients with a cached connector schema may send the explicit captured `su
 
 Bypass requests are bound to the current failing revision and its cause-specific repair task. A historical merged cure is never reused for a new incident. The gateway records a distinct bypass-required verdict only after the exact independently reviewed head is mergeable, signed, and has settled with only circular base-health failures. The hub uses that saved evidence for both the owner request and train panel, includes the exact head in the merge command, and withdraws the request when eligibility changes. A DONE reply asks Bridge to observe the owner’s merge of that exact head; it never grants a delayed automatic bypass. If the head or base changes, or main recovers, Bridge retires the old request. A merged repair still needs a decisive passing deployment before normal merges resume.
 
-Recovery banners and readiness use only the current stopped or observed main revision. Historical recovery episodes remain visible as evidence, but their activity cannot replace the current repair, and a later revision’s failed deployment does not erase their verification receipts.
+Recovery banners and readiness use only the current stopped or observed main revision. Historical recovery episodes remain visible as evidence, but their activity cannot replace the current repair, and a later revision’s failed deployment does not erase their verification receipts. Terminal episodes beyond the 16-episode retention window leave the active recovery budget into a durable archive — failure sources, repair attempts and accepted receipts are never dropped, and a relapse at an archived cause resumes its own recorded history instead of opening a duplicate incident.
 
 Human requests show the action owner (You or Bridge), the complete instructions, and target links before the answer buttons. A human-owned action must be performed using the human's own account; sending an answer neither performs it nor grants Bridge that account's permissions. Owner-only recovery merges include the PR link and an exact-head GitHub CLI command. Bridge observes the merge and deployment automatically; DONE reports an already completed merge.
 
