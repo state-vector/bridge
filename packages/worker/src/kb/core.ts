@@ -5062,6 +5062,11 @@ export type DeployWorkflowRun = {
   status?: string | null;
   conclusion?: string | null;
   html_url?: string | null;
+  /** BR#25129 apply-phase proof: conclusion of the deploy workflow's actual
+   *  stage-mutation job (e.g. `deploy / Deploy to dev`), present only for
+   *  cancelled deploy runs on the tip. Absent = unknown — the reconcile
+   *  fails CLOSED. Mirrored in `train_gate.rs` `DeployWorkflowRun`. */
+  apply_job_conclusion?: string | null;
 };
 
 export type DeployReconcilePlan = {
@@ -5073,6 +5078,12 @@ export type DeployReconcilePlan = {
    *  because the same `head_sha` is already covered by an `in_progress` or
    *  `completed/success` deploy run (or a newer duplicate queued run). */
   cancel_run_ids: number[];
+  /** BR#25129: narrow same-run remedy for a tip whose deploy run was CANCELLED
+   *  after the apply job already succeeded — re-run the same run's failed jobs
+   *  (`gh run rerun <id> --failed`) instead of dispatching a fresh workflow, so
+   *  the applied stage is retained and verification completes in a new attempt
+   *  of the SAME run. Mutually exclusive with `dispatch_workflow`. */
+  rerun_failed_run_id: number | null;
   /** SHA covered by the newest decisive green deploy run on the branch (if any). */
   covered_by_sha: string | null;
   /** Age of the uncovered tip in seconds (0 when `coverage.phase === "covered"`). */
@@ -5197,6 +5208,16 @@ function onlyDerivedDeployGateRed(verdict: MainCheckVerdict, required: string[])
  *    `head_sha` already has an `in_progress` or `completed/success` deploy run
  *    (or duplicate queued runs for the same `head_sha`).
  *  Mirrored in `train_gate.rs` `reconcile_deploy_coverage`. */
+function soleRequiredWorkflowFile(required: string[]): string | null {
+  if (required.length !== 1) return null;
+  const file = required[0]?.trim().replace(/^\.github\/workflows\//, "");
+  return file && /^[A-Za-z0-9_.-]+\.ya?ml$/.test(file) ? file : null;
+}
+
+function workflowPathMatches(r: DeployWorkflowRun, file: string): boolean {
+  return r.path === file || r.path === `.github/workflows/${file}`;
+}
+
 export function reconcileDeployCoverage(input: {
   tipSha: string;
   tipAgeSecs: number;
@@ -5209,7 +5230,10 @@ export function reconcileDeployCoverage(input: {
   const tipSha = (input.tipSha ?? "").trim();
   const tipAgeSecs = Math.max(0, Math.floor(Number(input.tipAgeSecs ?? 0) || 0));
   const graceSecs = Math.max(1, Math.floor(Number(input.graceSecs ?? DEPLOY_RECONCILE_GRACE_SECS) || DEPLOY_RECONCILE_GRACE_SECS));
-  const deployRuns = latestDeployRunAttempts(input.workflowRuns.filter(r => isDeployWorkflowRun(r, input.required)));
+  const requiredFile = soleRequiredWorkflowFile(input.required);
+  const deployRuns = latestDeployRunAttempts(input.workflowRuns.filter(r =>
+    requiredFile ? workflowPathMatches(r, requiredFile) : isDeployWorkflowRun(r, input.required),
+  ));
 
   const newestGreen = deployRuns.find(
     (r) => (r.status ?? "").toLowerCase() === "completed" && (r.conclusion ?? "").toLowerCase() === "success",
@@ -5263,9 +5287,36 @@ export function reconcileDeployCoverage(input: {
       MAIN_RED_CONCLUSIONS.has(r.conclusion),
   );
 
+  // BR#25129 apply-phase proof: the newest tip run CANCELLED (or skipped)
+  // after its stage-mutation job already succeeded. GitHub's run conclusion is
+  // run-level, so a deploy that applied and then lost a trailing job to an
+  // external cancellation reads `cancelled` — without this proof the tip
+  // would read all-cancelled dark and re-dispatch a second apply of an
+  // already-applied commit. Mirrored in `train_gate.rs` `reconcile_deploy_coverage`.
+  const isApplyProven = (r: DeployWorkflowRun): boolean =>
+    (r.status ?? "").toLowerCase() === "completed" &&
+    ["cancelled", "skipped"].includes((r.conclusion ?? "").toLowerCase()) &&
+    (r.apply_job_conclusion ?? "").toLowerCase() === "success";
+  const tipAppliedRun = tipRuns.find((r) => isApplyProven(r));
+  const tipAllCancelledOrSkipped =
+    tipRuns.length > 0 &&
+    tipRuns.every((r) => ["cancelled", "skipped"].includes((r.conclusion ?? "").toLowerCase()));
+
   const newestTip = tipRuns.find((r) => !["cancelled", "skipped"].includes(r.conclusion ?? ""));
   const decisiveFailure = newestTip?.status === "completed" && MAIN_RED_CONCLUSIONS.has(newestTip.conclusion ?? "");
-  if (input.baseVerdict.verdict === "green" && !decisiveFailure && !tipActive &&
+  // A workflow-file requirement is satisfied by the whole workflow result.
+  // GitHub's individual job names can never satisfy a filename-only gate.
+  // Preserve any newer attempt until its apply is proved skipped.
+  const newerThanGreen = requiredFile && tipGreen ? tipRuns.slice(0, tipRuns.indexOf(tipGreen)) : [];
+  const newerUnverified = newerThanGreen.find(r =>
+    r.status !== "completed" || !["cancelled", "skipped"].includes(r.conclusion ?? "")
+      || r.apply_job_conclusion !== "skipped",
+  );
+  const workflowProofPending = Boolean(requiredFile && tipGreen &&
+    (tipGreen.apply_job_conclusion !== "success" || newerUnverified));
+  const workflowIsGreen = requiredFile && tipGreen && !workflowProofPending && input.baseVerdict.verdict !== "red";
+  const healthyBase = requiredFile ? workflowIsGreen : input.baseVerdict.verdict === "green";
+  if (healthyBase && !decisiveFailure && !tipActive &&
       (tipGreen || !inferDeployWorkflow(input.required, input.workflowRuns))) {
     return {
       coverage: {
@@ -5279,6 +5330,7 @@ export function reconcileDeployCoverage(input: {
       },
       dispatch_workflow: null,
       cancel_run_ids: cancelRunIds,
+      rerun_failed_run_id: null,
       covered_by_sha: tipSha,
       coverage_age_secs: 0,
     };
@@ -5299,12 +5351,19 @@ export function reconcileDeployCoverage(input: {
       },
       dispatch_workflow: null,
       cancel_run_ids: cancelRunIds,
+      rerun_failed_run_id: null,
       covered_by_sha: lastGreenSha,
       coverage_age_secs: tipAgeSecs,
     };
   }
 
-  if (input.baseVerdict.verdict === "unsettled" || input.baseVerdict.verdict === "settling" || tipActive) {
+  if (input.baseVerdict.verdict === "unsettled" || input.baseVerdict.verdict === "settling" || tipActive || workflowProofPending) {
+    // BR#25129: no active run + every tip run cancelled/skipped = the wait has
+    // no driver. With apply-phase proof the remedy is the narrow same-run
+    // retry; without proof the read stays plain settling (fail-closed).
+    const rerunCandidate = tipAllCancelledOrSkipped ? tipAppliedRun : newerUnverified;
+    const rerunFailedRunId = !tipActive && rerunCandidate && isApplyProven(rerunCandidate)
+      ? rerunCandidate.id : null;
     return {
       coverage: {
         phase: "settling",
@@ -5317,13 +5376,14 @@ export function reconcileDeployCoverage(input: {
       },
       dispatch_workflow: null,
       cancel_run_ids: cancelRunIds,
+      rerun_failed_run_id: rerunFailedRunId,
       covered_by_sha: lastGreenSha,
       coverage_age_secs: tipAgeSecs,
     };
   }
 
   // Uncovered tip (`baseVerdict.verdict === "empty"` and no active deploy workflow run on `tipSha`)
-  const workflow = inferDeployWorkflow(input.required, input.workflowRuns);
+  const workflow = requiredFile ?? inferDeployWorkflow(input.required, input.workflowRuns);
   if (input.alreadyDispatchedAt != null && input.alreadyDispatchedAt > 0) {
     return {
       coverage: {
@@ -5337,6 +5397,7 @@ export function reconcileDeployCoverage(input: {
       },
       dispatch_workflow: null,
       cancel_run_ids: cancelRunIds,
+      rerun_failed_run_id: null,
       covered_by_sha: lastGreenSha,
       coverage_age_secs: tipAgeSecs,
     };
@@ -5355,6 +5416,7 @@ export function reconcileDeployCoverage(input: {
       },
       dispatch_workflow: null,
       cancel_run_ids: cancelRunIds,
+      rerun_failed_run_id: null,
       covered_by_sha: lastGreenSha,
       coverage_age_secs: tipAgeSecs,
     };
@@ -5366,9 +5428,17 @@ export function reconcileDeployCoverage(input: {
       const c = (r.conclusion ?? "").toLowerCase();
       return c === "cancelled" || c === "skipped";
     });
-  const reason = onlyCancelledOrSkipped
-    ? "all deploy runs on tip were cancelled/skipped"
-    : "no deploy workflow run fired on tip (push trigger suppressed or run deleted)";
+  // BR#25129: an all-cancelled/skipped tip whose apply phase is PROVEN is NOT
+  // a dark tip — the deployment landed; only the trailing verification was
+  // cut. The remedy is the narrow same-run retry, never a fresh workflow (a
+  // second apply of the same commit). Without proof (apply failed or never
+  // started) the fresh-dispatch remedy stands — a genuinely uncovered tip.
+  const darkApplyProven = onlyCancelledOrSkipped && tipAppliedRun != null;
+  const reason = darkApplyProven
+    ? `tip's deploy run #${tipAppliedRun?.id} was cancelled after its apply succeeded — re-running the same run's failed jobs (apply retained, BR#25129)`
+    : onlyCancelledOrSkipped
+      ? "all deploy runs on tip were cancelled/skipped"
+      : "no deploy workflow run fired on tip (push trigger suppressed or run deleted)";
 
   return {
     coverage: {
@@ -5381,8 +5451,9 @@ export function reconcileDeployCoverage(input: {
       last_green_run_id: lastGreenRunId,
       reason,
     },
-    dispatch_workflow: tipSha ? workflow : null,
+    dispatch_workflow: darkApplyProven ? null : tipSha ? workflow : null,
     cancel_run_ids: cancelRunIds,
+    rerun_failed_run_id: darkApplyProven ? tipAppliedRun?.id ?? null : null,
     covered_by_sha: lastGreenSha,
     coverage_age_secs: tipAgeSecs,
   };
@@ -5429,7 +5500,8 @@ export function formatDeployCoverageSummary(cov: DeployCoverageState): string {
  *  - When `baseVerdict.verdict === "empty"` and `coverage.phase === "failed"`,
  *    the effective verdict is `"red"` naming `Deploy Dev`.
  *  - When `baseVerdict.verdict === "empty"` and `coverage.phase === "covered"`,
- *    keep waiting for required check evidence; coverage alone cannot prove green.
+ *    named job requirements still wait for their own check evidence. An exact
+ *    covering workflow satisfies a sole workflow-file requirement.
  *  Mirrored in `train_gate.rs` `reconcile_base_verdict_with_deploy_coverage`. */
 export function reconcileBaseVerdictWithDeployCoverage(
   baseVerdict: MainCheckVerdict,
@@ -5476,6 +5548,11 @@ export function reconcileBaseVerdictWithDeployCoverage(
     };
   }
   if (coverage.phase === "covered") {
+    if (soleRequiredWorkflowFile(required) && coverage.covered_by_run_id
+      && coverage.covered_by_sha && coverage.covered_by_sha === coverage.tip_sha) {
+      const { alarm: _alarm, ...rest } = baseVerdict;
+      return { ...rest, verdict: "green", settling: [], unsettled: [], green: Math.max(1, baseVerdict.green) };
+    }
     if (baseVerdict.verdict !== "empty") return baseVerdict;
     const { alarm: _alarm, ...rest } = baseVerdict;
     return {
