@@ -891,7 +891,13 @@ impl Ctx {
                 "[.workflow_runs[] | {id, run_attempt, name, path, head_sha, event, status, conclusion, html_url}]",
             ]) {
                 for r in parse_deploy_workflow_runs(&sha_runs) {
-                    if !combined.iter().any(|x| x.id == r.id) {
+                    if let Some(prior) = combined.iter_mut().find(|x| x.id == r.id) {
+                        // Reruns retain the run ID. An older branch-list
+                        // snapshot must not hide the current exact-tip attempt.
+                        if r.run_attempt >= prior.run_attempt {
+                            *prior = r;
+                        }
+                    } else {
                         combined.push(r);
                     }
                 }
@@ -2736,6 +2742,29 @@ fn build_base_state_with_coverage(
     base_state
 }
 
+/// Read and classify the deployment evidence without performing the plan's
+/// actions. The lane tick owns those actions. A landing recheck only needs
+/// the fresh verdict for the exact base tip.
+fn read_deploy_plan(
+    ctx: &mut Ctx,
+    repo: &str,
+    base: &str,
+    tip_sha: &str,
+    tip_age_secs: u64,
+    base_class: &CheckVerdict,
+    required: &[String],
+    already_dispatched: Option<u64>,
+) -> (DeployReconcilePlan, Vec<DeployWorkflowRun>) {
+    let mut wf_runs = ctx.workflow_runs(repo, base, tip_sha);
+    // A cancelled run may still have applied the exact commit.
+    attach_apply_proof(ctx, repo, tip_sha, required, &mut wf_runs);
+    let plan = reconcile_deploy_coverage(
+        tip_sha, tip_age_secs, DEPLOY_RECONCILE_GRACE_SECS, base_class, required,
+        &wf_runs, already_dispatched,
+    );
+    (plan, wf_runs)
+}
+
 /// BR#6179 level-based deploy reconciler (A + B + D):
 /// 1. Evaluates `reconcile_deploy_coverage` on `tip_sha`.
 /// 2. (D) Cancels redundant queued first-attempt push runs when the
@@ -2760,12 +2789,6 @@ fn reconcile_base_deploy(
     if tip_sha.is_empty() || !ctx.base_probe {
         return Ok(build_base_state(base_class, required, pass_merged));
     }
-    let mut wf_runs = ctx.workflow_runs(repo, base, tip_sha);
-    // BR#25129: attach apply-phase proof to cancelled deploy runs on the tip
-    // (one jobs fetch per run id, process-lifetime cached) so the reconcile
-    // can tell "cancelled after a successful apply" from "cancelled before or
-    // during the apply" and never re-dispatches an already-applied commit.
-    attach_apply_proof(ctx, repo, tip_sha, required, &mut wf_runs);
     let auto_key = format!("{key}:{tip_sha}");
     let manual_redispatch = lane.get("dispatch_deploy").filter(|v| !v.is_null()).is_some();
     let hub_dispatched_at = if manual_redispatch {
@@ -2780,14 +2803,8 @@ fn reconcile_base_deploy(
     } else {
         hub_dispatched_at.or_else(|| ctx.auto_deploy_dispatched_shas.get(&auto_key).copied())
     };
-    let mut plan = reconcile_deploy_coverage(
-        tip_sha,
-        tip_age_secs,
-        DEPLOY_RECONCILE_GRACE_SECS,
-        base_class,
-        required,
-        &wf_runs,
-        already_dispatched,
+    let (mut plan, wf_runs) = read_deploy_plan(
+        ctx, repo, base, tip_sha, tip_age_secs, base_class, required, already_dispatched,
     );
     let mut cancelled_ok: Vec<i64> = Vec::new();
     for &run_id in &plan.cancel_run_ids {
@@ -4604,12 +4621,20 @@ fn drive_lane_inner(ctx: &mut Ctx, lane: &Value, key: &str, repo: &str, base: &s
                 let complete = matches!(&checks, CheckRunRead::Complete(_));
                 let runs = checks.into_runs();
                 let mut live = classify_base_check_runs(&runs, &required);
-                if !complete && live.verdict == MainVerdict::Green {
+                if !complete {
                     ctx.operation_deadline = None;
                     log(Some(key), "GitHub did not return complete main check evidence; stopping further merges");
                     break 'batch;
                 }
                 exact_own_prefix = complete && pass_merged > 0 && sha == tip_sha;
+                if !exact_own_prefix {
+                    // A workflow filename can be required without appearing
+                    // as any job's check-run name. Reconcile the same workflow
+                    // evidence used at selection before admitting a repair or
+                    // an ordinary landing. Keep this pre-write probe read-only.
+                    let (plan, _) = read_deploy_plan(ctx, repo, base, &sha, age, &live, &required, None);
+                    live = reconcile_base_verdict_with_deploy_coverage(&live, &plan.coverage, &required);
+                }
                 // The exact tip we just landed can have no required contexts yet.
                 // Only a complete GitHub read can distinguish that from an outage.
                 // BR#14088: under the settling law the just-landed prefix's
@@ -8810,12 +8835,18 @@ mod tests {
 
     #[test]
     fn batch_progress_and_write_guards_survive_failures_br7736() {
-        for scenario in ["lookup", "repair", "revoked", "main-red", "lost-reply", "unknown-reply", "restart", "historical", "stopped-root-fix", "stopped-stale-root-fix"] {
+        for scenario in [
+            "lookup", "repair", "revoked", "main-red", "lost-reply", "unknown-reply",
+            "restart", "historical", "stopped-root-fix", "stopped-stale-root-fix",
+            "stopped-workflow-root-fix", "stopped-workflow-stale-root-fix",
+            "stopped-workflow-retry", "stopped-workflow-branch-retry",
+        ] {
             let repo = Repo::new(scenario);
             let head = repo.side_commit("ready", "reviewed change");
             repo.git(&["push", "-q", "origin", "HEAD:refs/pull/2/head"]);
             let base = repo.git(&["rev-parse", "main"]);
-            let stopped = matches!(scenario, "stopped-root-fix" | "stopped-stale-root-fix");
+            let workflow_required = scenario.starts_with("stopped-workflow-");
+            let stopped = workflow_required || matches!(scenario, "stopped-root-fix" | "stopped-stale-root-fix");
             let mut card = json!({ "id": "BR#2", "status": "blocked", "meta": {
                 "prs": [{ "repo": "o/r", "number": 2, "head_sha_at_acceptance": head }],
                 "merge_train": { "state": "queued", "pr": 2 }
@@ -8824,7 +8855,7 @@ mod tests {
                 card["tags"] = json!(["root-fix", "main-red"]);
                 card["meta"]["root_fix"] = json!({
                     "repo": "o/r",
-                    "head_sha": if scenario == "stopped-root-fix" { base.as_str() } else { BOGUS_SHA },
+                    "head_sha": if scenario.contains("stale") { BOGUS_SHA } else { base.as_str() },
                 });
             }
             let card_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8846,7 +8877,7 @@ mod tests {
                     "train_status" => Ok(json!({"lanes":[{"lane":"o/r@main","currently":null}]})),
                     "train_history" => Ok(json!({"events":[]})),
                     "train_ci" => Ok(json!({"decided":"pending"})),
-                    "train_lease" | "train_queue_facts" | "train_event" => Ok(json!({})),
+                    "train_lease" | "train_queue_facts" | "train_event" | "train_observe_deploy" => Ok(json!({})),
                     other => panic!("unexpected hub operation {other}"),
                 }
             });
@@ -8887,9 +8918,31 @@ mod tests {
                 if endpoint.contains("/check-runs?") {
                     let red = endpoint.contains(&base)
                         && (stopped || (scenario == "main-red" && base_reads.load(Ordering::SeqCst) > 1));
-                    return Some(Ok(json!([{"id":1,"name":"Test","status":"completed","conclusion":if red {"failure"} else {"success"}}]).to_string()));
+                    // GitHub exposes a job name, never the workflow filename.
+                    let name = if workflow_required && endpoint.contains(&base) {
+                        "post-deploy / Lodestar Operational Health"
+                    } else { "Test" };
+                    return Some(Ok(json!([{"id":1,"name":name,"status":"completed","conclusion":if red {"failure"} else {"success"}}]).to_string()));
                 }
-                if endpoint.contains("/actions/runs?") { return Some(Ok("[]".into())); }
+                if endpoint.contains("/actions/runs?") {
+                    if workflow_required {
+                        let exact_tip_query = endpoint.contains("head_sha=");
+                        let new_attempt = base_reads.load(Ordering::SeqCst) > 2
+                            && match scenario {
+                                "stopped-workflow-retry" => exact_tip_query,
+                                "stopped-workflow-branch-retry" => !exact_tip_query,
+                                _ => false,
+                            };
+                        return Some(Ok(json!([{"id":47252195871_i64,
+                            "run_attempt":if new_attempt { 3 } else { 2 },"name":"Deploy Dev",
+                            "path":".github/workflows/deploy-dev.yml","head_sha":base,
+                            "event":"workflow_dispatch",
+                            "status":if new_attempt { "in_progress" } else { "completed" },
+                            "conclusion":if new_attempt { None } else { Some("failure") },
+                            "html_url":"https://github.com/o/r/actions/runs/47252195871"}]).to_string()));
+                    }
+                    return Some(Ok("[]".into()));
+                }
                 if endpoint.ends_with("/pulls/2/commits") { return Some(Ok(signature_fixture(args, json!([{"sha":head,"verified":true}])))); }
                 panic!("unexpected gh command {args:?}");
             }));
@@ -8898,7 +8951,8 @@ mod tests {
                 queue = (0..SCAN_MAX_ENTRIES + 1).map(|i| json!({"id":format!("BR#{}",100+i)})).collect();
                 queue.push(json!({"id":"BR#2"}));
             }
-            let mut lane = json!({"queue":queue,"required_workflows":["Test"]});
+            let required = if workflow_required { "deploy-dev.yml" } else { "Test" };
+            let mut lane = json!({"queue":queue,"required_workflows":[required]});
             if stopped {
                 lane["queue"][1]["root_fix"] = json!(true);
                 lane["stop"] = json!({"kind":"base_red","sha":repo.git(&["rev-parse", "main"])});
@@ -8923,7 +8977,9 @@ mod tests {
                 assert_eq!(writes.load(Ordering::SeqCst), 1, "unknown write must never be repeated");
             } else {
                 assert!(result.is_ok(), "{scenario}: {result:?}");
-                let should_merge = !matches!(scenario, "revoked" | "main-red" | "historical" | "stopped-stale-root-fix");
+                let should_merge = !matches!(scenario, "revoked" | "main-red" | "historical"
+                    | "stopped-stale-root-fix" | "stopped-workflow-stale-root-fix"
+                    | "stopped-workflow-retry" | "stopped-workflow-branch-retry");
                 assert_eq!(writes.load(Ordering::SeqCst), usize::from(should_merge), "{scenario}");
                 let calls = calls.lock().unwrap();
                 assert_eq!(calls.iter().any(|p| call_name(p) == "train_ci"), should_merge, "successful work still owes deployment checks");
