@@ -829,6 +829,16 @@ impl Owner {
         journal::write_file(&self.archive_file(&old_id), &receipt)?;
         match fs::remove_file(self.file(&old_id)) { Ok(()) => {}, Err(e) if e.kind() == io::ErrorKind::NotFound => {}, Err(e) => return Err(e.to_string()) }
         #[cfg(unix)] fs::File::open(&self.ledger).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+        // BR#25199 — the adopted workspace leaves this function with the
+        // ephemeral class in place, exactly like allocation: exit-time
+        // disposal (BR#24611 §5.2) removes tmp/ and logs/ from a Released
+        // record while the prior re-key checked only work/.git, so every
+        // repeat-card generation adopted a workspace whose logs/ was gone
+        // and the 1s status publisher's first output.jsonl write died
+        // ENOENT (status_io_failed → acp_startup_interrupt — the churn
+        // storm). work/ already exists (the candidate check proves the
+        // worktree link); the tool caches re-create themselves on first use.
+        for path in ["tmp", "logs"] { fs::create_dir_all(record.location.root().join(path)).map_err(|e| e.to_string())?; }
         Ok(Some(Allocation { root: record.location.root().to_path_buf(), work: work.clone(), checkout: Some(work), adopted: Some(inherited), id: new_id, owner: self.clone(), _lock: new_lock }))
     }
     /// BR#14525 resume protocol (point 5) — first-hand assessment of an

@@ -558,6 +558,44 @@ fn resource_fence_cause(baseline: Option<&resource::MemoryFence>, after: Option<
     })
 }
 
+/// BR#25199 — one tick's output persist. `OpenOptions.create(true)` creates
+/// the FILE, never its parent directories, so the ephemeral parent is
+/// re-created first: an adopted workspace whose logs/ was disposed at the
+/// prior exit (BR#24611 §5.2) must still write. The root fix is in
+/// workspace `adopt()`; this is the defense in depth on the same defect.
+pub(crate) fn persist_output_line(output_path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = output_path.parent() { fs::create_dir_all(parent)?; }
+    // Workspace output is expendable and bounded; exact terminal
+    // results/operation receipts remain in the durable journal.
+    let truncate = fs::metadata(output_path).map(|m| m.len() >= 4 * 1024 * 1024).unwrap_or(false);
+    let mut options = fs::OpenOptions::new(); options.create(true).write(true).append(!truncate).truncate(truncate);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    let mut file = options.open(output_path)?;
+    writeln!(file, "{}", json!({"at":now_ms(),"line":line}))?;
+    file.sync_data()
+}
+
+/// BR#25199 — bookkeeping IO must not kill a healthy writer: a failed
+/// output persist DEGRADES (the line stays pending and the next 1s tick
+/// retries it); only several CONSECUTIVE failures stop the writer. The
+/// one-shot stop was the churn storm's amplifier — a healthy writer whose
+/// bookkeeping hiccoughed once took the whole ACP transport down with it.
+/// (state.json keeps its hard fail in the closure: the worker root is
+/// gateway-owned, so its failure is a real fault and the stop is honest.)
+const OUTPUT_IO_FAILURE_LIMIT: u32 = 3;
+struct OutputIoTolerance { faults: u32 }
+impl OutputIoTolerance {
+    fn new() -> Self { Self { faults: 0 } }
+    /// true exactly when the writer must stop.
+    fn on_result(&mut self, result: &std::io::Result<()>) -> bool {
+        match result {
+            Ok(()) => { self.faults = 0; false },
+            Err(_) => { self.faults = self.faults.saturating_add(1); self.faults >= OUTPUT_IO_FAILURE_LIMIT },
+        }
+    }
+}
+
 fn execute_every(spec: Spec, lease_interval: Duration) -> Result<(), String> {
     let root = spec.root()?;
     let Some(_lock) = Lock::acquire(&root.join("worker.lock"))? else { return Ok(()); };
@@ -594,6 +632,7 @@ fn execute_every(spec: Spec, lease_interval: Duration) -> Result<(), String> {
     let published = live.clone(); let stop = runtime.control.clone(); let owner = spec.owner.clone(); let status_root = root.clone();
     let output_path = workspace::Owner::open(&spec.cfg)?.output_path(ticket)?.unwrap_or_else(|| root.join("output.jsonl"));
     let mut previous = String::new();
+    let mut output_io = OutputIoTolerance::new();
     let status = move || {
         if let Ok(bytes) = fs::read(status_root.join("stop.json")) {
             // BR#24916 (fix #2) — name the trigger: the hub wrote stop.json,
@@ -602,17 +641,14 @@ fn execute_every(spec: Spec, lease_interval: Duration) -> Result<(), String> {
         }
         let line = published.lock().map(|s| s.clone()).unwrap_or_default();
         if !line.is_empty() && line != previous {
-            let persisted = (|| -> std::io::Result<()> {
-                use std::io::Write;
-                // Workspace output is expendable and bounded; exact terminal
-                // results/operation receipts remain in the durable journal.
-                let truncate = fs::metadata(&output_path).map(|m| m.len() >= 4 * 1024 * 1024).unwrap_or(false);
-                let mut options = fs::OpenOptions::new(); options.create(true).write(true).append(!truncate).truncate(truncate);
-                #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-                let mut file = options.open(&output_path)?;
-                writeln!(file, "{}", json!({"at":now_ms(),"line":line}))?; file.sync_data()
-            })();
-            if persisted.is_err() { stop.note_stop("status_io_failed"); }
+            // BR#25199 — a failed persist degrades (skip + retry the pending
+            // line on the next tick); only OUTPUT_IO_FAILURE_LIMIT
+            // CONSECUTIVE failures stop the writer, and the fault budget
+            // resets on the first healthy tick.
+            let persisted = persist_output_line(&output_path, &line);
+            let stop_now = output_io.on_result(&persisted);
+            if stop_now { stop.note_stop("status_io_failed"); }
+            else if persisted.is_err() { dlog(&owner.ticket().task_id, &format!("status publisher degraded (BR#25199): output persist failed ({}/{}) {}; the line stays pending for the next tick", output_io.faults, OUTPUT_IO_FAILURE_LIMIT, persisted.unwrap_err())); }
             else { previous = line.clone(); }
         }
         let state = State::Running { protocol: PROTOCOL, owner: owner.clone(), pid: std::process::id(), observed_at: now_ms(), line };
@@ -671,6 +707,42 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use super::super::gateway_pipeline::tests::{Hub, fixture};
+
+    /// BR#25199 — the adopted-workspace defect surfaces: the persist helper
+    /// re-creates the disposed ephemeral parent (OpenOptions creates the
+    /// file, never its directories), so a first write into a logs/-less
+    /// adopted workspace succeeds instead of ENOENT-killing the writer.
+    #[test]
+    fn output_persist_recreates_a_disposed_ephemeral_parent() {
+        let root = std::env::temp_dir().join(format!("bridge-br25199-persist-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&root).unwrap();
+        let output = root.join("logs/output.jsonl");
+        assert!(!output.parent().unwrap().exists(),"precondition: the adopted workspace has no logs/");
+        persist_output_line(&output, "first line").unwrap();
+        persist_output_line(&output, "second line").unwrap();
+        let content = fs::read_to_string(&output).unwrap();
+        assert!(content.contains("first line") && content.contains("second line"),"both lines land: {content}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// BR#25199 — bookkeeping IO must not kill a healthy writer: ONE failed
+    /// persist degrades (the line stays pending, the writer survives), only
+    /// several CONSECUTIVE failures stop it, and a healthy tick resets the
+    /// budget.
+    #[test]
+    fn one_status_io_failure_degrades_and_only_consecutive_failures_stop_the_writer() {
+        let ok: std::io::Result<()> = Ok(());
+        let err: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::NotFound,"no logs dir (the adopted-workspace ENOENT)"));
+        let mut tol = OutputIoTolerance::new();
+        for attempt in 1..OUTPUT_IO_FAILURE_LIMIT {
+            assert!(!tol.on_result(&err), "consecutive failure {attempt} (< {OUTPUT_IO_FAILURE_LIMIT}) must degrade, never stop");
+        }
+        assert!(tol.on_result(&err),"several consecutive failures ({OUTPUT_IO_FAILURE_LIMIT}) stop the writer");
+        assert!(!tol.on_result(&ok),"a healthy tick resets the fault budget");
+        assert!(!tol.on_result(&err),"the budget restarts from zero after recovery: one failure never kills");
+        assert!(!tol.on_result(&err),"a second consecutive failure still degrades");
+        assert!(tol.on_result(&err),"a fresh full streak ({OUTPUT_IO_FAILURE_LIMIT}) still stops the writer");
+    }
 
     /// BR#24530 — the typed cause is stamped only from kernel counter deltas
     /// under an ARMED fence: a quiet turn, an unarmed cgroup, and a missing

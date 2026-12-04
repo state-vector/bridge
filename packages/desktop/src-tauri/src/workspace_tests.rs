@@ -731,6 +731,38 @@ fn affinity_adopts_a_quiesced_prior_worktree_and_assesses_inherited_state() {
     assert_eq!(owner.active_paths_for_task("BR#42").unwrap(),vec![work.clone()]);
 }
 
+// BR#25199 — the adopt path re-creates the ephemeral class exactly like
+// allocation: exit-time disposal (BR#24611 §5.2) strips tmp/logs from a
+// Released record, and the prior re-key checked only work/.git — so every
+// repeat-card generation adopted a workspace whose logs/ was gone and the
+// 1s status publisher's first output.jsonl write died ENOENT
+// (status_io_failed → acp_startup_interrupt, the churn storm).
+#[test]
+fn adoption_recreates_the_disposed_ephemeral_class_and_the_status_write_succeeds() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);
+    let first=Ticket { task_id:"BR#25199".into(), session:"gen-1".into() };
+    let a=owner.allocate(&first,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    let root=a.root.clone();let work=a.work.clone();
+    a.bind(&attempt(&first)).unwrap();drop(a);
+    assert!(root.join("logs").exists() && root.join("tmp").exists(),"allocation created the ephemeral class");
+    owner.release(&released(&attempt(&first))).unwrap();
+    // BR#24611 §5.2 exit-time disposal removed the ephemeral class — the
+    // exact BR#17915 workspace state every repeat card adopts today.
+    assert!(!root.join("logs").exists(),"precondition: exit disposal removed logs/");
+    assert!(!root.join("tmp").exists(),"precondition: exit disposal removed tmp/");
+    assert!(work.join(".git").exists(),"precondition: the worktree survives for the candidate check");
+    // The next generation adopts the SAME workspace — with the class back.
+    let second=Ticket { task_id:"BR#25199".into(), session:"gen-2".into() };
+    let b=owner.allocate(&second,Some(source.to_str().unwrap())).unwrap();
+    assert_eq!(b.root,root,"the repeat card adopts the SAME workspace");
+    assert!(root.join("logs").exists() && root.join("tmp").exists(),"adoption must re-create the disposed ephemeral class");
+    // The exact defect surface: the status publisher's first output persist
+    // (the real worker_session writer, parent dirs included) succeeds.
+    super::super::worker_session::persist_output_line(&root.join("logs/output.jsonl"),"generation-2 first line").unwrap();
+    assert!(fs::read_to_string(root.join("logs/output.jsonl")).unwrap().contains("generation-2 first line"));
+}
+
 // BR#14525 — affinity is a PREFERENCE, never a pin: past the TTL the tree is
 // no longer adoptable and a fresh allocation starts elsewhere; the retained
 // tree's hold ends (never a silent wipe — the fences still govern removal).
