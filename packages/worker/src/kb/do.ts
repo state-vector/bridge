@@ -21207,7 +21207,8 @@ export class KnowledgeHub {
         typical_ms: (stopSpec.ci_typical_minutes ?? TRAIN_CI_TYPICAL_MINUTES) * 60_000,
         phantom_required: phantomRequired,
       });
-      if ((stopV.verdict === "green" && stopChecks.length > 0) || verifiedWorkflowUrl(stopV, stopSpec.required_workflows)) {
+      const leaseWorkflowUrl = meta.lease?.holder === actor ? verifiedWorkflowUrl(stopV, stopSpec.required_workflows) : null;
+      if ((stopV.verdict === "green" && stopChecks.length > 0) || leaseWorkflowUrl) {
         const clearedSha = String(meta.stop.sha ?? sha);
         // BR#25026: consuming the in-flight record assumed the culprit card
         // was bounced at stop time. True for base_red stops, FALSE for the

@@ -138,14 +138,29 @@ it("settles a workflow-filename lane using only the proven exact workflow attemp
   const observe = (runs: unknown[], observed_at = Date.now()) => kbJson("/train.observe_deploy", {
     repo, actor, observation: { tip_sha: tip, observed_at, runs },
   });
-  expect((await observe([run])).status).toBe(200);
+  expect((await observe([run], Date.now() - 5_000)).status).toBe(200);
   expect((await settle()).body.decided).toBe("pending");
 
   const successful = { ...run, apply_job_conclusion: "success" };
+  expect((await observe([successful], Date.now() - 4_000)).status).toBe(200);
+  const facts = (verdict: string, coverage: object) => kbJson("/train.queue_facts", {
+    repo, actor, entries: [], base_state: { verdict, tip_sha: tip, tip_age_secs: 90,
+      red: [], unsettled: [], deploy_coverage: { ...coverage, tip_sha: tip, tip_age_secs: 90 } },
+  });
+  expect((await facts("settling", { phase: "settling", active_run_id: run.id, active_run_url: url })).status).toBe(200);
+  expect((await laneSnap(repo)).queue_facts.base_state.deploy_coverage.phase).toBe("settling");
+  expect((await settle()).body.decided).toBe("pending");
+  expect((await facts("red", { phase: "failed", failing_run_id: run.id, failing_run_url: url })).status).toBe(200);
+  expect((await laneSnap(repo)).queue_facts.base_state.deploy_coverage.phase).toBe("failed");
+  expect((await settle()).body.decided).toBe("pending");
+
   const active = { ...run, run_attempt: 2, status: "in_progress", conclusion: null };
+  expect((await facts("settling", { phase: "settling", active_run_id: run.id, active_run_url: url })).status).toBe(200);
   expect((await observe([successful, active])).status).toBe(200);
   expect((await settle()).body.decided).toBe("pending");
 
+  expect((await facts("green", { phase: "covered", covered_by_sha: tip, covered_by_run_id: run.id,
+    covered_by_run_attempt: 2, covered_by_run_url: url })).status).toBe(200);
   expect((await observe([{ ...successful, run_attempt: 2 }])).status).toBe(200);
   expect((await settle("c".repeat(40))).status).toBeGreaterThanOrEqual(400);
   expect((await settle(tip, "unrelated")).status).toBeGreaterThanOrEqual(400);

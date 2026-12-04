@@ -5608,12 +5608,21 @@ export function applyDeployObservation(
   if (!observation || (baseState?.tip_sha && baseState.tip_sha !== observation.tip_sha)) return normalizeBaseStateWithCoverage(baseState, required);
   const raw: Record<string, unknown> & { check_observed_at: number } = { ...(baseState ?? { verdict: "empty", red: [], unsettled: [] }),
     check_observed_at: checksObservedAt ?? Number(baseState?.check_observed_at ?? 0) };
-  const matchingRuns = observation.runs.filter(r => r.head_sha === observation.tip_sha);
+  const requiredFile = soleRequiredWorkflowFile(required);
+  const matchingRuns = observation.runs.filter(r => r.head_sha === observation.tip_sha
+    && (!requiredFile || workflowPathMatches(r, requiredFile)));
   const knownRun = Math.max(...matchingRuns.map(r => r.id));
   const knownAttempt = Math.max(1, ...matchingRuns.filter(r => r.id === knownRun).map(r => r.run_attempt ?? 1));
   const newerCoverage = DeployCoverageStateSchema.safeParse(raw.deploy_coverage);
   if (raw.check_observed_at > observation.observed_at && newerCoverage.success && newerCoverage.data.tip_sha === observation.tip_sha) {
     const cov = newerCoverage.data;
+    // Fresh exact-tip queue facts can arrive before the workflow observation
+    // for a new attempt. Keep the blocker during that gap.
+    if (requiredFile) {
+      const blockingRun = cov.phase === "settling" ? cov.active_run_id
+        : cov.phase === "failed" ? cov.failing_run_id : null;
+      if (blockingRun != null && blockingRun >= knownRun) return normalizeBaseStateWithCoverage(raw, required);
+    }
     const receipt = cov.phase === "covered" ? cov.covered_by_run_id : cov.phase === "failed" ? cov.failing_run_id : null;
     // A newer, matching terminal receipt supersedes an older observation.
     // This lets an ordinary gateway publish recovery after a watched rerun;
