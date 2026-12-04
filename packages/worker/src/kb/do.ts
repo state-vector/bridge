@@ -284,7 +284,7 @@ import {
 import { decideTakeover, type TakenOverStamp } from "./takeover.ts";
 import { CompletionContractSchema, ExecutionResultSchema, DispositionRequestSchema, ReviewSubjectSchema, HumanDeliveryApprovalSchema, completionContract, mergeCompletesTask, planTaskRecovery, HumanDecisionSchema, resolveChoice, legacyOptionAction, dutyOutcome, AcceptanceCriteriaSchema, AcceptanceCriterionSchema, type AcceptanceCriterion, type AcceptanceCriteria, type CriterionVerdict, type RecoveryReason, type CurrentTaskReview } from "@bridge/contracts";
 import { DeployCoverageStateSchema, DeployObservationSchema, TrainBranchPreparationSchema, TrainExecutionHoldSchema, TrainBranchUpdateFenceSchema, TrainQueueScanSchema, TrainCarReadinessSchema, TrainLineFactsSchema, projectTrainLine, trainBaseObservedAt, repairProgressText, taskRemediation, RecoveryOwnerMergeSchema, RecoveryMergeGateSchema, recoveryRepairScope, type RecoveryRepairScope, ReviewResultSchema, parseReviewResult, askRoute, askLifecycle, isHumanDecisionAsk, requireHumanDecision, AskTemplateSchema, composeTemplateAsk, deployCoverageReceipt, type TrainLineProjection, type ReviewResult, type IndependentReviewReceipt } from "@bridge/contracts";
-import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, recoveryEpisodeKey, recoveryIsOpen, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
+import { RecoveryCommandSchema, RecoveryLedgerSchema, RecoveryLinksSchema, RecoveryEpisodeSchema, recoveryEpisodeKey, recoveryIsOpen, recoveryArchiveSweep, RECOVERY_TERMINAL_RETAINED, reduceRecoveryEpisode, verifyRecoveryEpisode, withRecoveryEpisodes, mergePhaseOf, type RecoveryEpisode, type RecoveryReducerEvent } from "@bridge/contracts";
 import { EXECUTOR_READINESS_PROTOCOL, ExecutionRequestSchema, ExecutionStateSchema, WriterReceiptSchema, ExecutorCapabilitiesSchema, ExecutorStartBarrierSchema, nextExecutorStartBarrier, recoverResourceStartBarrier, isResourceRecoverableStartFailure, ExecutionRequirementsSchema, capabilityBlockers, initialExecution, reduceExecution, executionNeedsRecoveryPermit, executionAdmissionHold, attemptDiagnosisCoversAttempt, unreconciledInterruptHold, ATTEMPT_DIAGNOSIS_HOLDS, chargeExecutionFailure, legacyTimeoutChargeGeneration, recoveryPermitCoversAttempt, recoveryPermitMatches, validRecoveryRequestProof, ManagedReviewRouteProofSchema, ManagedTaskRouteProofSchema, SchedulerRouteTrialProofSchema, executionAttemptBudgetExhausted, providerRecoveryDiagnosis, lastExecutionActivity, EXECUTION_PROVIDER_ROUTE_DECAY_MS, EXECUTION_PROVIDER_ACCOUNT_DECAY_MS, EXECUTION_UNKNOWN_OPERATIONS_DECAY_MS, externalWaitCoveredBy, isAcpStartupInterrupt, ACP_STARTUP_INTERRUPT_STDERR, STARTUP_INTERRUPT_ESCALATION_THRESHOLD, ModelPolicySchema, maxTier, isAccountActionCause, providerIncidentRouteKey, typedResourceFailure, type ExecutionState, type ExecutionAttempt, type ExecutionRecoveryPermit, type ExecutorCapabilities, type ProviderCause, type ResourceCause } from "@bridge/contracts";
 import { continueRecoveryLineage, recoveryCauseKey } from "@bridge/contracts";
 import { StartupWaitSchema, startupWaitReason, startupProofChanged, startupPrerequisiteFingerprint, executorStartupFingerprint, type StartupWait } from "@bridge/contracts";
@@ -6262,6 +6262,19 @@ export class KnowledgeHub {
         state_json TEXT NOT NULL,
         updated_ts INTEGER NOT NULL
       );
+      -- BR#25336 recovery-history archival: terminal episodes (recovered or
+      -- superseded) that leave a lane's ACTIVE episode budget are preserved
+      -- here verbatim — failure sources, repair attempts and accepted
+      -- receipts are never dropped, they stop counting against admission.
+      CREATE TABLE IF NOT EXISTS recovery_episode_archive (
+        lane_id TEXT NOT NULL,
+        episode_key TEXT NOT NULL,
+        episode TEXT NOT NULL, -- full RecoveryEpisode JSON
+        archived_at INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        PRIMARY KEY (lane_id, episode_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_recovery_archive_lane ON recovery_episode_archive (lane_id, archived_at);
       -- BR#4170 reconciliation — the hub's durable state for the board↔GitHub
       -- invariant. Four small tables + the pure join in reconcile.ts:
       -- reports  = one row per run (the accounting history, the alarm's receipt);
@@ -7330,6 +7343,8 @@ export class KnowledgeHub {
         case "lane.retire_ghost": return this.json(await this.laneRetireGhost(body, actor));
         case "train.observe_deploy": return this.json(await this.trainObserveDeploy(body, actor));
         case "train.recovery_event": return this.json(await this.trainRecoveryEvent(body, actor));
+        // BR#25336 — recovery history stays queryable after archival.
+        case "train.recovery_archive": return this.json(this.trainRecoveryArchive(body));
         // ---- reconcile (BR#4170): the gateway feeds observations, the hub
         // decides and mutates — the board↔GitHub invariant ----
         case "reconcile.schedule": return this.json(await this.reconcileSchedule(body, actor));
@@ -17975,6 +17990,16 @@ export class KnowledgeHub {
     const meta = JSON.parse(row.meta ?? "{}");
     const ledger = RecoveryLedgerSchema.parse(meta.lane?.recovery_episodes ?? {});
     const key = recoveryEpisodeKey(cmd.head_sha, cmd.cause);
+    // BR#25336 — durable recovery-history retention runs BEFORE admission:
+    // terminal history beyond the retention window leaves the active budget
+    // (open episodes are never archived), then an exact archived episode
+    // re-materializes so a relapse at the same key continues its own lineage
+    // instead of racing a fresh incident through the admission cap. Archive
+    // writes share this call's lane transaction — an aborted command rolls
+    // the sweep back with it.
+    const archiving = recoveryArchiveSweep(ledger);
+    if (archiving.archived.length) this.recoveryArchivePersist(row.id, archiving.archived, Date.now());
+    this.recoveryArchiveRestore(row.id, ledger, key);
     const ancestor = cmd.event.kind === "observed" && !ledger[key]
       ? Object.values(ledger).filter(e => recoveryIsOpen(e) && recoveryCauseKey(e.cause) === recoveryCauseKey(cmd.cause)).sort((a, b) => b.updated_at - a.updated_at)[0]
       : undefined;
@@ -18061,6 +18086,67 @@ export class KnowledgeHub {
     this.saveLaneState(row.id, meta, Date.now());
     if (accepted) this.version(row.id, actor, "recovery_event", `${cmd.event.kind}: ${episode.history.at(-1)?.summary ?? ""}`, { episode_id: key, event: cmd.event });
     return { episode, replayed, accepted, authorized: accepted && cmd.event.kind === "attempt_started" && episode.stage.phase !== "exhausted" };
+  }
+
+  /** BR#25336 — archive persistence: a terminal episode keeps its full
+   * sources, attempts, history and accepted receipts in the archive table;
+   * it only stops counting against the lane's active admission budget.
+   * Runs inside the caller's atomicLaneMutation transaction. */
+  private recoveryArchivePersist(laneId: string, archived: Array<{ key: string; episode: RecoveryEpisode }>, now: number): void {
+    for (const { key, episode } of archived) {
+      this.state.storage.sql.exec(
+        `INSERT OR REPLACE INTO recovery_episode_archive (lane_id, episode_key, episode, archived_at, reason) VALUES (?, ?, ?, ?, 'terminal_retention')`,
+        laneId, key, JSON.stringify(episode), now,
+      );
+    }
+    this.audit("system:recovery", "recovery_archive", laneId, {
+      count: archived.length, keys: archived.slice(0, 20).map((a) => a.key),
+      retained_terminal: RECOVERY_TERMINAL_RETAINED,
+    });
+  }
+
+  /** An exact archived episode re-materializes into the live ledger before
+   * the command is reduced, so a relapse at the same key continues its own
+   * history instead of silently opening a fresh incident over the archived
+   * one. An unparsable archived copy is skipped (fail-open for the read,
+   * the raw row is never lost). */
+  private recoveryArchiveRestore(laneId: string, ledger: Record<string, RecoveryEpisode>, key: string): void {
+    if (ledger[key]) return;
+    const row = this.one(`SELECT episode FROM recovery_episode_archive WHERE lane_id = ? AND episode_key = ?`, laneId, key);
+    if (!row) return;
+    const parsed = RecoveryEpisodeSchema.safeParse(JSON.parse(String(row.episode)));
+    if (!parsed.success) {
+      this.audit("system:recovery", "recovery_archive_restore_invalid", laneId, { episode: key });
+      return;
+    }
+    ledger[key] = parsed.data;
+    this.audit("system:recovery", "recovery_archive_restore", laneId, { episode: key });
+  }
+
+  /** BR#25336 — the supported recovery-history query: archived terminal
+   * episodes of a lane, newest first. Archival never deletes; this is how
+   * retained failure, repair and acceptance receipts stay readable. */
+  private trainRecoveryArchive(body: any): unknown {
+    const repo = String(body?.repo ?? "").trim();
+    const base = String(body?.base ?? "main").trim();
+    if (!isValidGitHubRepo(repo)) throw new Error("recovery archive requires a valid repository");
+    const lane = laneKey(repo, base);
+    const row = this.laneRow(lane);
+    if (!row) return { lane, total: 0, count: 0, episodes: [] };
+    const laneId = String(row.id);
+    const limit = Math.min(Math.max(Number(body?.limit ?? 200), 1), 1000);
+    const total = Number(this.one(`SELECT COUNT(*) AS n FROM recovery_episode_archive WHERE lane_id = ?`, laneId)?.n ?? 0);
+    const rows = this.state.storage.sql.exec(
+      `SELECT episode_key, episode, archived_at, reason FROM recovery_episode_archive WHERE lane_id = ? ORDER BY archived_at DESC, episode_key LIMIT ?`,
+      laneId, limit,
+    ).toArray() as any[];
+    return {
+      lane, total, count: rows.length,
+      episodes: rows.map((r) => {
+        const parsed = RecoveryEpisodeSchema.safeParse(JSON.parse(String(r.episode)));
+        return { key: String(r.episode_key), archived_at: Number(r.archived_at), reason: String(r.reason), episode: parsed.success ? parsed.data : null };
+      }),
+    };
   }
 
   /** Existing task events add facts to the journal. A code handoff or done

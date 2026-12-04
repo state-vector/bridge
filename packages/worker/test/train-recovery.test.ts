@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RecoveryEventSchema, reduceRecoveryEpisode, recoveryEpisodeKey, verifyRecoveryEpisode,
+import { RecoveryEventSchema, reduceRecoveryEpisode, recoveryArchiveSweep, recoveryEpisodeKey, verifyRecoveryEpisode,
   type RecoveryCause, type RecoveryEpisode, type RecoveryEvent } from "@bridge/contracts";
 
 const head = "7".repeat(40);
@@ -66,5 +66,50 @@ describe("durable cause-specific recovery loop", () => {
     episode = verifyRecoveryEpisode(episode, { ...source, run_id: source.run_id + 2, run_attempt: 1 }, 302);
     episode = verifyRecoveryEpisode(episode, { ...source, run_id: source.run_id + 3, run_attempt: 1 }, 303);
     expect(episode.stage.phase).toBe("recovered");
+  });
+});
+
+describe("BR#25336 recovery-history retention (terminal episodes leave the active budget)", () => {
+  const openEpisode = (id: string) => ({ ...initial(), id, stage: { ...initial().stage } });
+  const recoveredEpisode = (id: string, updated_at: number) => ({
+    ...verifyRecoveryEpisode(initial(), { ...source, run_id: source.run_id + 1, run_attempt: 1 }, updated_at),
+    id, updated_at,
+  });
+  const ledgerOf = (episodes: RecoveryEpisode[]) => Object.fromEntries(episodes.map((e) => [e.id, e]));
+
+  it("never moves an open episode, no matter how many there are", () => {
+    const ledger = ledgerOf(Array.from({ length: 40 }, (_, i) => openEpisode(`open-${i}`)));
+    const swept = recoveryArchiveSweep(ledger, 4);
+    expect(swept.archived).toHaveLength(0);
+    expect(swept.ledger).toBe(ledger); // untouched
+  });
+  it("keeps the newest terminal episodes in the lane ledger and archives the rest with their receipts intact", () => {
+    const open = openEpisode("open-live");
+    const terminal = Array.from({ length: 10 }, (_, i) => recoveredEpisode(`terminal-${i}`, 1000 + i));
+    const swept = recoveryArchiveSweep(ledgerOf([open, ...terminal]), 4);
+    expect(Object.keys(swept.ledger)).toHaveLength(5); // 1 open + 4 newest terminal
+    expect(swept.ledger["open-live"]).toBeDefined();
+    for (const old of terminal.slice(0, 6)) expect(swept.ledger[old.id]).toBeUndefined();
+    for (const fresh of terminal.slice(6)) expect(swept.ledger[fresh.id]).toBeDefined();
+    expect(swept.archived.map((a) => a.key)).toEqual(terminal.slice(0, 6).reverse().map((e) => e.id)); // archived list is newest-first, deterministic
+    // Archived entries are the FULL episodes — sources, verified receipts and history ride along.
+    for (const { episode } of swept.archived) {
+      expect(episode.stage.phase).toBe("recovered");
+      if (episode.stage.phase !== "recovered") throw new Error("unreachable");
+      expect(episode.stage.receipt).toBeDefined();
+      expect(episode.sources.length).toBeGreaterThan(0);
+      expect(episode.history.length).toBeGreaterThan(0);
+    }
+  });
+  it("is deterministic when terminal timestamps tie", () => {
+    const terminal = Array.from({ length: 10 }, (_, i) => recoveredEpisode(`terminal-${String(i).padStart(2, "0")}`, 1000));
+    const a = recoveryArchiveSweep(ledgerOf(terminal), 3);
+    const b = recoveryArchiveSweep(ledgerOf([...terminal].reverse()), 3);
+    expect(a.archived.map((x) => x.key)).toEqual(b.archived.map((x) => x.key));
+    expect(Object.keys(a.ledger).sort()).toEqual(Object.keys(b.ledger).sort());
+  });
+  it("a fully open ledger is left exactly as it was", () => {
+    const ledger = ledgerOf(Array.from({ length: 4 }, (_, i) => openEpisode(`open-${i}`)));
+    expect(recoveryArchiveSweep(ledger, 2)).toEqual({ ledger, archived: [] });
   });
 });

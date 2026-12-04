@@ -108,6 +108,37 @@ export function recoveryIsOpen(episode: RecoveryEpisode): boolean {
   return episode.stage.phase !== "recovered" && episode.stage.phase !== "superseded";
 }
 
+/** BR#25336 — recovery-history retention. Terminal episodes (recovered or
+ * superseded) must leave the ACTIVE episode budget without their history
+ * being dropped: the newest `RECOVERY_TERMINAL_RETAINED` stay in the lane
+ * ledger for visibility, the rest are durably archived by the caller — full
+ * failure sources, repair attempts and accepted receipts intact. Open
+ * episodes (diagnosing/repairing/verifying/exhausted) are never moved. */
+export const RECOVERY_TERMINAL_RETAINED = 16;
+
+export function recoveryArchivable(episode: RecoveryEpisode): boolean {
+  return !recoveryIsOpen(episode);
+}
+
+/** Pure, deterministic selection of which terminal episodes leave the active
+ * ledger: the newest by updated_at stay (key order tie-breaks equal
+ * timestamps, so the sweep is order-independent). Returns the surviving
+ * ledger and the archived entries; the caller persists both atomically. */
+export function recoveryArchiveSweep(
+  ledger: Record<string, RecoveryEpisode>,
+  retainTerminal: number = RECOVERY_TERMINAL_RETAINED,
+): { ledger: Record<string, RecoveryEpisode>; archived: Array<{ key: string; episode: RecoveryEpisode }> } {
+  const terminal = Object.entries(ledger).filter(([, episode]) => recoveryArchivable(episode));
+  if (terminal.length <= retainTerminal) return { ledger, archived: [] };
+  const ordered = terminal
+    .sort((a, b) => b[1].updated_at - a[1].updated_at || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const retained = new Set(ordered.slice(0, retainTerminal).map(([key]) => key));
+  const archived = ordered.filter(([key]) => !retained.has(key)).map(([key, episode]) => ({ key, episode }));
+  const ledgerNext = { ...ledger };
+  for (const { key } of archived) delete ledgerNext[key];
+  return { ledger: ledgerNext, archived };
+}
+
 /** Closed recovery reducer. Progress and code delivery cannot emit recovery.
  * Only the hub's matched-deployment verifier below can do that. */
 export function reduceRecoveryEpisode(previous: RecoveryEpisode | undefined, input: {
