@@ -187,6 +187,11 @@ export const DeployObservationSchema = z.object({
     // invalid_value whenever a deploy run was in flight).
     conclusion: z.enum(["success", "failure", "cancelled", "skipped", "timed_out", "action_required", "neutral", "startup_failure", "stale"]).nullish().default(null),
     html_url: z.string().url(),
+    // BR#25129 apply-phase proof: conclusion of the deploy workflow's actual
+    // stage-mutation job (e.g. `deploy / Deploy to dev`), attached by the
+    // executor only for cancelled deploy runs on the tip. Absent = unknown —
+    // the deploy reconcile fails closed (no proof ⇒ no "applied" read).
+    apply_job_conclusion: z.enum(["success", "failure", "cancelled", "skipped", "timed_out", "action_required", "neutral", "startup_failure", "stale"]).nullish().optional(),
   })).min(1).max(100),
 });
 export type DeployObservation = z.infer<typeof DeployObservationSchema>;

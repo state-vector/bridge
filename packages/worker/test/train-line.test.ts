@@ -223,6 +223,44 @@ describe("one line status and recovery contract", () => {
       workflowRuns: [workflow(3, "tip", "success"), workflow(2, "tip", "failure")] });
     expect(recovered.coverage).toMatchObject({ phase: "covered", covered_by_sha: "tip", covered_by_run_id: 3 });
   });
+  it("BR#25129: a tip run cancelled after its apply job succeeded is never re-dispatched — the same-run retry is the only remedy", () => {
+    // Run 47236568342 on 091ef81bb20f: apply landed 01:11:31Z, trailing job
+    // cancelled 01:17:30Z, run reads completed/cancelled past grace.
+    const applied = { ...workflow(47236568342, "tip", "cancelled"), apply_job_conclusion: "success" };
+    const plan = reconcileDeployCoverage({ tipSha: "tip", tipAgeSecs: 900, baseVerdict: scopedGreen, required, workflowRuns: [applied] });
+    expect(plan.dispatch_workflow).toBeNull();
+    expect(plan.rerun_failed_run_id).toBe(47236568342);
+    expect(plan.coverage).toMatchObject({ phase: "uncovered_dark" });
+    expect((plan.coverage as { reason: string }).reason).toContain("apply succeeded");
+  });
+  it("BR#25129: a cancelled run WITHOUT apply proof stays genuinely dark — fresh dispatch, no rerun", () => {
+    for (const proof of [undefined, "failure", "skipped"]) {
+      const unproven = { ...workflow(47242502743, "tip", "cancelled"), ...(proof ? { apply_job_conclusion: proof } : {}) };
+      const plan = reconcileDeployCoverage({ tipSha: "tip", tipAgeSecs: 900, baseVerdict: scopedGreen, required, workflowRuns: [unproven] });
+      expect(plan.coverage.phase).toBe("uncovered_dark");
+      expect(plan.dispatch_workflow).toBe("deploy-dev.yml");
+      expect(plan.rerun_failed_run_id).toBeNull();
+    }
+  });
+  it("BR#25129: apply proof never launders a red run — failed verdicts keep their smoke teeth", () => {
+    const red = { ...workflow(900, "tip", "failure"), apply_job_conclusion: "success" };
+    const plan = reconcileDeployCoverage({ tipSha: "tip", tipAgeSecs: 900, baseVerdict: scopedGreen, required, workflowRuns: [red] });
+    expect(plan.coverage).toMatchObject({ phase: "failed", failing_run_id: 900 });
+    expect(plan.dispatch_workflow).toBeNull();
+    expect(plan.rerun_failed_run_id).toBeNull();
+  });
+  it("BR#25129: a dead settling wait (no active run, all-cancelled tip) gets the same-run driver only with apply proof", () => {
+    const settling: MainCheckVerdict = { verdict: "settling", red: [], settling: [required[1]], unsettled: [required[1]], green: 1 };
+    const applied = { ...workflow(777, "tip", "cancelled"), apply_job_conclusion: "success" };
+    const proven = reconcileDeployCoverage({ tipSha: "tip", tipAgeSecs: 120, baseVerdict: settling, required, workflowRuns: [applied] });
+    expect(proven.coverage.phase).toBe("settling");
+    expect(proven.rerun_failed_run_id).toBe(777);
+    const unproven = reconcileDeployCoverage({ tipSha: "tip", tipAgeSecs: 120, baseVerdict: settling, required,
+      workflowRuns: [{ ...workflow(777, "tip", "cancelled") }] });
+    expect(unproven.coverage.phase).toBe("settling");
+    expect(unproven.rerun_failed_run_id).toBeNull();
+    expect(unproven.dispatch_workflow).toBeNull();
+  });
   it("healthy/ready cannot carry failure facts or a recovery request", () => {
     expect(TrainLineProjectionSchema.safeParse({ phase: "ready", label: "ready", reason: "", blocker: "main_failed", evidence: [], held: 1, observed_at: now,
       remediation: { kind: "attention", text: "fix it" } }).success).toBe(false);
