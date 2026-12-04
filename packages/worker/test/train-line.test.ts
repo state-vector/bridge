@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TrainLineFactsSchema, TrainLineProjectionSchema, projectTrainLine, repairProgressText, withRecoveryEpisodes, reduceRecoveryEpisode, taskRemediation } from "@bridge/contracts";
-import { applyDeployObservation, normalizeBaseStateWithCoverage, reconcileDeployCoverage, reconcileBaseVerdictWithDeployCoverage, resolveLaneOperationalState, type MainCheckVerdict, type DeployWorkflowRun } from "../src/kb/core";
+import { applyDeployObservation, classifyBaseCheckRuns, normalizeBaseStateWithCoverage, reconcileDeployCoverage, reconcileBaseVerdictWithDeployCoverage, resolveLaneOperationalState, type MainCheckVerdict, type DeployWorkflowRun } from "../src/kb/core";
 
 const now = 2_000_000;
 const task = { id: "BR#1", title: "Repair deployment", status: "in_progress", url: "https://hub.test/card/BR-1", owner: "agent", active_agent: true,
@@ -423,6 +423,63 @@ describe("one line status and recovery contract", () => {
       expect(line.blocker).toBeTruthy();
       expect(line.remediation).not.toBeNull();
       expect(TrainLineProjectionSchema.safeParse(line).success).toBe(true);
+    }
+  });
+});
+
+describe("workflow-filename deployment requirements", () => {
+  const tip = "091ef81bb20f39231da0e48262fbc6c919c3b70f";
+  const green = {
+    id: 47242502743, run_attempt: 1, name: "Deploy Dev", path: ".github/workflows/deploy-dev.yml",
+    head_sha: tip, status: "completed", conclusion: "success", apply_job_conclusion: "success",
+    html_url: "https://github.com/state-vector/superpositional/actions/runs/47242502743",
+  } as const satisfies DeployWorkflowRun;
+  const cancelled = {
+    ...green, id: 47247965332, conclusion: "cancelled", apply_job_conclusion: "skipped",
+    html_url: "https://github.com/state-vector/superpositional/actions/runs/47247965332",
+  } as const satisfies DeployWorkflowRun;
+  const required = ["deploy-dev.yml"];
+  const base = classifyBaseCheckRuns([
+    { id: 144748645438, name: "Cortex Quality Smoke", status: "completed", conclusion: "success" },
+    { id: 144748642795, name: "post-deploy / Post-Deploy Smoke", status: "completed", conclusion: "success" },
+    { id: 144740795925, name: "deploy / Deploy to dev", status: "completed", conclusion: "success" },
+  ], required);
+  const plan = (workflowRuns: DeployWorkflowRun[], obligations = required, verdict = base) =>
+    reconcileDeployCoverage({ tipSha: tip, tipAgeSecs: 5493, baseVerdict: verdict, required: obligations, workflowRuns });
+
+  it("recovers the exact whole workflow and clears a previously derived wait", () => {
+    expect(base.verdict).toBe("empty");
+    expect(plan([cancelled, green])).toMatchObject({
+      coverage: { phase: "covered", tip_sha: tip, covered_by_run_id: 47242502743 },
+      dispatch_workflow: null, rerun_failed_run_id: null,
+    });
+    const previous = { ...base, tip_sha: tip, tip_age_secs: 5493, verdict: "unsettled",
+      unsettled: ["Waiting for a covering deployment to start"] };
+    const observation = { tip_sha: tip, observed_at: now, runs: [cancelled, green] };
+    const result = applyDeployObservation(previous, observation, required);
+    expect(result).toMatchObject({ verdict: "green", settling: [], unsettled: [] });
+    expect(applyDeployObservation(result, observation, required)).toMatchObject({ verdict: "green" });
+    expect(projectTrainLine(facts({ queue: [{ id: "BR#1" }], queue_facts: { at: now, base_state: result },
+      capable: { ready: true, at: now, holder: "gateway" } }), now).health).toBe("green");
+  });
+
+  it("preserves unknown apply, active runs, wrong workflow, and other named obligations", () => {
+    expect(plan([{ ...green, apply_job_conclusion: null }])).toMatchObject({
+      coverage: { phase: "settling" }, dispatch_workflow: null,
+    });
+    expect(plan([{ ...cancelled, apply_job_conclusion: null }, green])).toMatchObject({
+      coverage: { phase: "settling" }, dispatch_workflow: null, rerun_failed_run_id: null,
+    });
+    expect(plan([{ ...cancelled, apply_job_conclusion: "success" }, green])).toMatchObject({
+      coverage: { phase: "settling" }, dispatch_workflow: null, rerun_failed_run_id: 47247965332,
+    });
+    expect(plan([{ ...cancelled, status: "in_progress", conclusion: null }, green]).coverage.phase).toBe("settling");
+    expect(plan([{ ...green, head_sha: "a".repeat(40) }]).coverage.phase).not.toBe("covered");
+    expect(plan([{ ...green, path: ".github/workflows/deploy-dev-copy.yml" }]).coverage.phase).not.toBe("covered");
+    for (const status of ["settling", "red"] as const) {
+      const incomplete: MainCheckVerdict = { ...base, verdict: status, unsettled: ["external"] };
+      expect(plan([green], [...required, "external"], incomplete).coverage.phase)
+        .toBe(status === "red" ? "failed" : "settling");
     }
   });
 });

@@ -39,9 +39,9 @@
 
 use crate::train_gate::{
     carry_chain_tip, classify_base_check_runs, decide_train_gate, drain_burst_decision, format_deploy_coverage_summary,
-    is_root_fix_card, latest_red_deploy_health_runs, normalize_gh_mergeable,
+    is_deploy_workflow_run, is_root_fix_card, latest_red_deploy_health_runs, normalize_gh_mergeable,
     normalize_gh_merge_state, parse_burst_max, parse_iso8601_epoch_ms, reconcile_base_verdict_with_deploy_coverage,
-    reconcile_deploy_coverage, train_leg_landed, train_leg_state, train_legs,
+    reconcile_deploy_coverage, sole_required_workflow_file, train_leg_landed, train_leg_state, train_legs, workflow_path_matches,
     verdict_covers_head_leg, CheckVerdict, DeployCoverageState, DeployReconcilePlan, DeployWorkflowRun, DrainDecision,
     MainCheckRun, MainVerdict, MechanicalMove, MergeAction, TrainLeg, DEPLOY_RECONCILE_GRACE_SECS,
     TRAIN_CI_BOUND_MULTIPLIER, TRAIN_CI_TYPICAL_MINUTES,
@@ -333,7 +333,7 @@ struct Ctx {
     /// BR#25129: Deploy workflow run IDs whose cancelled-run apply-phase proof
     /// (apply-job conclusion) has already been fetched this process lifetime —
     /// a completed run's jobs are immutable, so one fetch per run id.
-    apply_proof_fetched_runs: std::collections::HashSet<i64>,
+    apply_proof_by_attempt: std::collections::HashMap<(i64, i64), String>,
     /// BR#25129: Deploy workflow run IDs already narrow-re-run (`gh run rerun
     /// <id> --failed`) this process lifetime — one same-run retry per run.
     rerun_failed_runs: std::collections::HashSet<i64>,
@@ -479,7 +479,7 @@ impl Ctx {
             auto_rerun_shas: std::collections::HashSet::new(),
             auto_deploy_dispatched_shas: std::collections::HashMap::new(),
             cancelled_redundant_runs: std::collections::HashSet::new(),
-            apply_proof_fetched_runs: std::collections::HashSet::new(),
+            apply_proof_by_attempt: std::collections::HashMap::new(),
             rerun_failed_runs: std::collections::HashSet::new(),
             #[cfg(test)]
             sh_mock: None,
@@ -1427,69 +1427,99 @@ fn parse_deploy_workflow_runs(wf_runs: &[Value]) -> Vec<DeployWorkflowRun> {
     out
 }
 
-/// BR#25129: the deploy workflow's actual stage-mutation job — the job whose
-/// success proves the apply landed (e.g. `deploy / Deploy to dev`, the
-/// reusable `deploy.yml` apply). The dry-run twin ("deploy / Dry-run deploy
-/// (no mutation)") never mutates and never counts as proof.
-fn is_apply_job_name(name: &str) -> bool {
-    let n = name.trim().to_lowercase();
-    n.starts_with("deploy /") && !n.contains("dry-run") && !n.contains("no mutation")
+fn apply_conclusion_from_complete_jobs(jobs: &Value) -> Option<String> {
+    let rows = jobs.get("jobs").and_then(Value::as_array)?;
+    if jobs.get("total_count").and_then(Value::as_u64)? != rows.len() as u64 {
+        return None;
+    }
+    let actual_apply = rows.iter().filter(|job| {
+        job.get("name").and_then(Value::as_str).is_some_and(|name| {
+            name.starts_with("deploy / Deploy to ") || name.starts_with("Deploy to ")
+        })
+    }).collect::<Vec<_>>();
+    if let [job] = actual_apply.as_slice() {
+        if job.get("status").and_then(Value::as_str) == Some("completed") {
+            return job.get("conclusion").and_then(Value::as_str)
+                .filter(|result| matches!(*result, "success" | "skipped")).map(String::from);
+        }
+        return None;
+    }
+    // The reusable deploy job retains its wrapper name if cancellation kept
+    // the ref guard from passing. Both receipts are required for this shape.
+    let completed_as = |name, conclusion| rows.iter().any(|job| {
+        job.get("name").and_then(Value::as_str) == Some(name)
+            && job.get("status").and_then(Value::as_str) == Some("completed")
+            && job.get("conclusion").and_then(Value::as_str) == Some(conclusion)
+    });
+    (actual_apply.is_empty()
+        && completed_as("deploy", "skipped")
+        && completed_as("Ref guard (main or verified recovery)", "cancelled"))
+        .then(|| "skipped".to_string())
 }
 
-/// BR#25129: attach apply-phase proof to CANCELLED deploy workflow runs on the
-/// tip by reading each run's job list once per process lifetime (a completed
-/// run's jobs are immutable). This is the exact receipt the reconcile needs to
-/// distinguish "cancelled after the apply succeeded" from "cancelled before or
-/// during the apply" — the missing proof that made the reconciler re-dispatch
-/// a fresh (second) apply of an already-applied commit.
+#[cfg(test)]
+#[test]
+fn pre_apply_wrapper_needs_both_exact_terminal_job_receipts() {
+    let receipt = json!({"total_count":2, "jobs":[
+        {"name":"deploy", "status":"completed", "conclusion":"skipped"},
+        {"name":"Ref guard (main or verified recovery)", "status":"completed", "conclusion":"cancelled"}
+    ]});
+    assert_eq!(apply_conclusion_from_complete_jobs(&receipt).as_deref(), Some("skipped"));
+    let mut without_complete_page = receipt.clone();
+    without_complete_page["total_count"] = json!(3);
+    assert_eq!(apply_conclusion_from_complete_jobs(&without_complete_page), None);
+    let mut with_passed_guard = receipt;
+    with_passed_guard["jobs"][1]["conclusion"] = json!("success");
+    assert_eq!(apply_conclusion_from_complete_jobs(&with_passed_guard), None);
+    let applied = json!({"total_count":2, "jobs":[
+        {"name":"deploy / Deploy to dev", "status":"completed", "conclusion":"success"},
+        {"name":"deploy / Dry-run deploy (no mutation)", "status":"completed", "conclusion":"skipped"}
+    ]});
+    assert_eq!(apply_conclusion_from_complete_jobs(&applied).as_deref(), Some("success"));
+}
+
+/// Resolve immutable apply receipts for exact completed attempts. Keep
+/// successful reads across ticks, with an attempt-specific cache key.
 fn attach_apply_proof(
     ctx: &mut Ctx,
     repo: &str,
     tip_sha: &str,
+    required: &[String],
     runs: &mut [DeployWorkflowRun],
 ) {
     if tip_sha.is_empty() {
         return;
     }
     for r in runs.iter_mut() {
-        if r.head_sha != tip_sha
-            || r.apply_job_conclusion.is_some()
-            || r.status.as_deref().map(|s| !s.eq_ignore_ascii_case("completed")).unwrap_or(true)
-            || !r.conclusion.as_deref().map(|c| c.eq_ignore_ascii_case("cancelled")).unwrap_or(false)
-            || ctx.apply_proof_fetched_runs.contains(&r.id)
-        {
+        if r.head_sha != tip_sha || r.apply_job_conclusion.is_some()
+            || r.status.as_deref() != Some("completed") {
             continue;
         }
-        ctx.apply_proof_fetched_runs.insert(r.id);
-        let run_id = r.id;
-        let jobs = ctx.gh_json(&[
-            "api",
-            &format!("repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"),
-            "--jq",
-            "[.jobs[] | {name: .name, conclusion: .conclusion}]",
-        ]);
-        let Ok(Value::Array(job_rows)) = jobs else {
-            log(
-                None,
-                &format!("deploy reconcile (R): apply-proof fetch failed for cancelled run #{run_id} (BR#25129)"),
-            );
+        let needs_proof = match r.conclusion.as_deref() {
+            Some("cancelled") => is_deploy_workflow_run(r, required),
+            Some("success") => sole_required_workflow_file(required).is_some_and(|file| workflow_path_matches(r, file)),
+            _ => false,
+        };
+        if !needs_proof {
+            continue;
+        }
+        let attempt = r.run_attempt.unwrap_or(1);
+        let key = (r.id, attempt);
+        if let Some(proof) = ctx.apply_proof_by_attempt.get(&key) {
+            r.apply_job_conclusion = Some(proof.clone());
+            continue;
+        }
+        let route = format!(
+            "repos/{repo}/actions/runs/{}/attempts/{attempt}/jobs?per_page=100",
+            r.id
+        );
+        let Ok(jobs) = ctx.gh_json(&["api", &route, "--jq", "{total_count,jobs:[.jobs[]|{name,status,conclusion}]}"]) else {
             continue;
         };
-        let proof = job_rows
-            .iter()
-            .find(|j| {
-                j.get("name").and_then(|v| v.as_str()).map(is_apply_job_name).unwrap_or(false)
-                    && j.get("conclusion").and_then(|v| v.as_str()) == Some("success")
-            })
-            .and_then(|j| j.get("conclusion").and_then(|v| v.as_str()))
-            .map(String::from);
-        if proof.is_some() {
-            log(
-                None,
-                &format!("deploy reconcile (R): cancelled run #{run_id} on tip {} carries apply-phase proof (apply job success) — BR#25129", &tip_sha[..tip_sha.len().min(8)]),
-            );
+        if let Some(proof) = apply_conclusion_from_complete_jobs(&jobs) {
+            ctx.apply_proof_by_attempt.insert(key, proof.clone());
+            r.apply_job_conclusion = Some(proof);
         }
-        r.apply_job_conclusion = proof;
     }
 }
 
@@ -2735,7 +2765,7 @@ fn reconcile_base_deploy(
     // (one jobs fetch per run id, process-lifetime cached) so the reconcile
     // can tell "cancelled after a successful apply" from "cancelled before or
     // during the apply" and never re-dispatches an already-applied commit.
-    attach_apply_proof(ctx, repo, tip_sha, &mut wf_runs);
+    attach_apply_proof(ctx, repo, tip_sha, required, &mut wf_runs);
     let auto_key = format!("{key}:{tip_sha}");
     let manual_redispatch = lane.get("dispatch_deploy").filter(|v| !v.is_null()).is_some();
     let hub_dispatched_at = if manual_redispatch {
@@ -6031,7 +6061,7 @@ fn ctx_for_daemon(cfg: &DaemonTrainConfig) -> Result<Ctx, String> {
         auto_rerun_shas: std::collections::HashSet::new(),
         auto_deploy_dispatched_shas: std::collections::HashMap::new(),
         cancelled_redundant_runs: std::collections::HashSet::new(),
-        apply_proof_fetched_runs: std::collections::HashSet::new(),
+        apply_proof_by_attempt: std::collections::HashMap::new(),
         rerun_failed_runs: std::collections::HashSet::new(),
         #[cfg(test)]
         sh_mock: None,
@@ -7876,7 +7906,7 @@ mod tests {
             auto_rerun_shas: std::collections::HashSet::new(),
             auto_deploy_dispatched_shas: std::collections::HashMap::new(),
             cancelled_redundant_runs: std::collections::HashSet::new(),
-            apply_proof_fetched_runs: std::collections::HashSet::new(),
+            apply_proof_by_attempt: std::collections::HashMap::new(),
             rerun_failed_runs: std::collections::HashSet::new(),
             #[cfg(test)]
             sh_mock: None,
@@ -8750,7 +8780,7 @@ mod tests {
                 auto_rerun_shas: std::collections::HashSet::new(),
                 auto_deploy_dispatched_shas: std::collections::HashMap::new(),
                 cancelled_redundant_runs: std::collections::HashSet::new(),
-                apply_proof_fetched_runs: std::collections::HashSet::new(),
+                apply_proof_by_attempt: std::collections::HashMap::new(),
                 rerun_failed_runs: std::collections::HashSet::new(),
                 #[cfg(test)]
                 sh_mock: None,

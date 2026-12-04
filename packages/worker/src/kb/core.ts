@@ -5208,6 +5208,16 @@ function onlyDerivedDeployGateRed(verdict: MainCheckVerdict, required: string[])
  *    `head_sha` already has an `in_progress` or `completed/success` deploy run
  *    (or duplicate queued runs for the same `head_sha`).
  *  Mirrored in `train_gate.rs` `reconcile_deploy_coverage`. */
+function soleRequiredWorkflowFile(required: string[]): string | null {
+  if (required.length !== 1) return null;
+  const file = required[0]?.trim().replace(/^\.github\/workflows\//, "");
+  return file && /^[A-Za-z0-9_.-]+\.ya?ml$/.test(file) ? file : null;
+}
+
+function workflowPathMatches(r: DeployWorkflowRun, file: string): boolean {
+  return r.path === file || r.path === `.github/workflows/${file}`;
+}
+
 export function reconcileDeployCoverage(input: {
   tipSha: string;
   tipAgeSecs: number;
@@ -5220,7 +5230,10 @@ export function reconcileDeployCoverage(input: {
   const tipSha = (input.tipSha ?? "").trim();
   const tipAgeSecs = Math.max(0, Math.floor(Number(input.tipAgeSecs ?? 0) || 0));
   const graceSecs = Math.max(1, Math.floor(Number(input.graceSecs ?? DEPLOY_RECONCILE_GRACE_SECS) || DEPLOY_RECONCILE_GRACE_SECS));
-  const deployRuns = latestDeployRunAttempts(input.workflowRuns.filter(r => isDeployWorkflowRun(r, input.required)));
+  const requiredFile = soleRequiredWorkflowFile(input.required);
+  const deployRuns = latestDeployRunAttempts(input.workflowRuns.filter(r =>
+    requiredFile ? workflowPathMatches(r, requiredFile) : isDeployWorkflowRun(r, input.required),
+  ));
 
   const newestGreen = deployRuns.find(
     (r) => (r.status ?? "").toLowerCase() === "completed" && (r.conclusion ?? "").toLowerCase() === "success",
@@ -5291,7 +5304,19 @@ export function reconcileDeployCoverage(input: {
 
   const newestTip = tipRuns.find((r) => !["cancelled", "skipped"].includes(r.conclusion ?? ""));
   const decisiveFailure = newestTip?.status === "completed" && MAIN_RED_CONCLUSIONS.has(newestTip.conclusion ?? "");
-  if (input.baseVerdict.verdict === "green" && !decisiveFailure && !tipActive &&
+  // A workflow-file requirement is satisfied by the whole workflow result.
+  // GitHub's individual job names can never satisfy a filename-only gate.
+  // Preserve any newer attempt until its apply is proved skipped.
+  const newerThanGreen = requiredFile && tipGreen ? tipRuns.slice(0, tipRuns.indexOf(tipGreen)) : [];
+  const newerUnverified = newerThanGreen.find(r =>
+    r.status !== "completed" || !["cancelled", "skipped"].includes(r.conclusion ?? "")
+      || r.apply_job_conclusion !== "skipped",
+  );
+  const workflowProofPending = Boolean(requiredFile && tipGreen &&
+    (tipGreen.apply_job_conclusion !== "success" || newerUnverified));
+  const workflowIsGreen = requiredFile && tipGreen && !workflowProofPending && input.baseVerdict.verdict !== "red";
+  const healthyBase = requiredFile ? workflowIsGreen : input.baseVerdict.verdict === "green";
+  if (healthyBase && !decisiveFailure && !tipActive &&
       (tipGreen || !inferDeployWorkflow(input.required, input.workflowRuns))) {
     return {
       coverage: {
@@ -5332,12 +5357,13 @@ export function reconcileDeployCoverage(input: {
     };
   }
 
-  if (input.baseVerdict.verdict === "unsettled" || input.baseVerdict.verdict === "settling" || tipActive) {
+  if (input.baseVerdict.verdict === "unsettled" || input.baseVerdict.verdict === "settling" || tipActive || workflowProofPending) {
     // BR#25129: no active run + every tip run cancelled/skipped = the wait has
     // no driver. With apply-phase proof the remedy is the narrow same-run
     // retry; without proof the read stays plain settling (fail-closed).
-    const rerunFailedRunId =
-      !tipActive && tipAllCancelledOrSkipped ? tipAppliedRun?.id ?? null : null;
+    const rerunCandidate = tipAllCancelledOrSkipped ? tipAppliedRun : newerUnverified;
+    const rerunFailedRunId = !tipActive && rerunCandidate && isApplyProven(rerunCandidate)
+      ? rerunCandidate.id : null;
     return {
       coverage: {
         phase: "settling",
@@ -5357,7 +5383,7 @@ export function reconcileDeployCoverage(input: {
   }
 
   // Uncovered tip (`baseVerdict.verdict === "empty"` and no active deploy workflow run on `tipSha`)
-  const workflow = inferDeployWorkflow(input.required, input.workflowRuns);
+  const workflow = requiredFile ?? inferDeployWorkflow(input.required, input.workflowRuns);
   if (input.alreadyDispatchedAt != null && input.alreadyDispatchedAt > 0) {
     return {
       coverage: {
@@ -5474,7 +5500,8 @@ export function formatDeployCoverageSummary(cov: DeployCoverageState): string {
  *  - When `baseVerdict.verdict === "empty"` and `coverage.phase === "failed"`,
  *    the effective verdict is `"red"` naming `Deploy Dev`.
  *  - When `baseVerdict.verdict === "empty"` and `coverage.phase === "covered"`,
- *    keep waiting for required check evidence; coverage alone cannot prove green.
+ *    named job requirements still wait for their own check evidence. An exact
+ *    covering workflow satisfies a sole workflow-file requirement.
  *  Mirrored in `train_gate.rs` `reconcile_base_verdict_with_deploy_coverage`. */
 export function reconcileBaseVerdictWithDeployCoverage(
   baseVerdict: MainCheckVerdict,
@@ -5521,6 +5548,11 @@ export function reconcileBaseVerdictWithDeployCoverage(
     };
   }
   if (coverage.phase === "covered") {
+    if (soleRequiredWorkflowFile(required) && coverage.covered_by_run_id
+      && coverage.covered_by_sha && coverage.covered_by_sha === coverage.tip_sha) {
+      const { alarm: _alarm, ...rest } = baseVerdict;
+      return { ...rest, verdict: "green", settling: [], unsettled: [], green: Math.max(1, baseVerdict.green) };
+    }
     if (baseVerdict.verdict !== "empty") return baseVerdict;
     const { alarm: _alarm, ...rest } = baseVerdict;
     return {

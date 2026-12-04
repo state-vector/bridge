@@ -1955,6 +1955,21 @@ fn only_derived_deploy_gate_red(verdict: &CheckVerdict, required: &[String]) -> 
         })
 }
 
+pub(crate) fn sole_required_workflow_file(required: &[String]) -> Option<&str> {
+    let [name] = required else { return None; };
+    let name = name.trim();
+    let file = name.strip_prefix(".github/workflows/").unwrap_or(name);
+    ((file.ends_with(".yml") || file.ends_with(".yaml"))
+        && file.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
+        .then_some(file)
+}
+
+pub(crate) fn workflow_path_matches(run: &DeployWorkflowRun, file: &str) -> bool {
+    run.path.as_deref().is_some_and(|path| {
+        path == file || path.strip_prefix(".github/workflows/") == Some(file)
+    })
+}
+
 /// Pure level-based deploy coverage & reconciliation state machine (BR#6179):
 /// - Computes `DeployCoverageState` (closed 6-state union on `phase`).
 /// - Decides whether to dispatch `workflow_dispatch` (`dispatch_workflow`) once
@@ -1974,9 +1989,13 @@ pub fn reconcile_deploy_coverage(
 ) -> DeployReconcilePlan {
     let tip_sha = tip_sha.trim().to_string();
     let grace_secs = grace_secs.max(1);
+    let required_file = sole_required_workflow_file(required);
     let mut deploy_runs: Vec<&DeployWorkflowRun> = workflow_runs
         .iter()
-        .filter(|r| is_deploy_workflow_run(r, required))
+        .filter(|r| match required_file {
+            Some(file) => workflow_path_matches(r, file),
+            None => is_deploy_workflow_run(r, required),
+        })
         .collect();
     deploy_runs.sort_by_key(|r| std::cmp::Reverse((r.id, r.run_attempt.unwrap_or(1))));
     deploy_runs.dedup_by_key(|r| r.id);
@@ -2077,8 +2096,24 @@ pub fn reconcile_deploy_coverage(
     ));
     let decisive_failure = newest_tip.filter(|r| r.status.as_deref() == Some("completed")
         && r.conclusion.as_deref().map(is_red_conclusion).unwrap_or(false));
-    if base_verdict.verdict == MainVerdict::Green && decisive_failure.is_none()
-        && tip_active.is_none()
+    // Individual GitHub job names cannot satisfy a workflow-filename gate.
+    // The exact completed workflow can, once any newer attempts prove no apply.
+    let newer_unverified = required_file.and(tip_green).and_then(|green| {
+        tip_runs.iter().copied().take_while(|r| r.id != green.id).find(|r| {
+            r.status.as_deref() != Some("completed")
+                || !matches!(r.conclusion.as_deref(), Some("cancelled" | "skipped"))
+                || r.apply_job_conclusion.as_deref() != Some("skipped")
+        })
+    });
+    let workflow_proof_pending = required_file.and(tip_green).is_some_and(|green| {
+        green.apply_job_conclusion.as_deref() != Some("success") || newer_unverified.is_some()
+    });
+    let healthy_base = if required_file.is_some() {
+        tip_green.is_some() && !workflow_proof_pending && base_verdict.verdict != MainVerdict::Red
+    } else {
+        base_verdict.verdict == MainVerdict::Green
+    };
+    if healthy_base && decisive_failure.is_none() && tip_active.is_none()
         && (tip_green.is_some() || infer_deploy_workflow(required, workflow_runs).is_none())
     {
         return DeployReconcilePlan {
@@ -2137,17 +2172,17 @@ pub fn reconcile_deploy_coverage(
     if base_verdict.verdict == MainVerdict::Unsettled
         || base_verdict.verdict == MainVerdict::Settling
         || tip_active.is_some()
+        || workflow_proof_pending
     {
-        let rerun_failed_run_id = if tip_active.is_none()
-            && !tip_runs.is_empty()
-            && tip_runs.iter().all(|r| {
-                matches!(
-                    r.conclusion.as_deref().unwrap_or("").to_lowercase().as_str(),
-                    "cancelled" | "skipped"
-                )
-            })
-        {
-            tip_applied_run.map(|r| r.id)
+        let rerun_candidate = if !tip_runs.is_empty() && tip_runs.iter().all(|r| {
+            matches!(r.conclusion.as_deref(), Some("cancelled" | "skipped"))
+        }) {
+            tip_applied_run
+        } else {
+            newer_unverified
+        };
+        let rerun_failed_run_id = if tip_active.is_none() {
+            rerun_candidate.filter(|r| apply_proven(r)).map(|r| r.id)
         } else {
             None
         };
@@ -2168,7 +2203,7 @@ pub fn reconcile_deploy_coverage(
         };
     }
 
-    let workflow = infer_deploy_workflow(required, workflow_runs);
+    let workflow = required_file.map(String::from).or_else(|| infer_deploy_workflow(required, workflow_runs));
     if let Some(dispatched_at) = already_dispatched_at.filter(|&ts| ts > 0) {
         return DeployReconcilePlan {
             coverage: DeployCoverageState::UncoveredDispatched {
@@ -2319,7 +2354,9 @@ pub fn format_deploy_coverage_summary(cov: &DeployCoverageState) -> String {
 ///   before creating downstream check-runs), the effective verdict is
 ///   `MainVerdict::Red` naming `Deploy Dev`.
 /// - When `base_verdict.verdict == MainVerdict::Empty` and `coverage` is
-///   `DeployCoverageState::Covered`, keep waiting for required check evidence.
+///   `DeployCoverageState::Covered`, named job requirements still wait for
+///   their own check evidence. A sole workflow-file requirement uses the
+///   exact covering workflow result.
 /// Mirrored in `core.ts` `reconcileBaseVerdictWithDeployCoverage`.
 pub fn reconcile_base_verdict_with_deploy_coverage(
     base_verdict: &CheckVerdict,
@@ -2372,7 +2409,19 @@ pub fn reconcile_base_verdict_with_deploy_coverage(
             }
             v
         }
-        DeployCoverageState::Covered { .. } => {
+        DeployCoverageState::Covered { tip_sha, covered_by_sha, covered_by_run_id, .. } => {
+            if sole_required_workflow_file(required).is_some()
+                && covered_by_run_id.is_some_and(|id| id > 0)
+                && !covered_by_sha.is_empty() && tip_sha == covered_by_sha
+            {
+                let mut v = base_verdict.clone();
+                v.verdict = MainVerdict::Green;
+                v.settling.clear();
+                v.unsettled.clear();
+                v.green = v.green.max(1);
+                v.alarm = None;
+                return v;
+            }
             if base_verdict.verdict != MainVerdict::Empty {
                 return base_verdict.clone();
             }
@@ -2402,6 +2451,53 @@ pub fn reconcile_base_verdict_with_deploy_coverage(
 #[cfg(test)]
 fn run(id: i64, name: &str, conclusion: Option<&str>) -> MainCheckRun {
     MainCheckRun { id, source: CheckSource::Unknown, name: name.into(), status: Some("completed".into()), conclusion: conclusion.map(String::from), html_url: None }
+}
+
+#[test]
+fn workflow_filename_obligation_uses_exact_terminal_workflow() {
+    let tip = "091ef81bb20f39231da0e48262fbc6c919c3b70f";
+    let required = vec!["deploy-dev.yml".to_string()];
+    let base = classify_base_check_runs(
+        &[run(2, "Cortex Quality Smoke", Some("success")), run(1, "deploy / Deploy to dev", Some("success"))],
+        &required,
+    );
+    assert_eq!(base.verdict, MainVerdict::Empty);
+    let green = DeployWorkflowRun {
+        id: 47_242_502_743, run_attempt: Some(1), name: "Deploy Dev".into(),
+        path: Some(".github/workflows/deploy-dev.yml".into()), head_sha: tip.into(),
+        status: Some("completed".into()), conclusion: Some("success".into()),
+        event: Some("workflow_dispatch".into()), html_url: None, apply_job_conclusion: Some("success".into()),
+    };
+    let cancelled = DeployWorkflowRun {
+        id: 47_247_965_332, conclusion: Some("cancelled".into()),
+        apply_job_conclusion: Some("skipped".into()), ..green.clone()
+    };
+    let recheck = |verdict: &CheckVerdict, required: &[String], runs: &[DeployWorkflowRun]| {
+        reconcile_deploy_coverage(tip, 5493, DEPLOY_RECONCILE_GRACE_SECS, verdict, required, runs, None)
+    };
+    let mut waiting = base.clone();
+    waiting.verdict = MainVerdict::Unsettled;
+    waiting.unsettled.push("Waiting for a covering deployment to start".into());
+    let plan = recheck(&waiting, &required, &[cancelled.clone(), green.clone()]);
+    assert!(matches!(&plan.coverage, DeployCoverageState::Covered { covered_by_run_id: Some(47_242_502_743), .. }));
+    assert!(plan.dispatch_workflow.is_none());
+    let verdict = reconcile_base_verdict_with_deploy_coverage(&waiting, &plan.coverage, &required);
+    assert_eq!(verdict.verdict, MainVerdict::Green);
+    assert!(verdict.unsettled.is_empty());
+    assert!(verdict.settling.is_empty());
+
+    let unknown_apply = DeployWorkflowRun { apply_job_conclusion: None, ..cancelled.clone() };
+    let plan = recheck(&base, &required, &[unknown_apply, green.clone()]);
+    assert!(matches!(plan.coverage, DeployCoverageState::Settling { .. }));
+    assert!(plan.dispatch_workflow.is_none());
+    let applied = DeployWorkflowRun { apply_job_conclusion: Some("success".into()), ..cancelled.clone() };
+    let plan = recheck(&base, &required, &[applied, green.clone()]);
+    assert!(matches!(plan.coverage, DeployCoverageState::Settling { .. }));
+    assert_eq!(plan.rerun_failed_run_id, Some(cancelled.id));
+    let wrong_sha = DeployWorkflowRun { head_sha: "0".repeat(40), ..green.clone() };
+    assert!(!matches!(recheck(&base, &required, &[wrong_sha]).coverage, DeployCoverageState::Covered { .. }));
+    let extra = vec![required[0].clone(), "another required check".into()];
+    assert!(matches!(recheck(&waiting, &extra, &[green]).coverage, DeployCoverageState::Settling { .. }));
 }
 
 /// BR#9268 test helper: a NATIVE Actions job check run — the dispatchable

@@ -261,6 +261,12 @@ before reporting tip-bound deployment observations or checking queued candidates
 Slow or failed candidate work cannot withhold that health evidence; a failed health
 publication ends the walk instead of proceeding as though it had been recorded.
 
+When a lane requires one workflow by filename, a successful run of that
+workflow at the exact main tip settles the requirement after its apply is
+verified. A newer cancelled attempt preserves that result only if the apply
+job was proven skipped.
+Separate named checks still need their own results.
+
 `/__version` reports the web edge; `/__version?scope=stateful` reports the actual
 knowledge Durable Object build and lifecycle protocol without depending on SQL
 or scheduler readiness. The deploy drift gate checks both layers: a current web
