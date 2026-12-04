@@ -17998,7 +17998,10 @@ export class KnowledgeHub {
     // writes share this call's lane transaction — an aborted command rolls
     // the sweep back with it.
     const archiving = recoveryArchiveSweep(ledger);
-    if (archiving.archived.length) this.recoveryArchivePersist(row.id, archiving.archived, Date.now());
+    if (archiving.archived.length) {
+      this.recoveryArchivePersist(row.id, archiving.archived, Date.now());
+      for (const { key: archivedKey } of archiving.archived) delete ledger[archivedKey];
+    }
     this.recoveryArchiveRestore(row.id, ledger, key);
     const ancestor = cmd.event.kind === "observed" && !ledger[key]
       ? Object.values(ledger).filter(e => recoveryIsOpen(e) && recoveryCauseKey(e.cause) === recoveryCauseKey(cmd.cause)).sort((a, b) => b.updated_at - a.updated_at)[0]

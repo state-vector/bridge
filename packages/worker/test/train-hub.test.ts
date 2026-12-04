@@ -850,6 +850,109 @@ describe("merge train DO drill (real bundled worker)", () => {
     // Repeated reads persist the same exact current repair and preserve history.
     expect((await laneSnap(repo)).line.remediation.task.id).toBe(task);
   });
+  it("BR#25336: >64 terminal episodes archive out of the active admission budget without dropping receipts; new failures keep admitting and a relapse at an archived key continues its lineage", async () => {
+    const repo = "state-vector/recovery-archive-25336", actor = "gw-25336";
+    const tip = "a".repeat(40);
+    const runUrl = (id: number) => `https://github.com/${repo}/actions/runs/${id}`;
+    const gate = (i: number) => ({ kind: "check_failure" as const, check: `Archive Gate ${i}` });
+    await acquire(repo, actor, { required_workflows: ["Deploy Dev"] });
+    const repair = await kbJson("/create", { type: "task", title: "Archive seed repair", qualified: true });
+    const task = String(repair.body.id);
+    await kbJson("/train.queue_facts", { repo, actor, entries: [], base_state: { verdict: "green", tip_sha: tip, red: [], unsettled: [] } });
+    // Wave 1: 70 distinct terminal episodes, seeded in chunks through the
+    // hub's real paths — one auto-admitted episode per failure row, a
+    // delivered retry per episode (the acceptance bar for a generic check
+    // failure), then one green covered observation per chunk that recovers
+    // the whole chunk at once. Terminal history beyond the 16-episode
+    // retention window sweeps into the archive table on the next admission;
+    // nothing is ever dropped.
+    const wave = 70, chunk = 20;
+    const command = (i: number, event_id: string, event: Record<string, unknown>) =>
+      kbJson("/train.recovery_event", { repo, head_sha: tip, cause: gate(i), event_id, event, actor });
+    let recoveredTotal = 0;
+    for (let c = 0; c * chunk < wave; c++) {
+      const gates = Array.from({ length: Math.min(chunk, wave - c * chunk) }, (_, i) => c * chunk + i);
+      const failRun = 25336000 + c * 2, okRun = failRun + 1;
+      const seed = await kbJson("/train.observe_deploy", { repo, actor, observation: {
+        tip_sha: tip, observed_at: Date.now(),
+        runs: [{ id: failRun, name: "Deploy Dev", head_sha: tip, status: "completed", conclusion: "failure", html_url: runUrl(failRun) }],
+        failures: gates.map((i) => ({ run_id: failRun, name: "Deploy Dev", url: `${runUrl(failRun)}/job/${100 + i}`, cause: gate(i), repair_task_id: task })),
+      } });
+      expect(seed.status, JSON.stringify(seed.body)).toBe(200);
+      for (const i of gates) {
+        expect((await command(i, `start-${i}`, { kind: "attempt_started", task_id: task, attempt_id: `retry-${i}`,
+          attempt_kind: "retry", action: `Retry gate ${i}`, next: "Observe the retry" })).status).toBe(200);
+        expect((await command(i, `finish-${i}`, { kind: "attempt_finished", task_id: task, attempt_id: `retry-${i}`,
+          outcome: "delivered", summary: `Retry ${i} landed`, receipts: [runUrl(failRun)], next: "Verify a decisive deployment" })).status).toBe(200);
+      }
+      await kbJson("/train.observe_deploy", { repo, actor, observation: {
+        tip_sha: tip, observed_at: Date.now(),
+        runs: [{ id: okRun, name: "Deploy Dev", head_sha: tip, status: "completed", conclusion: "success", html_url: runUrl(okRun) }] } });
+      await kbJson("/train.queue_facts", { repo, actor, entries: [], base_state: { verdict: "green", tip_sha: tip, red: [], unsettled: [],
+        deploy_coverage: { phase: "covered", tip_sha: tip, tip_age_secs: 60, covered_by_sha: tip, covered_by_run_id: okRun } } });
+      recoveredTotal += gates.length;
+      const snap = await laneSnap(repo);
+      const recoveredInLedger = snap.line.recoveries.filter((r: any) => r.episode.stage.phase === "recovered").length;
+      const archivedSoFar = (await kbJson("/train.recovery_archive", { repo })).body.total;
+      expect(recoveredInLedger + archivedSoFar).toBe(recoveredTotal); // history is moved, never dropped
+    }
+
+    // The active budget is bounded by retention, not by the old 64-key wall.
+    // The next genuinely new failure must still admit — and the archive
+    // keeps every receipt of the 54 episodes that left the active ledger.
+    const red = await kbJson("/train.observe_deploy", { repo, actor, observation: {
+      tip_sha: tip, observed_at: Date.now(),
+      runs: [{ id: 25336010, name: "Deploy Dev", head_sha: tip, status: "completed", conclusion: "failure", html_url: runUrl(25336010) }] } });
+    expect(red.status, JSON.stringify(red.body)).toBe(200);
+    const archive = await kbJson("/train.recovery_archive", { repo });
+    expect(archive.status, JSON.stringify(archive.body)).toBe(200);
+    expect(archive.body.total).toBe(wave - 16); // 54 archived
+    const sample: any = archive.body.episodes[0];
+    expect(sample.episode.stage.phase).toBe("recovered");
+    expect(sample.episode.stage.receipt.run_id).toBeGreaterThan(25336000); // the accepted recovery receipt survives archival
+    expect(sample.episode.verified_receipts.length).toBeGreaterThan(0);
+    expect(sample.episode.attempts.some((a: any) => a.kind === "retry" && a.status === "finished" && a.outcome === "delivered")).toBe(true);
+    expect(sample.episode.history.length).toBeGreaterThanOrEqual(3); // failure, retry and verification history intact
+    const afterSweep = await laneSnap(repo);
+    const live = afterSweep.line.recoveries.map((r: any) => r.episode);
+    expect(live).toHaveLength(17); // 16 retained terminal + the newly admitted generic "Deploy Dev"
+    expect(live.filter((e: any) => e.stage.phase !== "recovered")).toHaveLength(1);
+    expect(live.some((e: any) => e.cause.check === "Deploy Dev" && e.stage.phase === "diagnosing")).toBe(true);
+    // Active episodes are never archived, no matter how often the sweep fires.
+    for (const [tag, runId] of [["open-a", 25336011], ["open-b", 25336012]] as const) {
+      const obs = await kbJson("/train.observe_deploy", { repo, actor, observation: {
+        tip_sha: tip, observed_at: Date.now(),
+        runs: [{ id: runId, name: "Deploy Dev", head_sha: tip, status: "completed", conclusion: "failure", html_url: runUrl(runId) }] } });
+      expect(obs.status, JSON.stringify(obs.body)).toBe(200);
+      const admitted = await kbJson("/train.recovery_event", { repo, head_sha: tip, cause: { kind: "check_failure", check: `Live ${tag}` },
+        event_id: `open-${tag}`, actor,
+        event: { kind: "observed", task_id: task, source: { head_sha: tip, run_id: runId, run_attempt: 1, url: `${runUrl(runId)}/job/1` }, next: "Diagnose the live failure" } });
+      expect(admitted.status, JSON.stringify(admitted.body)).toBe(200);
+    }
+    const withOpen = await laneSnap(repo);
+    const openEpisodes = withOpen.line.recoveries.map((r: any) => r.episode).filter((e: any) => e.cause.check.startsWith("Live open-"));
+    expect(openEpisodes).toHaveLength(2);
+    expect(openEpisodes.every((e: any) => e.stage.phase === "diagnosing")).toBe(true);
+    expect((await kbJson("/train.recovery_archive", { repo })).body.total).toBe(wave - 16); // open episodes never left
+    // A relapse at an ARCHIVED key re-materializes that exact episode and
+    // continues its own lineage (history and accepted receipts ride along)
+    // instead of silently opening a fresh incident over the archived one.
+    const relapseGate: string = sample.episode.cause.check;
+    const relapse = await kbJson("/train.observe_deploy", { repo, actor, observation: {
+      tip_sha: tip, observed_at: Date.now(),
+      runs: [{ id: 25336013, name: "Deploy Dev", head_sha: tip, status: "completed", conclusion: "failure", html_url: runUrl(25336013) }],
+      failures: [{ run_id: 25336013, name: "Deploy Dev", url: `${runUrl(25336013)}/job/900`, cause: { kind: "check_failure", check: relapseGate }, repair_task_id: task }],
+    } });
+    expect(relapse.status, JSON.stringify(relapse.body)).toBe(200);
+    const reopened = (await laneSnap(repo)).line.recoveries.map((r: any) => r.episode).find((e: any) => e.cause.check === relapseGate);
+    expect(reopened, "archived episode must re-materialize into the live ledger").toBeTruthy();
+    expect(reopened.stage.phase).toBe("diagnosing"); // reopened at the newer failing run, not recovered again
+    expect(reopened.history.some((h: any) => h.kind === "verified")).toBe(true); // original accepted history preserved
+    expect(reopened.sources.some((s: any) => s.run_id === 25336013)).toBe(true);
+    expect((await kbJson("/train.recovery_archive", { repo })).body.total).toBe(wave - 16); // archival never deletes
+    const finalEpisodes = (await laneSnap(repo)).line.recoveries.map((r: any) => r.episode);
+    expect(finalEpisodes).toHaveLength(20); // 15 retained terminal + reopened + generic + 2 live opens
+  }, 300_000);
   it("observations carrying an IN-FLIGHT deploy run (conclusion key absent) are accepted, not rejected wholesale (2026-11-05 incident)", async () => {
     const repo = "state-vector/observe-inflight-run", tip = "7".repeat(40);
     await acquire(repo, "observe-merger", { required_workflows: ["deploy / Deploy to dev"] });
