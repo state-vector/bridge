@@ -891,7 +891,13 @@ impl Ctx {
                 "[.workflow_runs[] | {id, run_attempt, name, path, head_sha, event, status, conclusion, html_url}]",
             ]) {
                 for r in parse_deploy_workflow_runs(&sha_runs) {
-                    if !combined.iter().any(|x| x.id == r.id) {
+                    if let Some(prior) = combined.iter_mut().find(|x| x.id == r.id) {
+                        // Reruns retain the run ID. An older branch-list
+                        // snapshot must not hide the current exact-tip attempt.
+                        if r.run_attempt >= prior.run_attempt {
+                            *prior = r;
+                        }
+                    } else {
                         combined.push(r);
                     }
                 }
@@ -8833,7 +8839,7 @@ mod tests {
             "lookup", "repair", "revoked", "main-red", "lost-reply", "unknown-reply",
             "restart", "historical", "stopped-root-fix", "stopped-stale-root-fix",
             "stopped-workflow-root-fix", "stopped-workflow-stale-root-fix",
-            "stopped-workflow-retry",
+            "stopped-workflow-retry", "stopped-workflow-branch-retry",
         ] {
             let repo = Repo::new(scenario);
             let head = repo.side_commit("ready", "reviewed change");
@@ -8919,19 +8925,23 @@ mod tests {
                     return Some(Ok(json!([{"id":1,"name":name,"status":"completed","conclusion":if red {"failure"} else {"success"}}]).to_string()));
                 }
                 if endpoint.contains("/actions/runs?") {
-                    let mut runs = Vec::new();
                     if workflow_required {
-                        runs.push(json!({"id":47252195871_i64,"run_attempt":2,"name":"Deploy Dev",
+                        let exact_tip_query = endpoint.contains("head_sha=");
+                        let new_attempt = base_reads.load(Ordering::SeqCst) > 2
+                            && match scenario {
+                                "stopped-workflow-retry" => exact_tip_query,
+                                "stopped-workflow-branch-retry" => !exact_tip_query,
+                                _ => false,
+                            };
+                        return Some(Ok(json!([{"id":47252195871_i64,
+                            "run_attempt":if new_attempt { 3 } else { 2 },"name":"Deploy Dev",
                             "path":".github/workflows/deploy-dev.yml","head_sha":base,
-                            "event":"workflow_dispatch","status":"completed","conclusion":"failure",
-                            "html_url":"https://github.com/o/r/actions/runs/47252195871"}));
-                        if scenario == "stopped-workflow-retry" && base_reads.load(Ordering::SeqCst) > 2 {
-                            runs.push(json!({"id":47252195871_i64 + 1,"run_attempt":1,"name":"Deploy Dev",
-                                "path":".github/workflows/deploy-dev.yml","head_sha":base,
-                                "event":"workflow_dispatch","status":"in_progress"}));
-                        }
+                            "event":"workflow_dispatch",
+                            "status":if new_attempt { "in_progress" } else { "completed" },
+                            "conclusion":if new_attempt { None } else { Some("failure") },
+                            "html_url":"https://github.com/o/r/actions/runs/47252195871"}]).to_string()));
                     }
-                    return Some(Ok(json!(runs).to_string()));
+                    return Some(Ok("[]".into()));
                 }
                 if endpoint.ends_with("/pulls/2/commits") { return Some(Ok(signature_fixture(args, json!([{"sha":head,"verified":true}])))); }
                 panic!("unexpected gh command {args:?}");
@@ -8968,7 +8978,8 @@ mod tests {
             } else {
                 assert!(result.is_ok(), "{scenario}: {result:?}");
                 let should_merge = !matches!(scenario, "revoked" | "main-red" | "historical"
-                    | "stopped-stale-root-fix" | "stopped-workflow-stale-root-fix" | "stopped-workflow-retry");
+                    | "stopped-stale-root-fix" | "stopped-workflow-stale-root-fix"
+                    | "stopped-workflow-retry" | "stopped-workflow-branch-retry");
                 assert_eq!(writes.load(Ordering::SeqCst), usize::from(should_merge), "{scenario}");
                 let calls = calls.lock().unwrap();
                 assert_eq!(calls.iter().any(|p| call_name(p) == "train_ci"), should_merge, "successful work still owes deployment checks");
