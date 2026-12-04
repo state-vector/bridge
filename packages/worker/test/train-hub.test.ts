@@ -278,6 +278,86 @@ it("stops a verified red descendant without blaming or settling its cancelled an
   expect((await laneSnap(repo)).currently).toBeNull();
 });
 
+it("stops on the sole required workflow's verified applied failure at the awaited merge sha itself (BR#25437)", async () => {
+  const repo = "state-vector/same-sha-red-25437", actor = "gw-same-sha-red";
+  const tip = "a".repeat(40), head = "b".repeat(40);
+  await acquire(repo, actor, { required_workflows: ["deploy-dev.yml"] });
+  const card = await queueViaAccept({ repo, pr: 4417, head });
+  expect((await kbJson("/train.event", { repo, actor, kind: "merged", pr: 4417,
+    task_id: card, head_sha: head, merge_sha: tip })).status).toBe(200);
+
+  // Exact BR#25437 incident shape: deploy-dev.yml run #47339395940 applied
+  // and failed on the merge commit itself; its job check runs never carry
+  // the workflow filename, so the filename gate reads `missing`, not red.
+  const failedUrl = `https://github.com/${repo}/actions/runs/47339395940`;
+  const failed = { id: 47339395940, run_attempt: 1,
+    name: "Reserve dev deployment smoke embedding capacity (BR#25051) (#4417)",
+    path: ".github/workflows/deploy-dev.yml", head_sha: tip,
+    status: "completed", conclusion: "failure", html_url: failedUrl };
+  const checks = [check(1, "Cortex Quality Smoke", "success"), check(2, "Report completed deploy", "failure")];
+  const settle = (who = actor) => kbJson("/train.ci", { repo, actor: who, sha: tip, checks });
+  const observe = (runs: unknown[], observed_at = Date.now()) => kbJson("/train.observe_deploy", {
+    repo, actor, observation: { tip_sha: tip, observed_at, runs } });
+  const facts = (verdict: string, coverage: object) => kbJson("/train.queue_facts", {
+    repo, actor, entries: [], base_state: { verdict, tip_sha: tip, tip_age_secs: 6100,
+      red: [], unsettled: [], deploy_coverage: { ...coverage, tip_sha: tip, tip_age_secs: 6100 } } });
+
+  // The executor-asserted red receipt alone never stops the line (BR#3516:
+  // executor-fed facts, hub-decided) — without a hub-received observation the
+  // verdict stays honest pending.
+  expect((await facts("red", { phase: "failed", failing_run_id: failed.id, failing_run_url: failedUrl })).status).toBe(200);
+  expect((await settle()).body.decided).toBe("pending");
+  // Both witnesses agree the required workflow applied and failed on this
+  // exact sha — the confirmed stop lands NOW, past no bound and no timeout.
+  expect((await observe([failed])).status).toBe(200);
+  expect((await settle()).body.decided).toBe("stopped");
+  const stopped = await laneSnap(repo);
+  expect(stopped.stop).toMatchObject({ kind: "base_red", sha: tip,
+    failing: [{ name: "deploy-dev.yml run #47339395940", conclusion: "failure", url: failedUrl }] });
+  expect(stopped.stop.culprit_task).toBe(card);
+  expect(stopped.currently).toMatchObject({ phase: "stopped", merge_sha: tip });
+  // The stop is bounce-aware (BR#25026): the culprit card carried the
+  // fix-forward brief and owns its exit — a later green clears the line
+  // without re-settling a bounced delivery.
+  const bounced = (await kbJson("/get", { id: card })).body;
+  expect(bounced.status).toBe("in_progress");
+  expect(bounced.meta.merge_train.state).toBe("stopped");
+
+  // An active retry of the failed run keeps the verdict pending — a
+  // self-healing rerun is never stopped as red mid-flight.
+  const retryRepo = `${repo}-retry`, retryActor = `${actor}-retry`;
+  const retryTip = "c".repeat(40);
+  await acquire(retryRepo, retryActor, { required_workflows: ["deploy-dev.yml"] });
+  const retryCard = await queueViaAccept({ repo: retryRepo, pr: 4418, head: "d".repeat(40) });
+  expect((await kbJson("/train.event", { repo: retryRepo, actor: retryActor, kind: "merged", pr: 4418,
+    task_id: retryCard, head_sha: "e".repeat(40), merge_sha: retryTip })).status).toBe(200);
+  const retryFailedUrl = `https://github.com/${retryRepo}/actions/runs/47339395940`;
+  const retryFailed = { ...failed, head_sha: retryTip, html_url: retryFailedUrl };
+  const retryActive = { ...retryFailed, run_attempt: 2, status: "in_progress", conclusion: null };
+  expect((await kbJson("/train.observe_deploy", { repo: retryRepo, actor: retryActor,
+    observation: { tip_sha: retryTip, observed_at: Date.now(), runs: [retryFailed, retryActive] } })).status).toBe(200);
+  expect((await kbJson("/train.queue_facts", { repo: retryRepo, actor: retryActor, entries: [], base_state: {
+    verdict: "red", tip_sha: retryTip, tip_age_secs: 6100, red: [], unsettled: [],
+    deploy_coverage: { phase: "failed", failing_run_id: failed.id, failing_run_url: retryFailedUrl,
+      tip_sha: retryTip, tip_age_secs: 6100 } } })).status).toBe(200);
+  expect((await kbJson("/train.ci", { repo: retryRepo, actor: retryActor, sha: retryTip, checks }))
+    .body.decided).toBe("pending");
+
+  // The same run later goes green (attempt 2, apply proved): the stop clears
+  // and the settle slot is consumed by the bounce, not by a landed close.
+  const green = { ...failed, run_attempt: 2, conclusion: "success", apply_job_conclusion: "success", html_url: failedUrl };
+  expect((await kbJson("/train.observe_deploy", { repo, actor, observation: {
+    tip_sha: tip, observed_at: Date.now(), runs: [green] } })).status).toBe(200);
+  expect((await kbJson("/train.queue_facts", { repo, actor, entries: [], base_state: {
+    verdict: "green", tip_sha: tip, tip_age_secs: 0, red: [], unsettled: [],
+    deploy_coverage: { phase: "covered", covered_by_sha: tip, covered_by_run_id: failed.id,
+      covered_by_run_attempt: 2, covered_by_url: failedUrl, tip_sha: tip, tip_age_secs: 0 } } })).status).toBe(200);
+  expect((await settle()).body.decided).toBe("line_green");
+  const resumed = await laneSnap(repo);
+  expect(resumed.stop).toBeNull();
+  expect(resumed.currently).toBeNull();
+});
+
 describe("BR#8075 one PR readiness definition", () => {
   it("keeps accepted conflict-free PRs green and counted ready through missing, green, settling, red and stopped main observations", async () => {
     const repo = "state-vector/ready-colours-8075", actor = "gw-colours8075";

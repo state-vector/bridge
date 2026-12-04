@@ -5695,6 +5695,60 @@ export function verifiedWorkflowSettlement(input: {
   return url && run?.html_url === url ? url : null;
 }
 
+/** BR#25437 — same-tip counterpart to `verifiedWorkflowSettlement`: the sole
+ *  required workflow can APPLY and FAIL on the awaited merge commit itself
+ *  while no check-run carries the workflow filename (GitHub names job runs
+ *  after the workflow's display name, never the file, so a filename-only
+ *  gate classifies the red as `missing` and the lane hangs to the unknown-CI
+ *  fail-closed bound instead of settling). The persisted deploy observation
+ *  plus the base-state coverage prove the exact completed failure — evidence
+ *  PRESENCE, which GH#480 never admits (a checks_unconfirmed stop records
+ *  evidence absence). The hub stamps the confirmed base-red stop on this
+ *  proof instead of waiting out the bound. Same evidence gates as the green
+ *  settlement: the observation must be hub-received, fresh, tip-exact, and
+ *  the failure must be re-derivable from the observation's own runs — the
+ *  executor-fed base facts alone never stop the line (BR#3516). An active
+ *  retry of the failed run keeps the read `settling`, so a self-healing
+ *  rerun is never stopped as red mid-flight. */
+export function verifiedWorkflowFailureStop(input: {
+  repo: string;
+  sha: string;
+  required: string[];
+  checks: RequiredRunsVerdict;
+  baseState: Record<string, unknown> | undefined;
+  observation: DeployObservation | undefined;
+  now: number;
+}): { name: string; url: string; runId: number } | null {
+  const { repo, sha, required, checks, baseState, observation, now } = input;
+  const file = soleRequiredWorkflowFile(required);
+  if (!file || checks.verdict !== "pending" || checks.pending.length
+    || checks.missing.length !== 1 || checks.missing[0] !== required[0]) return null;
+  if (!sha || observation?.tip_sha !== sha || !observation.hub_received_at || baseState?.tip_sha !== sha
+    || now - observation.observed_at > 5 * 60_000) return null;
+
+  const state = applyDeployObservation(baseState, observation, required);
+  if (!state || state.verdict !== "red" || state.gate_blocked) return null;
+  const parsed = DeployCoverageStateSchema.safeParse(state.deploy_coverage);
+  if (!parsed.success || parsed.data.phase !== "failed" || parsed.data.tip_sha !== sha
+    || !parsed.data.failing_run_id) return null;
+  const coverage = parsed.data;
+
+  // The list of retained runs must independently witness the same decisive
+  // failure — a stale aggregate stamp cannot outlive its own evidence (the
+  // exact discipline `verifiedWorkflowSettlement` applies to covering runs).
+  const observedCoverage = reconcileDeployCoverage({
+    tipSha: sha, tipAgeSecs: coverage.tip_age_secs, required, workflowRuns: observation.runs,
+    baseVerdict: { verdict: "empty", red: [], green: 0, settling: [], unsettled: [] },
+  }).coverage;
+  if (observedCoverage.phase !== "failed" || observedCoverage.failing_run_id !== coverage.failing_run_id) return null;
+
+  const failed = observation.runs.find(r => r.id === coverage.failing_run_id
+    && r.head_sha === sha && workflowPathMatches(r, file)
+    && r.status === "completed" && r.conclusion === "failure");
+  if (!failed) return null;
+  return { name: `${file} run #${failed.id}`, url: failed.html_url ?? `https://github.com/${repo}/actions/runs/${failed.id}`, runId: failed.id };
+}
+
 /** A failed applied descendant can stop the current base while an older,
  * cancelled wrapper stays unsettled. Cancellation says nothing about old apply. */
 export function verifiedSupersedingDeployFailure(input: {
