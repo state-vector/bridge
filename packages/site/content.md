@@ -135,6 +135,16 @@ free space stays under the floor without rising, feeds the wedge verdict at
 value first-hand. Admission held while NO pass completes at all raises a
 throttled gateway ALARM after ten minutes, and the "reclamation continues"
 park text carries its liveness proof — the age of the last completed pass.
+The tail is honest at the extremes (BR#25342): a held wedge verdict reads
+`reclamation WEDGED`, a pass dark for over five minutes reads
+`reclamation STALLED`, and only a genuinely progressing ladder says
+continues — each with the last-pass age — so a 0-byte wedge can never again
+relay "continues" while reclamation is dead (fail-open to the motto only
+when no readable proof exists). The zero-free ladder itself is
+write-starvation-proof: proof writers (status proofs, progress stamps,
+lock acquires) have dedicated no-draw paths that can no longer spend the
+ladder's journal reserve, and deletions at zero free run delete-first with
+the receipt and ledger riding the freed blocks.
 When retention ends, an expired unpublished tree's
 disposition is decided by task liveness (BR#22672): a task that is still open
 and routable back to this host keeps the tree adoptable (the affinity clock is

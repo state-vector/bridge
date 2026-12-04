@@ -725,9 +725,14 @@ fn disk_headroom_hold(cfg: &DispatchConfig) -> Option<String> {
 fn disk_headroom_hold_with_floor(cfg: &DispatchConfig, floor: u64) -> Option<String> {
     let root = std::path::PathBuf::from(&cfg.workdir);
     let available = workspace::available_bytes(&root).ok()?;
+    // BR#25342 — the tail is a claim with a timestamp, not a motto: the
+    // static "workspace reclamation continues" relayed to the hub as
+    // starve_reason was provably wrong through the 49-minute fire-9 wedge.
+    // The status proof reports WEDGED/STALLED/continues with the age of the
+    // last completed pass (fail-open: unreadable proof keeps the motto).
     (available < floor).then(|| format!(
-        "disk headroom: {available} bytes free on {} below the {floor}-byte floor; workspace reclamation continues",
-        root.display()))
+        "disk headroom: {available} bytes free on {} below the {floor}-byte floor; {}",
+        root.display(), workspace::Owner::reclamation_note(cfg)))
 }
 /// Same fail-closed masking as the update handoff: preserve `disabled` (a
 /// stronger statement), mask everything else Unavailable, never change model

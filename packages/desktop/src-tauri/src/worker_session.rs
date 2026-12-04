@@ -48,7 +48,15 @@ const REATTACH_GRACE_MS: u64 = 45_000;
 /// next `Lock::acquire` targeting exactly that path fails its first open with
 /// a real ENOSPC message (path-scoped so parallel tests never cross-fire).
 #[cfg(test)]
-pub(super) static FAIL_FIRST_OPEN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+pub(super) static FAIL_FIRST_OPEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+/// Arm a one-shot open fault for `target` (consumed by the first open of
+/// exactly that path). BR#25342 — set-based, so parallel test arming can
+/// never steal another test's fault the way the old single-slot seam did.
+#[cfg(test)]
+pub(super) fn arm_open_fault(target: PathBuf) { FAIL_FIRST_OPEN.lock().unwrap().insert(target); }
+/// Disarm a fault armed for `target` (no-op when already consumed).
+#[cfg(test)]
+pub(super) fn disarm_open_fault(target: &Path) { FAIL_FIRST_OPEN.lock().unwrap().remove(target); }
 
 fn reattach_expired(spec: &Spec, state: Option<&State>, now: u64) -> bool {
     let last_seen = match state {
@@ -62,12 +70,27 @@ fn reattach_expired(spec: &Spec, state: Option<&State>, now: u64) -> bool {
 pub(super) struct Lock(fs::File);
 impl Lock {
     pub(super) fn acquire(path: &Path) -> Result<Option<Self>, String> {
+        Self::acquire_with(path, true)
+    }
+
+    /// BR#25342 — proof-writer variant: the status.lock acquire must never
+    /// draw the journal reserve. At zero free the draw is the only write
+    /// budget on the volume and it belongs to the reclaim ladder; the proof
+    /// writers degrade to their normal best-effort failure instead (a stale
+    /// proof ages out; local admission still fails closed on statvfs).
+    pub(super) fn acquire_without_reserve(path: &Path) -> Result<Option<Self>, String> {
+        Self::acquire_with(path, false)
+    }
+
+    fn acquire_with(path: &Path, draw: bool) -> Result<Option<Self>, String> {
         let mut options = fs::OpenOptions::new(); options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
         #[cfg(test)]
         let opened = {
-            let armed = { let mut armed = FAIL_FIRST_OPEN.lock().unwrap(); let hit = armed.as_deref() == Some(path); if hit { *armed = None; } hit };
-            if armed { Err("No space left on device (os error 28)".into()) } else { options.open(path).map_err(|e| e.to_string()) }
+            // BR#25342 — set-based seam (see FAIL_FIRST_WRITE): parallel
+            // tests arm unique paths; consume-once removes only the hit.
+            let hit = FAIL_FIRST_OPEN.lock().unwrap().remove(path);
+            if hit { Err("No space left on device (os error 28)".into()) } else { options.open(path).map_err(|e| e.to_string()) }
         };
         #[cfg(not(test))]
         let opened = options.open(path).map_err(|e| e.to_string());
@@ -79,7 +102,7 @@ impl Lock {
         // exactly the recoverable shape `journal::write_file` already has.
         let file = match opened {
             Err(error) if journal::is_storage_full(&error) => {
-                if !journal::draw_from_reserve(path) { return Err(error); }
+                if !draw || !journal::draw_from_reserve(path) { return Err(error); }
                 options.open(path).map_err(|e| e.to_string())?
             },
             other => other?,

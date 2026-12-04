@@ -411,10 +411,16 @@ pub struct Status {
     pub managed_bytes: u64, pub cache_bytes: u64, pub evidence_bytes: u64, pub reclaimed_bytes: u64,
     pub resources: usize, pub pending: usize, pub retained: usize,
     pub budget_bytes: u64, pub available_bytes: u64, pub admission: Admission,
-    /// BR#14716 — present iff the reclaim ladder is WEDGED: admission held and
+    /// BR#14716 — true iff the reclaim ladder is WEDGED: admission held and
     /// every record errored (zero can advance). The board/alarm must never
-    /// read this state as "idle".
-    pub wedge: Option<()>,
+    /// read this state as "idle". BR#25342 — `Option<bool>`, not
+    /// `Option<()>`: serde_json serializes BOTH `Some(())` and `None` as
+    /// JSON `null`, so the verdict never survived a status.json roundtrip —
+    /// every persisted reader (the wedge alarm, the fence tail) saw it as
+    /// absent while the ladder sat wedged, which is exactly how the fire-9
+    /// starve_reason kept saying "reclamation continues" for 49 minutes.
+    #[serde(default)]
+    pub wedge: Option<bool>,
     /// BR#14716 — the first errored records' actual errors, so the wedge is
     /// first-hand diagnosable from `workspaces status` without trawling the
     /// per-record ledger.
@@ -1746,8 +1752,22 @@ impl Owner {
             // du-measure stays the authority. A record still InUse runs its
             // release bookkeeping first and completes on the next pass.
             if !record.location.root().exists() && !matches!(record.phase, Phase::InUse { .. }) {
+                // BR#25342 — sweep this record's OWN removal trash before
+                // completing: a crash between the trash rename and the
+                // journalled transition (and the emergency delete-first
+                // catch-up window below) leaves the tree's bytes in
+                // `.bridge-reclaim-{id}` while the record still reads
+                // pre-removal. The trash name embeds this record's id, so
+                // the directory is ours alone to delete; without the sweep
+                // the crash window strands the bytes forever — Removed{0}
+                // with a full trash dir beside it — exactly the
+                // stranded-ledger outcome the wedge fix must never produce.
+                let trash = record.location.root().parent().map(|parent| parent.join(format!(".bridge-reclaim-{}", record.id)));
+                let reclaimed = trash.filter(|path| path.exists())
+                    .map(|path| { let bytes = disk_bytes(&path).unwrap_or(0); let _ = remove_tree(&path); bytes })
+                    .unwrap_or(0);
                 record.observed_bytes = 0;
-                record.phase = Phase::Removed { reclaimed_bytes: 0, at: now_ms() };
+                record.phase = Phase::Removed { reclaimed_bytes: reclaimed, at: now_ms() };
                 return self.save(record);
             }
         }
@@ -1913,8 +1933,35 @@ impl Owner {
             let root = record.location.root();
             let trash = root.parent().ok_or("workspace root parent missing")?.join(format!(".bridge-reclaim-{}", record.id));
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos().to_string();
-            record.phase = Phase::Removing { operation_id:journal::stable_key(&[&record.id,&nonce]), bytes_before: disk_bytes(root)?, repositories, snapshots: snapshots.clone(), trash };
-            self.save(record)?; // restart resumes deletion, never re-publishes
+            let bytes_before = disk_bytes(root)?;
+            record.phase = Phase::Removing { operation_id:journal::stable_key(&[&record.id,&nonce]), bytes_before, repositories, snapshots: snapshots.clone(), trash: trash.clone() };
+            // BR#25342 — emergency delete-first for a fences-passed tree at
+            // zero free. Every value fence above passed THIS pass (they are
+            // reads and keep working on a full volume); the only blocker is
+            // the authorization save, which cannot land when the volume has
+            // 0 bytes free and the reserve is drawn dry (refill happens only
+            // once bytes are free). rename+unlink need no blocks, so the
+            // removal proceeds and the journal lands retroactively: the
+            // caller's completion save rides the freed blocks, and if the
+            // volume fills again before it lands, a later pass converges
+            // through the vanished-root arm (root missing) plus its
+            // own-trash sweep. The fences remain the deletion authority —
+            // only the journaling is deferred, and "restart resumes
+            // deletion, never re-publishes" holds because the root is gone.
+            if let Err(error) = self.save(record) {
+                if !journal::is_storage_full(&error) { return Err(error); }
+                crate::logging::emit("dispatch", "workspace", &format!("emergency delete-first for {} past a full-volume authorization save (BR#25342)", record.id));
+                if record.location.root().exists() {
+                    fs::rename(record.location.root(), &trash).map_err(|e| e.to_string())?;
+                    #[cfg(unix)] fs::File::open(trash.parent().unwrap()).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+                }
+                let freed = disk_bytes(&trash).unwrap_or(bytes_before);
+                remove_tree(&trash)?;
+                record.observed_bytes = 0;
+                record.phase = Phase::Removed { reclaimed_bytes: freed, at: now_ms() };
+                return Ok(());
+            }
+            // The authorization save landed: restart resumes deletion, never re-publishes.
         }
         if let Phase::Removing { operation_id, bytes_before, repositories, snapshots, trash } = record.phase.clone() {
             if !trash.exists() {
@@ -1936,7 +1983,24 @@ impl Owner {
                     #[cfg(unix)] fs::File::open(trash.parent().unwrap()).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
                 }
             }
-            record.phase = Phase::Deleting { operation_id, bytes_before, repositories, trash }; self.save(record)?;
+            record.phase = Phase::Deleting { operation_id, bytes_before, repositories, trash };
+            // BR#25342 — the Deleting save must never gate the byte-freeing
+            // deletion. A record journalled Removing has already passed every
+            // value fence, its authorization save LANDED on disk, and the
+            // trash path is id-derived — the removal is fully authorized and
+            // restart-resumable. At zero free this save fails forever (the
+            // reserve funds one draw and refills only once bytes are free),
+            // stranding the tree's bytes in trash through 30s-cycle after
+            // 30s-cycle — the fire-9 wedge shape. On storage-full, proceed
+            // delete-first on the in-memory phase: the completion save (and
+            // every journal catch-up) rides the freed blocks, and a crash
+            // before it converges through the vanished-root arm's own-trash
+            // sweep. The trash only ever exists because this record's own
+            // authorized removal created it.
+            if let Err(error) = self.save(record) {
+                if !journal::is_storage_full(&error) { return Err(error); }
+                crate::logging::emit("dispatch", "workspace", &format!("removal {} proceeds delete-first past a full-volume journal save (BR#25342)", record.id));
+            }
         }
         if let Phase::Deleting { operation_id, bytes_before, repositories, trash } = record.phase.clone() {
             // A newly created directory at the original path is never touched.
@@ -2326,6 +2390,28 @@ impl Owner {
                 now_ms().saturating_sub(status.last_reconciled_at) / 1000,
                 status.pass_progress.as_ref().map(|p| format!(", {}s pass, {} visited, {} deleted, {} B reclaimed-this-pass", p.duration_ms / 1000, p.visited, p.deleted, p.reclaimed_bytes)).unwrap_or_default()))
     }
+    /// BR#25342 — the honest reclaim-progress tail for the disk-floor fence.
+    /// The static "workspace reclamation continues" motto was provably wrong
+    /// during the fire-9 wedge (2026-12-04: 49 minutes pinned at exactly
+    /// 0 bytes free, zero repayment, while the hub relayed the motto as
+    /// starve_reason). The status proof knows the truth: the BR#14716 wedge
+    /// verdict, and the age of the last COMPLETED reconcile pass (the
+    /// sampler keeps `observed_at` fresh while passes fail — the Dec-1
+    /// signature). Fail-open by contract: an unreadable proof keeps the old
+    /// motto, and local admission gates either way.
+    pub fn reclamation_note(cfg: &DispatchConfig) -> String {
+        const STALLED_AFTER_SECS: u64 = 300; // 10× the 30s pass cadence
+        let ledger = match gateway_pipeline::root(cfg).ok().map(|root| root.join("workspaces")) { Some(ledger) => ledger, None => return "workspace reclamation continues".into() };
+        let status: Status = match fs::read(ledger.join("status.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()) { Some(status) => status, None => return "workspace reclamation continues".into() };
+        let last_pass_secs = now_ms().saturating_sub(status.last_reconciled_at) / 1000;
+        if status.wedge.is_some() {
+            return format!("reclamation WEDGED: the ladder holds admission with no reclaim progress; last completed pass {last_pass_secs}s ago (BR#25342)");
+        }
+        if last_pass_secs > STALLED_AFTER_SECS {
+            return format!("reclamation STALLED: no completed reconcile pass in {last_pass_secs}s (BR#25342)");
+        }
+        format!("workspace reclamation continues — last completed pass {last_pass_secs}s ago")
+    }
     /// The real measurement body. Tests drive the escalation margin and the
     /// material-fall threshold explicitly (margin 0 grants, u64::MAX blocks;
     /// material_fall 0 is the pre-BR#23913 any-fall law, u64::MAX never
@@ -2607,7 +2693,7 @@ impl Owner {
         let status = Status { observed_at: now_ms(), last_reconciled_at: now_ms(), managed_bytes, cache_bytes, evidence_bytes,
             reclaimed_bytes,
             resources: total_records, pending, retained: errored, budget_bytes, available_bytes, admission,
-            wedge: wedge.then_some(()),
+            wedge: wedge.then_some(true),
             error_head: errors.into_iter().chain(census_faults).chain(du_faults).take(10).collect(),
             admissible_bytes: Some(admissible_bytes),
             preserved_bytes, stall_passes, escalation,
@@ -2639,12 +2725,20 @@ impl Owner {
     fn write_status(&self, status: &Status) -> Result<(), String> {
         let bytes = serde_json::to_vec(status).map_err(|e| e.to_string())?;
         for _ in 0..10 {
-            if let Ok(Some(_guard)) = self.lock("status") {
-                return journal::write_file(&self.ledger.join("status.json"), &bytes);
+            if let Ok(Some(_guard)) = self.status_lock() {
+                return journal::write_file_without_reserve(&self.ledger.join("status.json"), &bytes);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        journal::write_file(&self.ledger.join("status.json"), &bytes)
+        journal::write_file_without_reserve(&self.ledger.join("status.json"), &bytes)
+    }
+    /// BR#25342 — the proof writers' lock: acquire WITHOUT the reserve draw,
+    /// unlike the per-record ladder locks (whose draws are the mechanism that
+    /// keeps the ladder journaling on a full volume). The proof writers must
+    /// never spend the ladder's survival budget; their failure mode stays
+    /// the normal best-effort one (drop the stamp, age the proof).
+    fn status_lock(&self) -> Result<Option<worker_session::Lock>, String> {
+        worker_session::Lock::acquire_without_reserve(&self.ledger.join("status.lock"))
     }
     /// BR#24197 — best-effort LIVE crawl stamp: merges ONLY the
     /// pass_progress field into the CURRENT status proof, inside the same
@@ -2653,12 +2747,12 @@ impl Owner {
     /// exclusive. Best effort by contract: a lock/stat/read miss just skips
     /// the stamp — the pass never blocks on visibility.
     fn stamp_progress(&self, progress: &PassProgress) {
-        let Ok(_guard) = self.lock("status") else { return };
+        let Ok(_guard) = self.status_lock() else { return };
         let Ok(bytes) = fs::read(self.ledger.join("status.json")) else { return };
         let Ok(mut status) = serde_json::from_slice::<Status>(&bytes) else { return };
         status.pass_progress = Some(progress.clone());
         let Ok(stamped) = serde_json::to_vec(&status) else { return };
-        let _ = journal::write_file(&self.ledger.join("status.json"), &stamped);
+        let _ = journal::write_file_without_reserve(&self.ledger.join("status.json"), &stamped);
     }
     /// BR#24029 — opportunistic reserve refill whenever the fill can
     /// actually succeed (`available >= reserve`). measure() refills at the
@@ -2741,7 +2835,7 @@ impl Owner {
         status.wedge = (matches!(status.admission, Admission::Held { .. })
             && ((errors.len() + faulted > 0 && errors.len() + faulted == records.len() + faulted)
                 || status.stall_passes >= STALL_PASSES
-                || status.floor_stall_passes >= STALL_PASSES)).then_some(());
+                || status.floor_stall_passes >= STALL_PASSES)).then_some(true);
         status.error_head = errors.into_iter().chain(listing_faults).take(10).collect();
         status.observed_at = now_ms();
         self.write_status(&status)?;

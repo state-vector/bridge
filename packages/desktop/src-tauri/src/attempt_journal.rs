@@ -210,9 +210,42 @@ pub(crate) fn ensure_reserve_sized(root: &Path, want: u64) {
 /// `write_file` targeting exactly that path fails its first attempt with a
 /// real ENOSPC message. Path-scoped so parallel tests never cross-fire.
 #[cfg(test)]
-pub(crate) static FAIL_FIRST_WRITE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+// BR#25342 — a PATH SET, not a single slot: tests arm faults while other
+// tests run in parallel, and a single slot lets a later arm STEAL an
+// earlier test's fault — the earlier test's write then succeeds and its
+// assertion dies (the in-suite-only flake class that bit the br22634 and
+// br24029 receipt tests). Sandbox-unique paths make set membership
+// unambiguous; consume-once removes only the hit.
+pub(crate) static FAIL_FIRST_WRITE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+/// Arm a one-shot write fault for `target` (consumed by the first failing
+/// write to exactly that path).
+#[cfg(test)]
+pub(crate) fn arm_write_fault(target: PathBuf) { FAIL_FIRST_WRITE.lock().unwrap().insert(target); }
+/// Disarm a fault armed for `target` (no-op when already consumed).
+#[cfg(test)]
+pub(crate) fn disarm_write_fault(target: &Path) { FAIL_FIRST_WRITE.lock().unwrap().remove(target); }
 
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_with(path, bytes, true)
+}
+
+/// BR#25342 — the no-draw variant for PROOF writers (status.json proofs,
+/// progress stamps). At exactly zero free a reserve draw is the only write
+/// budget left on the volume: a KB-scale status proof that draws and spends
+/// it leaves the reclaim ladder — the one writer whose journal AUTHORIZES
+/// the deletions that would refill the volume — with nothing, and the
+/// reserve refills only once bytes are free. Observed live (fire 9,
+/// 2026-12-04): 49 minutes pinned at 0 bytes with the reserve drawn dry by
+/// proof and lock writes while every stale workspace sat reclaimable.
+/// Non-drawing is safe for these writers by contract: they are best-effort
+/// (a failed stamp is dropped; a failed proof ages out while local
+/// admission still fails closed on statvfs), and neither gates a physical
+/// removal.
+pub fn write_file_without_reserve(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_with(path, bytes, false)
+}
+
+fn write_file_with(path: &Path, bytes: &[u8], draw: bool) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let root = path.parent().ok_or("journal parent missing")?.to_path_buf();
@@ -222,7 +255,7 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         #[cfg(test)]
         {
             let mut armed = FAIL_FIRST_WRITE.lock().unwrap();
-            if armed.as_deref() == Some(path) { *armed = None; return Err("No space left on device (os error 28)".into()) }
+            if armed.remove(path) { return Err("No space left on device (os error 28)".into()) }
         }
         let mut options = fs::OpenOptions::new(); options.create_new(true).write(true);
         #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
@@ -239,7 +272,7 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let result = match result {
         Err(error) if is_storage_full(&error) => {
             let _ = fs::remove_file(&tmp);
-            if draw_from_reserve(path) { write_once(&tmp) } else { Err(error) }
+            if draw && draw_from_reserve(path) { write_once(&tmp) } else { Err(error) }
         }
         other => other,
     };
@@ -304,7 +337,7 @@ mod br22634_tests {
         let reserve = dir.join(RESERVE_NAME);
         assert!(fs::metadata(&reserve).unwrap().len() >= 64 * 1024, "reserve holds real preallocated blocks");
         let target = dir.join("records/record.json");
-        *FAIL_FIRST_WRITE.lock().unwrap() = Some(target.clone());
+        arm_write_fault(target.clone());
         write_file(&target, br#"{"ok":true}"#).unwrap();
         assert_eq!(fs::read(&target).unwrap(), br#"{"ok":true}"#);
         assert_eq!(fs::metadata(&reserve).unwrap().len(), 0, "the full-volume write drew the reserve");
@@ -316,9 +349,31 @@ mod br22634_tests {
     fn enospc_without_reserve_fails_exactly_as_before() {
         let dir = scratch();
         let target = dir.join("records/record.json");
-        *FAIL_FIRST_WRITE.lock().unwrap() = Some(target.clone());
+        arm_write_fault(target.clone());
         assert!(write_file(&target, br#"{"ok":true}"#).is_err());
         assert!(!target.exists(), "no torn file left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn armed_faults_are_path_scoped_and_never_stolen_br25342() {
+        // The seam is a SET: two tests may hold armed faults at once (the
+        // suite runs tests in parallel) and consuming one must leave the
+        // other armed — the single-slot seam let a later arm steal an
+        // earlier test's fault, failing that test only in-suite.
+        let dir = scratch();
+        let a = dir.join("a.json");
+        let b = dir.join("b.json");
+        arm_write_fault(a.clone());
+        arm_write_fault(b.clone());
+        assert!(write_file(&a, br#"{}"#).is_err(), "a's armed fault fired");
+        assert!(write_file(&a, br#"{}"#).is_ok(), "a's fault was consume-once");
+        assert!(write_file(&b, br#"{}"#).is_err(), "b's fault survived a's consumption");
+        assert!(write_file(&b, br#"{}"#).is_ok());
+        disarm_write_fault(&a);
+        assert!(write_file(&a, br#"{}"#).is_ok(), "disarm is a no-op after consumption");
+        arm_write_fault(a.clone());
+        disarm_write_fault(&a);
+        assert!(write_file(&a, br#"{}"#).is_ok(), "disarm clears an unconsumed fault");
         let _ = fs::remove_dir_all(&dir);
     }
 }

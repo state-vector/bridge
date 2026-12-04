@@ -1144,10 +1144,10 @@ fn a_failed_record_save_still_leaves_a_fresh_status_proof() {
     // BR#22634 incident shape: the record's journal save hits a full volume
     // (no reserve to draw). The pass must still run `measure` so admission
     // is re-proved and the sampler keeps dispatch unfenced.
-    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=Some(owner.ledger.join(format!("{id}.json")));
+    super::super::attempt_journal::arm_write_fault(owner.ledger.join(format!("{id}.json")));
     assert!(owner.reconcile(&[]).is_err(),"the failed journal save surfaces after measure");
     assert!(owner.status().unwrap().observed_at>before,"measure re-proved admission after the failed save");
-    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=None;
+    super::super::attempt_journal::disarm_write_fault(&owner.ledger.join(format!("{id}.json")));
 }
 
 #[test]
@@ -1516,7 +1516,7 @@ fn lock_creation_on_a_full_volume_draws_the_journal_reserve() {
     // ledger under its owner root).
     super::super::attempt_journal::ensure_reserve_sized(&owner.ledger,64*1024);
     let id="br24029-lock-draw";
-    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=Some(owner.ledger.join(format!("{id}.lock")));
+    super::super::worker_session::arm_open_fault(owner.ledger.join(format!("{id}.lock")));
     let guard=owner.lock(id).unwrap().expect("the storage-full open drew the reserve and retried");
     drop(guard);
     assert_eq!(fs::metadata(owner.ledger.join(".journal-reserve.bin")).unwrap().len(),0,"the draw emptied the reserve");
@@ -1525,9 +1525,9 @@ fn lock_creation_on_a_full_volume_draws_the_journal_reserve() {
     // fails exactly as before.
     fs::remove_file(owner.ledger.join(".journal-reserve.bin")).unwrap();
     let other="br24029-lock-dry";
-    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=Some(owner.ledger.join(format!("{other}.lock")));
+    super::super::worker_session::arm_open_fault(owner.ledger.join(format!("{other}.lock")));
     assert!(owner.lock(other).is_err(),"an empty reserve is not a licence to invent blocks");
-    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=None;
+    super::super::worker_session::disarm_open_fault(&owner.ledger.join(format!("{other}.lock")));
 }
 
 #[test]
@@ -1538,9 +1538,9 @@ fn a_storage_full_record_lock_skips_the_record_not_the_pass() {
             phase:Phase::InUse{owner:attempt(&ticket(id))},observed_bytes:0,checked_at:0,retry_at:0,error:None,
             last_activity_at:0,retained_value:None,adopted_from:None,reset_at:None,reset_reason:None,task_lineage:None,class:None,quota_bytes:None,disposal_deadline:None}).unwrap();
     }
-    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=Some(owner.ledger.join("br24029-locked-out.lock"));
+    super::super::worker_session::arm_open_fault(owner.ledger.join("br24029-locked-out.lock"));
     owner.reconcile(&[]).unwrap();
-    *super::super::worker_session::FAIL_FIRST_OPEN.lock().unwrap()=None;
+    super::super::worker_session::disarm_open_fault(&owner.ledger.join("br24029-locked-out.lock"));
     assert_eq!(owner.read("br24029-locked-out").unwrap().checked_at,0,"the record that could not be locked was skipped");
     assert!(owner.read("br24029-proceeds").unwrap().checked_at>0,"its sibling was still visited — the pass survived");
 }
@@ -1563,9 +1563,9 @@ fn delete_first_completion_survives_a_full_volume_receipt_write() {
     let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
     let (id,trash,bytes)=deleting_fixture(&sandbox,&owner,"br24029-delete-first",true);
     // The receipt write is the wedge: armed storage-full, no reserve anywhere.
-    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=Some(owner.ledger.join("removals").join(format!("{id}.json")));
+    super::super::attempt_journal::arm_write_fault(owner.ledger.join("removals").join(format!("{id}.json")));
     owner.reconcile(&[]).unwrap();
-    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=None;
+    super::super::attempt_journal::disarm_write_fault(&owner.ledger.join("removals").join(format!("{id}.json")));
     assert!(!trash.exists(),"the physical removal completed");
     assert!(!owner.ledger.join("removals").join(format!("{id}.json")).exists(),"a wedged receipt stays unwritten — never torn");
     let record=owner.read(&id).unwrap();
@@ -1578,9 +1578,9 @@ fn delete_first_completion_survives_a_full_volume_receipt_write() {
 fn a_vanished_trash_completes_the_removal_without_refencing() {
     let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
     let (id,trash,_)=deleting_fixture(&sandbox,&owner,"br24029-vanished",false);
-    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=Some(owner.ledger.join("removals").join(format!("{id}.json")));
+    super::super::attempt_journal::arm_write_fault(owner.ledger.join("removals").join(format!("{id}.json")));
     owner.reconcile(&[]).unwrap();
-    *super::super::attempt_journal::FAIL_FIRST_WRITE.lock().unwrap()=None;
+    super::super::attempt_journal::disarm_write_fault(&owner.ledger.join("removals").join(format!("{id}.json")));
     assert!(!trash.exists());
     assert!(matches!(owner.read(&id).unwrap().phase,Phase::Removed{..}),"nothing is left to fence: the mid-removal record completes (the generalized 28d8b0505 mechanism)");
 }
@@ -1606,6 +1606,155 @@ fn the_mid_pass_refill_restores_a_drawn_reserve() {
     { let f=fs::OpenOptions::new().write(true).open(&workdir_reserve).unwrap(); f.set_len(0).unwrap(); }
     owner.refill_reserve();
     assert!(fs::metadata(&workdir_reserve).unwrap().len()>=super::super::attempt_journal::reserve_bytes(),"freed bytes return the reserve within the same pass");
+}
+
+// BR#25342 — the fire-9 wedge (2026-12-04): at exactly 0 bytes free the
+// journal reserve is the ladder's ONLY write budget, and the proof writers
+// (status.json proofs, progress stamps, the status lock) used to DRAW it
+// dry on every failing write — refill happens only once bytes are free, so
+// the ladder, whose journal authorizes the deletions that would refill the
+// volume, was left with nothing while stale workspaces sat reclaimable for
+// 49 minutes. The reserve belongs to the ladder; the proofs degrade to
+// their normal best-effort failure. And the two journal saves inside the
+// removal machine may never gate the byte-freeing deletion itself.
+
+#[test]
+fn proof_writers_never_draw_the_ladder_reserve() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    super::super::attempt_journal::ensure_reserve_sized(&owner.ledger,64*1024);
+    let reserve_len=|| fs::metadata(owner.ledger.join(".journal-reserve.bin")).unwrap().len();
+    // The stamp is the sampler-facing writer: armed storage-full, the OLD
+    // path drew the 64 KiB reserve to 0 on the first failed write — the
+    // sampler re-proofs often enough to drain it between passes.
+    super::super::attempt_journal::arm_write_fault(owner.ledger.join("status.json"));
+    let progress=PassProgress{started_at:now_ms(),batch:4,visited:0,skipped_faults:0,updated_at:now_ms(),running:true,deleted:0,reclaimed_bytes:0,duration_ms:0};
+    owner.stamp_progress(&progress);
+    super::super::attempt_journal::disarm_write_fault(&owner.ledger.join("status.json"));
+    assert!(reserve_len()>=64*1024,"the stamp left the ladder's reserve intact");
+    // Same law for the serialized proof writer (the sampler's own path).
+    super::super::attempt_journal::arm_write_fault(owner.ledger.join("status.json"));
+    let status=owner.status().unwrap();
+    assert!(owner.write_status(&status).is_err(),"the armed proof write still fails — no invented blocks");
+    super::super::attempt_journal::disarm_write_fault(&owner.ledger.join("status.json"));
+    assert!(reserve_len()>=64*1024,"the proof write left the ladder's reserve intact");
+}
+
+fn removing_fixture(_sandbox:&Sandbox,owner:&Owner,id:&str) -> (String,PathBuf,u64) {
+    let t=ticket(id);let a=owner.allocate(&t,None).unwrap();
+    let real_id=a.id.clone();let root=a.root.clone();drop(a);
+    let trash=root.parent().unwrap().join(format!(".bridge-reclaim-{real_id}"));
+    fs::write(root.join("tmp/large"),vec![1u8;512*1024]).unwrap();
+    let bytes=disk_bytes(&root).unwrap();
+    fs::rename(&root,&trash).unwrap();
+    let mut record=owner.read(&real_id).unwrap();
+    record.phase=Phase::Removing{operation_id:real_id.clone(),bytes_before:bytes,repositories:vec![],snapshots:vec![],trash:trash.clone()};
+    record.checked_at=0;record.retry_at=0;record.error=None;owner.save(&record).unwrap();
+    (real_id,trash,bytes)
+}
+
+#[test]
+fn a_removing_record_completes_its_deletion_through_a_full_volume_save() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let (id,trash,_)=removing_fixture(&sandbox,&owner,"br25342-removing");
+    // The Removing→Deleting transition save is the wedge: armed storage-full
+    // with no reserve anywhere, the old `?` re-entered the Removing arm
+    // every 30s (trash exists → skip rename → save fails) while the tree's
+    // bytes sat journalled in trash forever.
+    super::super::attempt_journal::arm_write_fault(owner.ledger.join(format!("{id}.json")));
+    owner.reconcile(&[]).unwrap();
+    super::super::attempt_journal::disarm_write_fault(&owner.ledger.join(format!("{id}.json")));
+    assert!(!trash.exists(),"the byte-freeing deletion ran past the failed save");
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Removed{..}),"the removal completed and banked");
+    assert_eq!(record.observed_bytes,0);
+}
+
+#[test]
+fn an_emergency_reclaimable_deletes_first_and_journals_retroactively() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let source=crate::checkpoint::tests::init(&sandbox.0);let t=ticket("br25342-emergency");
+    let a=owner.allocate(&t,Some(source.to_str().unwrap())).unwrap();configure(&a.work,&sandbox.0);
+    a.bind(&attempt(&t)).unwrap();let id=a.id.clone();let root=a.root.clone();let work=a.work.clone();drop(a);
+    owner.release(&released(&attempt(&t))).unwrap();
+    // The value fences stand down for the vanished snapshot (the br23913
+    // stand-down), the tree's bytes live in the allocation root, and the
+    // authorization save cannot land: armed storage-full, no reserve
+    // anywhere. The fences are reads — rename+unlink need no blocks — so
+    // the removal proceeds and the journal lands retroactively on the
+    // freed blocks.
+    let mut record=owner.read(&id).unwrap();
+    record.phase=Phase::Reclaimable {snapshots:vec![Snapshot {path:work.clone()}]};
+    record.last_activity_at=1;
+    owner.save(&record).unwrap();
+    fs::remove_dir_all(&work).unwrap();
+    super::super::attempt_journal::arm_write_fault(owner.ledger.join(format!("{id}.json")));
+    owner.reconcile(&[]).unwrap();
+    super::super::attempt_journal::disarm_write_fault(&owner.ledger.join(format!("{id}.json")));
+    assert!(!root.exists(),"the emergency path renamed the allocation root away");
+    assert!(!root.parent().unwrap().join(format!(".bridge-reclaim-{id}")).exists(),"the trash was deleted in the same pass, not stranded");
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Removed{..}),"the completion save rode the freed blocks");
+    assert!(record.error.is_none(),"no error-loop churn: {:?}",record.error);
+}
+
+#[test]
+fn a_crash_between_rename_and_removal_never_strands_trash_bytes() {
+    let sandbox=Sandbox::new();let owner=sandbox.owner();ready(&owner);
+    let t=ticket("br25342-crash");let a=owner.allocate(&t,None).unwrap();
+    let id=a.id.clone();let root=a.root.clone();drop(a);
+    let trash=root.parent().unwrap().join(format!(".bridge-reclaim-{id}"));
+    fs::write(root.join("tmp/large"),vec![1u8;512*1024]).unwrap();
+    fs::rename(&root,&trash).unwrap();
+    // The record never journaled the transition (crash between the trash
+    // rename and the Removing save): it still reads Reclaimable while the
+    // root is gone and the trash holds the bytes. The vanished-root arm
+    // must sweep the record's OWN trash — the name embeds this record's
+    // id — or the bytes strand forever beside a Removed{0} record.
+    let mut record=owner.read(&id).unwrap();
+    record.phase=Phase::Reclaimable{snapshots:vec![]};
+    record.checked_at=0;record.retry_at=0;record.error=None;owner.save(&record).unwrap();
+    owner.reconcile(&[]).unwrap();
+    assert!(!trash.exists(),"the vanished-root arm swept the record's own trash");
+    let record=owner.read(&id).unwrap();
+    assert!(matches!(record.phase,Phase::Removed{..}));
+    if let Phase::Removed{reclaimed_bytes,..}=&record.phase { assert!(*reclaimed_bytes>0,"the swept trash is banked, not vanished"); }
+}
+
+#[test]
+fn the_fence_tail_reports_the_wedge_not_a_motto() {
+    let sandbox=Sandbox::new();let cfg=sandbox.cfg();
+    // No status proof at all: fail-open keeps the old motto.
+    assert_eq!(Owner::reclamation_note(&cfg),"workspace reclamation continues");
+    let owner=sandbox.owner();ready(&owner);
+    // reclamation_note reads the PROOF at the lifecycle root's workspaces
+    // ledger — the same file local admission's budget_hold_reason reads —
+    // not the sandbox journal dir (Sandbox::owner wires its own ledger).
+    let proof_root=super::super::gateway_pipeline::root(&cfg).unwrap().join("workspaces");
+    let ledger_status=proof_root.join("status.json");
+    // Seed the fresh proof of a completed pass (ready() measured it).
+    journal::write_file(&ledger_status,&serde_json::to_vec(&owner.status().unwrap()).unwrap()).unwrap();
+    // Fresh completed pass: the motto carries its evidence, not a slogan.
+    let fresh=Owner::reclamation_note(&cfg);
+    assert!(fresh.contains("reclamation continues"),"got: {fresh}");
+    assert!(fresh.contains("last completed pass"),"got: {fresh}");
+    // A stale completed pass (the Dec-1 signature: the sampler keeps
+    // observed_at fresh while passes fail) reads STALLED.
+    let mut stalled=owner.status().unwrap();
+    stalled.last_reconciled_at=now_ms().saturating_sub(400_000);
+    journal::write_file(&ledger_status,&serde_json::to_vec(&stalled).unwrap()).unwrap();
+    let note=Owner::reclamation_note(&cfg);
+    assert!(note.contains("reclamation STALLED"),"got: {note}");
+    // The BR#14716 wedge verdict must never read as "continues" — the
+    // fire-9 hub relayed the motto while reclamation was provably dead.
+    // BR#25342 — the verdict must also survive the roundtrip: Option<()>
+    // serialized to the same JSON null as None, so persisted proofs always
+    // read wedge-absent (this assert failed on the old type by construction).
+    let mut wedged=owner.status().unwrap();
+    wedged.wedge=Some(true);
+    journal::write_file(&ledger_status,&serde_json::to_vec(&wedged).unwrap()).unwrap();
+    let note=Owner::reclamation_note(&cfg);
+    assert!(note.contains("reclamation WEDGED"),"got: {note}");
+    assert!(!note.contains("continues"),"the wedged tail must not keep the motto: {note}");
 }
 
 // BR#24197 — the Dec-1 "dead again" root fix. One unreadable record file
