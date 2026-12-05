@@ -820,7 +820,10 @@ checkpoints — the `refs/heads/bridge-checkpoints/*` remote surface is
 deprecated and partial-state refs must never reach origin): writers commit
 early and often as signed LOCAL commits, push nothing until the final signed
 delivery, and a coordination stop records the exact local commit and tree for
-the gateway to verify in the surviving workspace. A retry generation prefers
+the gateway to verify in the surviving workspace. A coordination park on a
+scratch-only allocation (no original worktree) finalizes plainly: no
+checkpoint attestation and no coordination-resume receipt, held back only
+while a live writer or an unresolved outside action remains (BR#25769). A retry generation prefers
 to resume the SAME existing worktree — adoption only after the prior
 generation is verifiably quiescent, inside a 24h affinity TTL — and dispatch
 prefers resuming interrupted work over starting new work (recovery first,

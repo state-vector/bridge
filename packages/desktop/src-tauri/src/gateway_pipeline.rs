@@ -345,6 +345,18 @@ fn finalize_record(shared: &Config, mut record: Record, report: &Reporter, fresh
         // Persisted stage is always the source of recovery, including after a
         // lost response. Every mutating RPC uses its original deterministic ID.
         record = journal::insert(&root, record.clone())?;
+        // BR#25769 — a scratch-only coordination stop (the dispatch allocation
+        // never had an original checkout, only surviving scratch) was stranded
+        // by the old missing-worktree gate: its journal parked a Rejected
+        // disposition that replayed forever, holding the writer fence and the
+        // terminal WAL alive across restarts. The whole class re-probes from
+        // scratch instead: the finalize stage below re-proves the stopped
+        // attempt fence and reconciles outside actions before delivering, so
+        // clearing a stale rejection loses no evidence and strands no writer.
+        if let (Disposition::Rejected { .. }, Work::Stopped { worktree: None, step: Step::FinalizeCoordination { .. }, .. }) = (&record.disposition, &record.work) {
+            record.disposition = Disposition::Pending;
+            journal::save(&root, &record)?;
+        }
         if let Disposition::Rejected { reason } = &record.disposition {
             if !legacy_missing_capture(&record, reason) { return Err(reason.clone()); }
         }
@@ -405,10 +417,36 @@ fn finalize_record(shared: &Config, mut record: Record, report: &Reporter, fresh
                         Step::Stop | Step::Capture | Step::Publish { .. } | Step::Register { .. } => unreachable!("stopped receipt must precede finalization"),
                         Step::Finalize | Step::FinalizeCoordination { .. } => {
                             let mut command = json!({"kind":"finalize","generation":generation,"attempt_id":attempt_id,"writers":writers,"outcome":bounded_outcome(&outcome)});
-                            if let Step::FinalizeCoordination { checkpoint } = step {
-                                let path = worktree.as_deref().ok_or("gate: coordination stop has no original worktree")?;
-                                crate::checkpoint::verify_stopped(path, &checkpoint, &ticket.task_id, *generation)?;
-                                command["coordination_checkpoint_verified"] = json!(checkpoint.commit);
+                            if let Step::FinalizeCoordination { checkpoint } = &step {
+                                match worktree.as_deref() {
+                                    Some(path) => {
+                                        crate::checkpoint::verify_stopped(path, checkpoint, &ticket.task_id, *generation)?;
+                                        command["coordination_checkpoint_verified"] = json!(checkpoint.commit);
+                                    },
+                                    // BR#25769 — a scratch-only allocation never had an original
+                                    // checkout, so its coordination checkpoint cannot be attested and
+                                    // no coordination-resume receipt may be claimed (the checkpoint
+                                    // stays exactly as the hub recorded it — unverified here). The
+                                    // exact captured terminal and writer proof still deliver unchanged
+                                    // under the same stable finalize command ID, reusing the single
+                                    // terminal WAL; the surviving scratch remains with the workspace
+                                    // owner, which verifies durable preservation before any removal.
+                                    // Refuse — retaining the journal for re-probe — while a live
+                                    // writer or an unresolved outside action still owns the episode.
+                                    None => {
+                                        let state = execution_request(&cfg, &ticket.task_id, &ticket.session, &record.command_id("finalize-inspect"), json!({"kind":"inspect"}))?;
+                                        let attempt = &state["attempt"];
+                                        if attempt["host"] != record.host || attempt["session"] != ticket.session
+                                            || attempt["generation"] != *generation || attempt["attempt_id"] != *attempt_id
+                                            || !matches!(attempt["phase"].as_str(), Some("finalizing" | "quiesced")) {
+                                            return Err("gate: scratch-only coordination stop requires the stopped original attempt fence; a live or newer writer retains the episode".into());
+                                        }
+                                        if state["operations"].as_array().is_some_and(|ops| ops.iter().any(|op| matches!(op["state"].as_str(), Some("prepared" | "outcome_unknown")))) {
+                                            return Err("gate: reconcile unresolved outside actions before the scratch-only coordination stop finalizes".into());
+                                        }
+                                        dlog(&ticket.task_id, "scratch-only coordination stop: finalizing the captured terminal without checkpoint attestation (BR#25769)");
+                                    },
+                                }
                             }
                             let reply = execution_request(&cfg, &ticket.task_id, &ticket.session, &record.command_id("finalize"), command)?;
                             let released = Released::from_hub(&record.owner, &reply)?;
@@ -2257,6 +2295,180 @@ pub(crate) mod tests {
         let mut controller = Controller::new(&cfg, &ready, &snap); let deadline = Instant::now() + Duration::from_secs(3);
         while !controller.idle() { controller.tick(&snap, true, false).unwrap(); assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1)); }
         assert_eq!(std::fs::read_to_string(work.join("keep")).unwrap(), "newer generation's work");
+        drop(controller); let _ = std::fs::remove_dir_all(root(&cfg).unwrap());
+    }
+
+    // ---- BR#25769: scratch-only coordination stops finalize ---------------
+
+    fn scratch_coordination_record(cfg: &DispatchConfig, task: &str, session: &str, attempt: &str, rejected: Option<&str>) -> Record {
+        Record { owner: Ownership::Attempt { ticket: Ticket { task_id: task.into(), session: session.into() }, host: cfg.label.clone().unwrap(), generation: 1, attempt_id: attempt.into() },
+            host: cfg.label.clone().unwrap(), url: cfg.url.clone(), observed_at: 1, disposition: rejected.map_or(Disposition::Pending, |reason| Disposition::Rejected { reason: reason.into() }), process: None,
+            work: Work::Stopped { outcome: Outcome { kind: OutcomeKind::Interrupted, exit_code: None, stdout_tail: String::new(), stderr_tail: "parked on a coordination ask".into(), acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: Some(42), cause: None, resource: None, background_yield: None },
+                writers: WriterProof::ProcessGroupEmpty, worktree: None, step: Step::FinalizeCoordination { checkpoint: crate::checkpoint::Checkpoint {
+                    repo: "state-vector/superpositional".into(), commit: "ec59ce7b35facdf2f61802b5358bf9e8d171ceeb".into(), tree: "5b8fa08ae663485a2b2d3ef7c14dc64977de2125".into(),
+                    base: "main".into(), environment: vec![], next: "answer the ask, then dispatch".into(), tests: vec![] } } } }
+    }
+    fn coordination_stop_reply_from(host: &str) -> serde_json::Value {
+        json!({"attempt":{"phase":"finalizing","writers":"process_group_empty","host":host,"session":"parked-session","generation":1,"attempt_id":"parked-one",
+                "checkpoint":{"repo":"state-vector/superpositional","commit":"ec59ce7b35facdf2f61802b5358bf9e8d171ceeb","tree":"5b8fa08ae663485a2b2d3ef7c14dc64977de2125","base":"main","environment":[],"next":"","tests":[]}},
+            "coordination_wait_intent":{"generation":1,"attempt_id":"parked-one","ask_id":"BR#25493","checkpoint_commit":"ec59ce7b35facdf2f61802b5358bf9e8d171ceeb"}})
+    }
+
+    #[test]
+    fn scratch_only_coordination_stop_finalizes_without_checkpoint_attestation() {
+        let host = Arc::new(Mutex::new(String::new())); let bound = host.clone();
+        let finalize_args = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let observed = finalize_args.clone();
+        let hub = Hub::new(move |request| {
+            let args = &request["params"]["arguments"];
+            if args["command"]["kind"] == "schedule" { return Some(json!({"kind":"no_eligible_work"})); }
+            if args["command"]["kind"] == "receipt" { return Some(json!({"kind":"receipt_missing"})); }
+            if args["command"]["kind"] == "stopped" { return Some(coordination_stop_reply_from(&bound.lock().unwrap())); }
+            if args["command"]["kind"] == "inspect" {
+                return Some(json!({"attempt":{"phase":"finalizing","host":*bound.lock().unwrap(),"session":"parked-session","generation":1,"attempt_id":"parked-one"},"handoff":{"phase":"none"},"operations":[]}));
+            }
+            assert_eq!(args["command"]["kind"], "finalize");
+            observed.lock().unwrap().push(args["command"].clone());
+            Some(json!({"attempt":{"phase":"quiesced","host":*bound.lock().unwrap(),"session":"parked-session","generation":1,"attempt_id":"parked-one"}}))
+        });
+        let (cfg, ready, snap) = fixture(&hub); *host.lock().unwrap() = cfg.label.clone().unwrap();
+        // The surviving scratch workspace with its unverified checkpoint marker:
+        // finalization must never delete it — the workspace owner owns removal.
+        let scratch = root(&cfg).unwrap().join("disk").join("surviving-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("PARITY-EVIDENCE.md"), "unverified scratch checkpoint evidence").unwrap();
+        journal::insert(&terminal_root(&cfg).unwrap(), Record { work: Work::Stopped { outcome: Outcome { kind: OutcomeKind::Interrupted, exit_code: None, stdout_tail: String::new(), stderr_tail: "parked on a coordination ask".into(), acp_prompt_observed_at: None, acp_parent_prompt_observed_at: None, acp_parent_teardown_observed_at: Some(42), cause: None, resource: None, background_yield: None }, writers: WriterProof::ProcessGroupEmpty, worktree: None, step: Step::Stop }, ..scratch_coordination_record(&cfg, "scratch-finalize", "parked-session", "parked-one", None) }).unwrap();
+        let mut controller = Controller::new(&cfg, &ready, &snap);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !controller.idle() {
+            controller.tick(&snap, true, false).unwrap();
+            assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1));
+        }
+        let sent = finalize_args.lock().unwrap();
+        assert_eq!(sent.len(), 1, "exactly one finalize, under its stable command ID");
+        assert!(sent[0].get("coordination_checkpoint_verified").is_none(),
+            "a scratch-only stop has no original checkout: no checkpoint attestation, no coordination-resume receipt");
+        assert_eq!(sent[0]["outcome"]["kind"], "interrupted", "the exact captured terminal replays");
+        assert_eq!(sent[0]["outcome"]["acp_parent_teardown_observed_at"], 42, "writer-proof provenance survives bounding");
+        assert_eq!(sent[0]["writers"], "process_group_empty");
+        assert!(journal::pending(&terminal_root(&cfg).unwrap(), cfg.label.as_ref().unwrap(), &cfg.url).unwrap().is_empty(), "the writer fence released");
+        assert_eq!(std::fs::read_to_string(scratch.join("PARITY-EVIDENCE.md")).unwrap(), "unverified scratch checkpoint evidence",
+            "the original scratch is preserved for the workspace owner");
+        drop(controller); let _ = std::fs::remove_dir_all(root(&cfg).unwrap());
+    }
+
+    #[test]
+    fn old_scratch_coordination_journal_recovers_after_restart_and_lost_response() {
+        let host = Arc::new(Mutex::new(String::new())); let bound = host.clone();
+        let finalize_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed = finalize_ids.clone();
+        let hub = Hub::new(move |request| {
+            let args = &request["params"]["arguments"];
+            if args["command"]["kind"] == "schedule" { return Some(json!({"kind":"no_eligible_work"})); }
+            if args["command"]["kind"] == "inspect" {
+                return Some(json!({"attempt":{"phase":"finalizing","host":*bound.lock().unwrap(),"session":"parked-session","generation":1,"attempt_id":"parked-one"},"handoff":{"phase":"none"},"operations":[]}));
+            }
+            if args["command"]["kind"] == "receipt" {
+                let ids = observed.lock().unwrap();
+                return Some(if ids.is_empty() { json!({"kind":"receipt_missing"}) } else {
+                    assert_eq!(args["command"]["target_command_id"], ids[0], "the lost-response replay reads the ORIGINAL finalize receipt");
+                    json!({"kind":"receipt_found","result":{"attempt":{"phase":"quiesced","host":*bound.lock().unwrap(),"session":"parked-session","generation":1,"attempt_id":"parked-one"}}})
+                });
+            }
+            assert_eq!(args["command"]["kind"], "finalize");
+            let mut ids = observed.lock().unwrap();
+            ids.push(args["command_id"].as_str().unwrap().into());
+            if ids.len() == 1 { return None; } // committed, but the ACK is lost
+            Some(json!({"attempt":{"phase":"quiesced","host":*bound.lock().unwrap(),"session":"parked-session","generation":1,"attempt_id":"parked-one"}}))
+        });
+        let (cfg, ready, snap) = fixture(&hub); *host.lock().unwrap() = cfg.label.clone().unwrap();
+        // The stranded BR#25350-shaped journal: a coordination stop whose
+        // scratch-only allocation reached FinalizeCoordination on an older
+        // build and was held by the removed missing-worktree gate.
+        let record = scratch_coordination_record(&cfg, "scratch-replay", "parked-session", "parked-one", Some("gate: coordination stop has no original worktree"));
+        journal::insert(&terminal_root(&cfg).unwrap(), record.clone()).unwrap();
+        let mut first = Controller::new(&cfg, &ready, &snap);
+        first.registry.restore_finalization(record.owner.clone(), FinalWork::Journal(record)).ok().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop { first.registry.poll(|_| None);
+            if finalize_ids.lock().unwrap().len() == 1 && first.registry.counts().delivering == 1 && !matches!(first.registry.counts().running, 1..) {
+                std::thread::sleep(Duration::from_millis(20)); first.registry.poll(|_| None); break;
+            }
+            assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1));
+        }
+        let pending = journal::pending(&terminal_root(&cfg).unwrap(), cfg.label.as_ref().unwrap(), &cfg.url).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(pending[0].disposition, Disposition::Pending),
+            "the stale missing-worktree rejection no longer replays; the class re-probes");
+        assert!(matches!(&pending[0].work, Work::Stopped { step: Step::FinalizeCoordination { .. }, worktree: None, .. }),
+            "the single terminal WAL keeps the coordination stage and its checkpoint");
+        drop(first); // injected daemon loss: the journal, not old memory, recovers
+        let mut restored = Controller::new(&cfg, &ready, &snap);
+        while !restored.idle() {
+            restored.tick(&snap, true, false).unwrap(); assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1));
+        }
+        let ids = finalize_ids.lock().unwrap(); assert_eq!(ids.len(), 1, "known committed finalization is read back, never repeated as a new effect");
+        assert!(journal::pending(&terminal_root(&cfg).unwrap(), cfg.label.as_ref().unwrap(), &cfg.url).unwrap().is_empty());
+        drop(restored); let _ = std::fs::remove_dir_all(root(&cfg).unwrap());
+    }
+
+    #[test]
+    fn scratch_coordination_downgrade_holds_for_live_writers_and_unresolved_outside_actions() {
+        let host = Arc::new(Mutex::new(String::new())); let bound = host.clone();
+        let inspect_phase = Arc::new(Mutex::new("running".to_string()));
+        let inspect_ops = Arc::new(Mutex::new(json!([{"id":"op-1","state":"prepared"}])));
+        let finalize_seen = Arc::new(Mutex::new(0usize));
+        let (phase, ops, seen) = (inspect_phase.clone(), inspect_ops.clone(), finalize_seen.clone());
+        let hub = Hub::new(move |request| {
+            let args = &request["params"]["arguments"];
+            if args["command"]["kind"] == "schedule" { return Some(json!({"kind":"no_eligible_work"})); }
+            if args["command"]["kind"] == "receipt" { return Some(json!({"kind":"receipt_missing"})); }
+            if args["command"]["kind"] == "inspect" {
+                return Some(json!({"attempt":{"phase":phase.lock().unwrap().clone(),"host":*bound.lock().unwrap(),"session":"parked-session","generation":1,"attempt_id":"parked-one"},"handoff":{"phase":"none"},"operations":ops.lock().unwrap().clone()}));
+            }
+            assert_eq!(args["command"]["kind"], "finalize");
+            *seen.lock().unwrap() += 1;
+            Some(json!({"attempt":{"phase":"quiesced","host":*bound.lock().unwrap(),"session":"parked-session","generation":1,"attempt_id":"parked-one"}}))
+        });
+        let (cfg, ready, snap) = fixture(&hub); *host.lock().unwrap() = cfg.label.clone().unwrap();
+        let record = scratch_coordination_record(&cfg, "scratch-holds", "parked-session", "parked-one", Some("gate: coordination stop has no original worktree"));
+        let owner = record.owner.clone();
+        journal::insert(&terminal_root(&cfg).unwrap(), record.clone()).unwrap();
+        let drive_to_hold = |cfg: &DispatchConfig, ready: &GatewayReadiness, snap: &SharedSnapshot, owner: &Ownership, record: &Record| {
+            let mut controller = Controller::new(cfg, ready, snap);
+            controller.registry.restore_finalization(owner.clone(), FinalWork::Journal(record.clone())).ok().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while controller.registry.counts().held == 0 {
+                controller.tick(snap, true, false).unwrap(); assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1));
+            }
+            let reasons: Vec<String> = controller.registry.held().iter().map(|(_, reason)| reason.to_string()).collect();
+            drop(controller);
+            reasons
+        };
+        // 1. a live writer at the hub (non-stopped phase) holds the downgrade.
+        let reasons = drive_to_hold(&cfg, &ready, &snap, &owner, &record);
+        assert!(reasons.iter().any(|reason| reason.contains("stopped original attempt fence")),
+            "a live writer holds the scratch-only downgrade: {reasons:?}");
+        assert_eq!(*finalize_seen.lock().unwrap(), 0, "no finalize is delivered while a writer may be live");
+        // 2. an unresolved outside action holds the downgrade.
+        *inspect_phase.lock().unwrap() = "finalizing".into();
+        let record = journal::pending(&terminal_root(&cfg).unwrap(), cfg.label.as_ref().unwrap(), &cfg.url).unwrap().remove(0);
+        let reasons = drive_to_hold(&cfg, &ready, &snap, &owner, &record);
+        assert!(reasons.iter().any(|reason| reason.contains("unresolved outside actions")),
+            "unresolved outside actions hold the scratch-only downgrade: {reasons:?}");
+        assert_eq!(*finalize_seen.lock().unwrap(), 0);
+        // 3. both clear: the same journal re-probes and completes — a hold,
+        //    never a strand.
+        *inspect_ops.lock().unwrap() = json!([]);
+        let record = journal::pending(&terminal_root(&cfg).unwrap(), cfg.label.as_ref().unwrap(), &cfg.url).unwrap().remove(0);
+        let mut controller = Controller::new(&cfg, &ready, &snap);
+        controller.registry.restore_finalization(owner.clone(), FinalWork::Journal(record)).ok().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !controller.idle() {
+            controller.tick(&snap, true, false).unwrap(); assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*finalize_seen.lock().unwrap(), 1, "the resolved episode finalizes exactly once");
+        assert!(journal::pending(&terminal_root(&cfg).unwrap(), cfg.label.as_ref().unwrap(), &cfg.url).unwrap().is_empty());
         drop(controller); let _ = std::fs::remove_dir_all(root(&cfg).unwrap());
     }
 
