@@ -1538,6 +1538,17 @@ that already arrived avoids parking; otherwise the same ask wakes the task.
 The replacement runner verifies the exact recorded commit and tree before
 starting. Cancellation resumes without fabricating an answer.
 
+A coordination park on an allocation that never had an original worktree
+(a scratch-only dispatch) finalizes like any other stop: the originating
+gateway delivers the captured terminal under the same stable finalize command
+without attesting a checkpoint (there is no surviving checkout to verify) and
+without claiming a coordination-resume receipt — the recorded checkpoint stays
+exactly as the hub holds it, unverified. Finalization first refuses while a
+live writer or an unresolved outside action still owns the episode, and a
+journal stranded by the older missing-worktree gate re-probes instead of
+replaying its rejection forever (BR#25769). The surviving scratch remains with
+the workspace owner, which verifies durable preservation before any removal.
+
 Completed resource records move to cold history, outside the active reconciliation
 and rewrite set; immutable removal receipts preserve cumulative accounting. Fair
 passes prefer larger resources among equally unvisited allocations. Under disk pressure, one slot per pass is offered to the largest eligible released workspace and the remaining slots retain fair order.
