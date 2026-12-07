@@ -1960,6 +1960,14 @@ export interface RecoveryCoalesceInput {
    *  park stamp (blocked.ts). null awaitEvent = not parked (or park-less
    *  spawn) — nothing to move under the duty. */
   park: { awaitEvent: unknown; blockedTs: number | null };
+  /** BR#26407 — callers that consume the returned duty id as a LIVE
+   *  assignment (the stopped-attempt diagnosis sweep stamps it as the
+   *  assigned diagnostician) can never be handed a closed cite: a done or
+   *  superseded duty cannot be claimed or settled, so citing it as the
+   *  assignment starves the hold while the sweep re-stamps the closed id
+   *  every tick. When set, a closed lastDuty never coalesces — the spawn
+   *  path runs instead. Live-duty dedupe is unchanged. */
+  requireOpenDuty?: boolean;
 }
 
 export type RecoveryCoalesce =
@@ -1982,6 +1990,15 @@ export function decideRecoveryCoalesce(i: RecoveryCoalesceInput): RecoveryCoales
   // "a done duty without an accepted verdict is genuinely unreconciled work —
   // the re-arm is legitimate"). Cite what was derived; re-run what was not.
   if (!i.lastDuty.disposition) return { kind: "spawn" };
+  // BR#26407 — an assignment consumer can never be handed a closed duty.
+  // Its disposition may predate the stopped attempt the caller is diagnosing
+  // (a done card diagnosed an earlier generation/hold), and a closed duty
+  // can never claim or settle the new hold — the live BR#26309 gen11 shape:
+  // done duty BR#26322 re-stamped as the gen11 unknown_operations diagnostic
+  // on every sweep tick. Cite-don't-re-derive stays available to callers
+  // that only reference the disposition (repairBlockedWait guards its own
+  // bind); assignment callers spawn fresh.
+  if (i.requireOpenDuty) return { kind: "spawn" };
   const parkTs = i.park.blockedTs;
   const stable = parkTs === null || parkTs <= i.lastDuty.created_ts;
   if (!stable) return { kind: "spawn" };

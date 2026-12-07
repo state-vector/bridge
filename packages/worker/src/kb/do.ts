@@ -24677,7 +24677,22 @@ export class KnowledgeHub {
           }
         }
         if (scheduled >= 4) { waited.push(entry); continue; }
-        const duty = await this.ensureTaskRecovery(id, "execution_environment");
+        // BR#26407 — the sweep consumes the returned id as a LIVE assignment
+        // (the stamp names the assigned diagnostician). ensureTaskRecovery's
+        // BR#14583 coalesce cite may legitimately return a closed duty's id
+        // for a stable park, but a closed duty can never be claimed or
+        // settled: stamping it here starved BR#26309's gen11
+        // unknown_operations hold behind done duty BR#26322 (re-stamped on
+        // every sweep tick). requireOpenDuty forces the closed cite to
+        // spawn fresh; the guard below refuses any closed id outright,
+        // mirroring repairBlockedWait's BR#14583 done-duty bind guard.
+        const duty = await this.ensureTaskRecovery(id, "execution_environment", undefined, undefined, { requireOpenDuty: true });
+        const dutyRow = this.one(`SELECT status FROM artefacts WHERE id = ?`, duty);
+        if (dutyRow && ["done", "superseded"].includes(String(dutyRow.status))) {
+          this.audit("system:recovery", "execution_diagnosis_closed_duty_refused", id,
+            { duty, generation: state.generation, attempt_id: state.attempt?.attempt_id, hold });
+          continue;
+        }
         // GH #479 — after the async recovery choice, recheck the same
         // attempt, generation, work revision, claim, typed event and prior
         // duty before writing: another session may have consumed the wait,
@@ -24740,17 +24755,19 @@ export class KnowledgeHub {
 
   private async ensureTaskRecovery(
     taskId: string, reason: RecoveryReason, waitEpisode?: string, conflict?: { repo: string; pr: number },
+    opts?: { requireOpenDuty?: boolean },
   ): Promise<string> {
     const key = waitEpisode ? JSON.stringify([taskId, reason, waitEpisode]) : taskId;
     const pending = this.taskRecoveries.get(key);
     if (pending) return pending;
-    const run = this.createTaskRecovery(taskId, reason, waitEpisode, conflict);
+    const run = this.createTaskRecovery(taskId, reason, waitEpisode, conflict, opts);
     this.taskRecoveries.set(key, run);
     try { return await run; } finally { this.taskRecoveries.delete(key); }
   }
 
   private async createTaskRecovery(
     taskId: string, reason: RecoveryReason, waitEpisode?: string, conflict?: { repo: string; pr: number },
+    opts?: { requireOpenDuty?: boolean },
   ): Promise<string> {
     // While backfill is in flight, read the same source rows without the
     // projection. Recovery can proceed without queueing writes behind it.
@@ -24778,6 +24795,7 @@ export class KnowledgeHub {
       waitEpisode: waitEpisode ?? "",
       lastDuty: lastDone ? { id: String(lastDone.id), status: String(lastDone.status), created_ts: Number(lastDone.created_ts), disposition: lastDisposition } : null,
       park: { awaitEvent: validateAwaitEvent(subjectMeta.blocked?.await_event), blockedTs: subjectMeta.blocked?.ts ?? null },
+      requireOpenDuty: opts?.requireOpenDuty,
     });
     if (coalesced.kind === "dedupe") return coalesced.duty;
     if (coalesced.kind === "coalesce") {
