@@ -7116,6 +7116,39 @@ export class KnowledgeHub {
     }
   }
 
+  /** BR#26242 — recovery door: the recovery phases whose correctness depends
+   *  on FRESH code must be reachable from the fetch path, not only from the
+   *  alarm tick. Cloudflare pins a Durable Object's alarm handler to the
+   *  version that scheduled it until the object restarts, and this hub never
+   *  goes idle (the 60s alarm re-arm plus the BR#4806 SSE keepalive hold the
+   *  isolate alive), so an alarm tick can serve a pre-deploy bundle for hours
+   *  while /version — answered by a fresh isolate — already reports the new
+   *  build. The live incident: BR#24428's orphaned executor_start_claims
+   *  fence sat unreaped 7.5h past two green deploys (reaper bf7d4a9b green
+   *  10:48:50Z, writers-less fix 16a58b36 green 14:49:52Z) because only the
+   *  stale tick knew the fix; the drift alarm was green the whole time. This
+   *  door runs the exact alarmSweep order — reconcileOrphanedStartClaims
+   *  then scheduleAttemptDiagnosis — coalesced to the alarm cadence (once per
+   *  60s), so a deployed recovery fix acts on the first request after the
+   *  drift alarm goes green. Both phases are idempotent under the same
+   *  guards the alarm uses (provable-dead-writer reap predicate;
+   *  generation-stamped, deduped diagnosis duties), and a stale tick serving
+   *  the same phases concurrently is harmless. Degrade, never fail the
+   *  request: a faulted door self-heals on the next entry (the alarm tick
+   *  also still runs both phases on its own cadence). */
+  private recoveryDoorAt = 0;
+
+  private async maybeRunRecoveryDoor(now = Date.now()): Promise<void> {
+    if (now - this.recoveryDoorAt < 60_000) return;
+    this.recoveryDoorAt = now;
+    try {
+      this.reconcileOrphanedStartClaims(now);
+      await this.scheduleAttemptDiagnosis();
+    } catch (e) {
+      this.noteStorageFault("recovery_door", e);
+    }
+  }
+
   private async doFetch(request: Request, trace: RequestTrace): Promise<Response> {
     // BR#16935: mutations invalidate the cheap panel reads (metrics). The
     // TRAIN payload is NOT mutation-cleared — an ~8s-CPU recompute can never
@@ -7144,6 +7177,7 @@ export class KnowledgeHub {
       // entry; the fault is counted for the watchdog's channel-health probe
       this.noteStorageFault("alarm_rearm", e);
     }
+    await this.maybeRunRecoveryDoor();
     const url = new URL(request.url);
     trace.stage("dispatch");
 
