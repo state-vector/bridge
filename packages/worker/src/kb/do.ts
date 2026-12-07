@@ -9464,7 +9464,15 @@ export class KnowledgeHub {
       WHERE json_extract(e.state,'$.attempt.phase') = 'quiesced'
         AND json_extract(e.state,'$.terminal.generation') = json_extract(e.state,'$.attempt.generation')
         AND json_extract(e.state,'$.terminal.attempt_id') = json_extract(e.state,'$.attempt.attempt_id')
-        AND json_extract(e.state,'$.terminal.writers') = 'process_group_empty'
+        -- BR#26242 gen-9 — the writers-less storage shape: TerminalReceiptSchema
+        -- defaults $.terminal.writers to 'process_group_empty' (contracts
+        -- execution.ts L432), so a blob stored without the field is
+        -- process_group_empty at the typed layer while this raw SQL read NULL
+        -- and the orphan claim fenced every downstream consumer forever (the
+        -- live BR#24428 survivor: typed predicates all passed, raw SQL never
+        -- matched). Mirror the typed default here and in the census below —
+        -- the durable-record proof must agree with the typed record.
+        AND COALESCE(json_extract(e.state,'$.terminal.writers'),'process_group_empty') = 'process_group_empty'
         AND CAST(json_extract(e.state,'$.attempt.lease_until') AS INTEGER) < ?
       LIMIT 200`, now - START_CLAIM_REAP_GRACE_MS).toArray();
     for (const orphan of orphans) {
@@ -9499,7 +9507,7 @@ export class KnowledgeHub {
         (json_extract(e.state,'$.attempt.phase') = 'quiesced') AS phase_ok,
         (json_extract(e.state,'$.terminal.generation') = json_extract(e.state,'$.attempt.generation')) AS generation_ok,
         (json_extract(e.state,'$.terminal.attempt_id') = json_extract(e.state,'$.attempt.attempt_id')) AS attempt_ok,
-        (json_extract(e.state,'$.terminal.writers') = 'process_group_empty') AS writers_ok,
+        (COALESCE(json_extract(e.state,'$.terminal.writers'),'process_group_empty') = 'process_group_empty') AS writers_ok,
         (CAST(json_extract(e.state,'$.attempt.lease_until') AS INTEGER) < ?) AS lease_lapsed,
         (a.status = 'in_progress') AS card_live
       FROM executor_start_claims c
@@ -9507,7 +9515,7 @@ export class KnowledgeHub {
       LEFT JOIN artefacts a ON a.id = c.task_id AND a.type = 'task'
       WHERE e.task_id IS NULL
         OR (json_extract(e.state,'$.attempt.phase') = 'quiesced'
-          AND json_extract(e.state,'$.terminal.writers') = 'process_group_empty')
+          AND COALESCE(json_extract(e.state,'$.terminal.writers'),'process_group_empty') = 'process_group_empty')
       LIMIT 50`, now - START_CLAIM_REAP_GRACE_MS).toArray();
     for (const row of rows) {
       const task_id = String(row.task_id);

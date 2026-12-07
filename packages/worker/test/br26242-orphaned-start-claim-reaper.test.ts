@@ -70,6 +70,17 @@ beforeEach(async () => {
             const state = JSON.parse(String(row.state));
             state.terminal = { ...state.terminal, attempt_id: state.terminal.attempt_id + "-drift" };
             this.state.storage.sql.exec("UPDATE execution_state SET state=? WHERE task_id=?", JSON.stringify(state), id);
+          } else if (mode === "drop_terminal_writers") {
+            // BR#26242 gen-9 — the writers-less storage shape: the durable
+            // terminal blob carries NO writers field at all (the exact live
+            // BR#24428 shape — TerminalReceiptSchema defaults it to
+            // 'process_group_empty' at the typed layer, so the typed record
+            // proves process_group_empty while raw json_extract read NULL).
+            const row = this.state.storage.sql.exec("SELECT state FROM execution_state WHERE task_id=?", id).toArray()[0];
+            const state = JSON.parse(String(row.state));
+            const { writers: _dropped, ...terminalWithoutWriters } = state.terminal;
+            state.terminal = terminalWithoutWriters;
+            this.state.storage.sql.exec("UPDATE execution_state SET state=? WHERE task_id=?", JSON.stringify(state), id);
           }
           return Response.json({ ok: true });
         }
@@ -283,4 +294,58 @@ it("census receipts name the survivors the re-pass cannot clear, rate-limited pe
   await post("fixture/park-blocked-orphaned", { id: fresh, await_event: { event: "recovery_required", cause: "repeated_failure" } });
   await post("fixture/census-start-claims", {});
   expect((await post("fixture/census-ledger", { id: fresh })).rows).toHaveLength(0);
+});
+
+it("reaps the writers-less storage shape — the typed writers default must hold in raw SQL (BR#26242 gen-9)", async () => {
+  const project = "orphan-claim-writers-less", g = await gateway(project, 5);
+  const id = await task(project);
+  await orphanedWriterCycle(g, id, "publish");
+  // Strip terminal.writers from the DURABLE blob: the exact live BR#24428
+  // shape. The typed layer still proves process_group_empty (contracts
+  // execution.ts L432 WriterProofSchema.default), so every typed consumer —
+  // reconcilableBlockedWait included — passes while the raw literal read NULL.
+  await post("fixture/mangle-start-claim-state", { id, mode: "drop_terminal_writers" });
+  await post("fixture/park-blocked-orphaned", { id, await_event: { event: "recovery_required", cause: "repeated_failure" } });
+  await post("fixture/budget-pile", { ids: [id], age_ms: 49 * 3600_000 });
+
+  // The orphan still fences the parked diagnosis arm before the fix's reap.
+  expect(await post("fixture/attempt-diagnosis", {})).toEqual({ ok: true });
+  const starved = await post("get", { id });
+  expect(starved.status).toBe("blocked");
+  expect(starved.meta.execution_diagnosis).toBeUndefined();
+  expect(starved.meta.silence_hold).toBeUndefined();
+
+  // The COALESCEd reap predicate now matches the typed record's proof: the
+  // dead binding is freed and the same diagnosis pass assigns.
+  expect(await post("fixture/reap-start-claims", {})).toEqual({ ok: true });
+  expect(await post("fixture/start-claims", { id })).toEqual({ claims: [] });
+  expect(await post("fixture/attempt-diagnosis", {})).toEqual({ ok: true });
+  const scheduled = (await post("get", { id })).meta.execution_diagnosis;
+  expect(scheduled).toMatchObject({ generation: 1, hold: "unreconciled_terminal" });
+  const parked = await post("get", { id });
+  expect(parked.status).toBe("blocked");
+  expect(parked.owner).toBe("");
+  expect(parked.meta.blocked.await_event).toMatchObject({ event: "recovery_required", cause: "repeated_failure" });
+
+  // The census WHERE admits the writers-less shape too: a writers-less blob
+  // whose terminal ALSO drifted identity is not reapable, so the census must
+  // speak for it with writers_ok=true (the field's absence IS the default).
+  // Fresh project + gateway: the phase-1 diagnosis duty must not win the
+  // reserve that builds this specimen.
+  const g2 = await gateway("orphan-claim-writers-less-census", 5);
+  const drifted = await task("orphan-claim-writers-less-census");
+  await orphanedWriterCycle(g2, drifted, "drift-op");
+  await post("fixture/mangle-start-claim-state", { id: drifted, mode: "drop_terminal_writers" });
+  await post("fixture/mangle-start-claim-state", { id: drifted, mode: "mismatch_terminal" });
+  await post("fixture/park-blocked-orphaned", { id: drifted, await_event: { event: "recovery_required", cause: "repeated_failure" } });
+  await post("fixture/budget-pile", { ids: [drifted], age_ms: 49 * 3600_000 });
+  await post("fixture/reap-start-claims", {});
+  expect(await post("fixture/start-claims", { id: drifted })).toMatchObject({ claims: [{ task_id: drifted }] });
+  await post("fixture/census-start-claims", {});
+  const driftCensus = await post("fixture/census-ledger", { id: drifted });
+  expect(driftCensus.rows).toHaveLength(1);
+  expect(driftCensus.rows[0].data).toMatchObject({
+    reason: "survived_reap_predicate", phase_ok: true, writers_ok: true,
+    attempt_ok: false, generation_ok: true, lease_lapsed: true, card_live: false,
+  });
 });
