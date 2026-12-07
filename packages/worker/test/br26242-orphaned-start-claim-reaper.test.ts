@@ -55,6 +55,29 @@ beforeEach(async () => {
           this.reconcileOrphanedStartClaims(Date.now());
           return Response.json({ ok: true });
         }
+        // BR#26242 census rig: drive the census receipt directly, shape
+        // survivors the re-pass cannot clear, and read the signal ledger.
+        if (path === "/fixture/census-start-claims") {
+          await this.censusOrphanedStartClaims(Date.now());
+          return Response.json({ ok: true });
+        }
+        if (path === "/fixture/mangle-start-claim-state") {
+          const { id, mode } = await request.json();
+          if (mode === "drop_state") {
+            this.state.storage.sql.exec("DELETE FROM execution_state WHERE task_id=?", id);
+          } else if (mode === "mismatch_terminal") {
+            const row = this.state.storage.sql.exec("SELECT state FROM execution_state WHERE task_id=?", id).toArray()[0];
+            const state = JSON.parse(String(row.state));
+            state.terminal = { ...state.terminal, attempt_id: state.terminal.attempt_id + "-drift" };
+            this.state.storage.sql.exec("UPDATE execution_state SET state=? WHERE task_id=?", JSON.stringify(state), id);
+          }
+          return Response.json({ ok: true });
+        }
+        if (path === "/fixture/census-ledger") {
+          const { id } = await request.json();
+          const rows = this.state.storage.sql.exec("SELECT actor, action, artefact_id, data FROM ledger WHERE kind='signal' AND action='start_claim_census' AND artefact_id=? ORDER BY seq", id).toArray();
+          return Response.json({ rows: rows.map(r => ({ ...r, data: JSON.parse(String(r.data)) })) });
+        }
         if (path === "/fixture/start-claims") {
           const { id } = await request.json();
           const rows = this.state.storage.sql.exec("SELECT task_id, token_id, session FROM executor_start_claims WHERE task_id=?", id).toArray();
@@ -211,4 +234,53 @@ it("never touches a live dispatch: an in_progress card keeps its claim across a 
   await g.cmd({ kind: "begin", attempt_id: "running-writer", worker: g.auth.agent, action_budget_ms: 600_000 }, `begin-${live}`, live, claim.session);
   expect(await post("fixture/reap-start-claims", {})).toEqual({ ok: true });
   expect(await post("fixture/start-claims", { id: live })).toMatchObject({ claims: [{ task_id: live }] });
+});
+
+it("census receipts name the survivors the re-pass cannot clear, rate-limited per task (BR#26242)", async () => {
+  const project = "orphan-claim-census", g = await gateway(project, 5);
+
+  // (1) ghost claim — the execution_state row is gone while the durable
+  // claim binding (the fence every consumer reads) survives: the reap's
+  // INNER JOIN skips it forever, so the census must name it.
+  const ghost = await task(project);
+  await orphanedWriterCycle(g, ghost, "ghost-op");
+  await post("fixture/mangle-start-claim-state", { id: ghost, mode: "drop_state" });
+  expect(await post("fixture/reap-start-claims", {})).toEqual({ ok: true });
+  expect(await post("fixture/start-claims", { id: ghost })).toMatchObject({ claims: [{ task_id: ghost }] });
+  await post("fixture/census-start-claims", {});
+  const ghostCensus = await post("fixture/census-ledger", { id: ghost });
+  expect(ghostCensus.rows).toHaveLength(1);
+  expect(ghostCensus.rows[0]).toMatchObject({
+    actor: "system:executor", action: "start_claim_census", artefact_id: ghost,
+    data: { reason: "no_execution_state", no_state: true },
+  });
+  expect(typeof ghostCensus.rows[0].data.build_commit).toBe("string");
+
+  // (2) terminal-identity drift — quiesced + pg_empty but the recorded
+  // terminal no longer matches the attempt: not reapable, must be named
+  // with the failing conjuncts.
+  const drifted = await task(project);
+  await orphanedWriterCycle(g, drifted, "drift-op");
+  await post("fixture/park-blocked-orphaned", { id: drifted, await_event: { event: "recovery_required", cause: "repeated_failure" } });
+  await post("fixture/budget-pile", { ids: [drifted], age_ms: 49 * 3600_000 });
+  await post("fixture/mangle-start-claim-state", { id: drifted, mode: "mismatch_terminal" });
+  await post("fixture/reap-start-claims", {});
+  expect(await post("fixture/start-claims", { id: drifted })).toMatchObject({ claims: [{ task_id: drifted }] });
+  await post("fixture/census-start-claims", {});
+  const driftCensus = await post("fixture/census-ledger", { id: drifted });
+  expect(driftCensus.rows).toHaveLength(1);
+  expect(driftCensus.rows[0].data).toMatchObject({
+    reason: "survived_reap_predicate", phase_ok: true, writers_ok: true,
+    attempt_ok: false, generation_ok: true, lease_lapsed: true, card_live: false,
+  });
+
+  // (3) rate limit — a second pass inside the census window adds no row;
+  // benign survivors (fresh park inside the reap grace) audit nothing.
+  await post("fixture/census-start-claims", {});
+  expect((await post("fixture/census-ledger", { id: ghost })).rows).toHaveLength(1);
+  const fresh = await task(project);
+  await orphanedWriterCycle(g, fresh, "fresh-op");
+  await post("fixture/park-blocked-orphaned", { id: fresh, await_event: { event: "recovery_required", cause: "repeated_failure" } });
+  await post("fixture/census-start-claims", {});
+  expect((await post("fixture/census-ledger", { id: fresh })).rows).toHaveLength(0);
 });

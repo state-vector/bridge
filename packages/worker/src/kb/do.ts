@@ -429,6 +429,10 @@ const LIFECYCLE_GATE_PARK_MS = 6 * 60 * 60_000;
  *  attempt lease must ALSO be lapsed this long before the sweep reaps the
  *  binding, so a freshly parked card is never touched mid-write. */
 const START_CLAIM_REAP_GRACE_MS = 30 * 60_000;
+/** BR#26242 — the census receipt re-arms at most this often per fenced task:
+ *  a survivor the re-pass cannot clear keeps naming itself on the board
+ *  without churning the signal ledger every 60s tick. */
+const START_CLAIM_CENSUS_MS = 30 * 60_000;
 /** BR#5377 F1: the human-actor test for the verdict-apply note (mirrors
  *  machine.ts HUMAN_ACTOR — prose attribution, not legality: the gate itself
  *  stays in machine.ts). Distinguishes "accepted by human" (a panel ratify of
@@ -1086,6 +1090,9 @@ export class KnowledgeHub {
     const now0 = Date.now();
     this.reconcileDispatchReservations(now0);
     this.reconcileOrphanedStartClaims(now0);
+    // Fire-and-forget: the census is observability and must never delay or
+    // fault the tick (a rejected census promise escapes alarm()'s catch).
+    this.censusOrphanedStartClaims(now0).catch(() => { /* census is observability — never fault the tick */ });
     await this.maintenanceCheckpoint(trace, "task.maintenance");
     this.reconcileSchedulingHealth(now0);
     // Readiness owns startup waits, not the task churn/timer machinery.
@@ -9464,6 +9471,65 @@ export class KnowledgeHub {
       this.state.storage.sql.exec(`DELETE FROM executor_start_claims WHERE task_id = ?`, String(orphan.task_id));
       this.audit("system:executor", "start_claim_reaped", String(orphan.task_id),
         { generation: Number(orphan.generation), attempt_id: String(orphan.attempt_id), token_id: String(orphan.token_id) });
+    }
+  }
+
+  /** BR#26242 — census receipt for the dead-writer claim rows the re-pass
+   *  above could NOT clear. The reap's INNER JOIN silently skips a claim
+   *  whose execution_state row is missing entirely (ghost claim), and any
+   *  durable-record divergence from the observed inspect shape would keep a
+   *  real orphan fenced forever with zero ledger trace. Name the survivors
+   *  server-side — per-conjunct booleans over the exact reap predicate plus
+   *  the serving build commit — so "which code serves the alarm tick" and
+   *  "why does this fence persist" are board-visible facts (the live
+   *  BR#26242 incident: the tick isolate kept running a pre-reaper bundle
+   *  for hours past a green drift alarm, invisible from the board).
+   *  Benign survivors audit nothing: a park inside the reap grace window,
+   *  the fresh-claim race on an in_progress card, a still-running writer,
+   *  and a quiesced exit whose terminal is not yet recorded all clear on
+   *  their own next ticks. Rate-limited per task. */
+  private startClaimCensusAt = new Map<string, number>();
+
+  private async censusOrphanedStartClaims(now = Date.now()): Promise<void> {
+    let commit: string | null = null;
+    try { commit = ((await import("../__version.json")) as { commit?: string }).commit ?? null; } catch { /* unbaked rig */ }
+    const rows = this.state.storage.sql.exec(`
+      SELECT c.task_id,
+        (e.task_id IS NULL) AS no_state,
+        (json_extract(e.state,'$.attempt.phase') = 'quiesced') AS phase_ok,
+        (json_extract(e.state,'$.terminal.generation') = json_extract(e.state,'$.attempt.generation')) AS generation_ok,
+        (json_extract(e.state,'$.terminal.attempt_id') = json_extract(e.state,'$.attempt.attempt_id')) AS attempt_ok,
+        (json_extract(e.state,'$.terminal.writers') = 'process_group_empty') AS writers_ok,
+        (CAST(json_extract(e.state,'$.attempt.lease_until') AS INTEGER) < ?) AS lease_lapsed,
+        (a.status = 'in_progress') AS card_live
+      FROM executor_start_claims c
+      LEFT JOIN execution_state e ON e.task_id = c.task_id
+      LEFT JOIN artefacts a ON a.id = c.task_id AND a.type = 'task'
+      WHERE e.task_id IS NULL
+        OR (json_extract(e.state,'$.attempt.phase') = 'quiesced'
+          AND json_extract(e.state,'$.terminal.writers') = 'process_group_empty')
+      LIMIT 50`, now - START_CLAIM_REAP_GRACE_MS).toArray();
+    for (const row of rows) {
+      const task_id = String(row.task_id);
+      const noState = Number(row.no_state) === 1;
+      const flags = {
+        phase_ok: Number(row.phase_ok) === 1, generation_ok: Number(row.generation_ok) === 1,
+        attempt_ok: Number(row.attempt_ok) === 1, writers_ok: Number(row.writers_ok) === 1,
+        lease_lapsed: Number(row.lease_lapsed) === 1, card_live: Number(row.card_live) === 1,
+      };
+      // Only the re-pass-inexplicable survivors speak: the reapable shape
+      // (all conjuncts true) that survived its own pass, and the ghost claim
+      // whose state row is gone while the fence still reads the binding.
+      const reapable = flags.phase_ok && flags.generation_ok && flags.attempt_ok
+        && flags.writers_ok && flags.lease_lapsed && !flags.card_live;
+      if (!noState && !reapable) continue;
+      const last = this.startClaimCensusAt.get(task_id) ?? 0;
+      if (now - last < START_CLAIM_CENSUS_MS) continue;
+      this.startClaimCensusAt.set(task_id, now);
+      this.audit("system:executor", "start_claim_census", task_id, {
+        reason: noState ? "no_execution_state" : "survived_reap_predicate",
+        no_state: noState, ...flags, build_commit: commit, observed_at: now,
+      });
     }
   }
 
