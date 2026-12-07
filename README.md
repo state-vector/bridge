@@ -1168,8 +1168,9 @@ removing or changing the scope does not restore legacy write access.
   `blocked` on a typed wait the board itself proves satisfied joins the same
   sweep only in the exact safely-parked shape (GH #479): a stopped writer with
   process-group-empty proof left unresolved external operations, the
-  `unknown_operations` admission hold is the one fence a receipt can settle,
-  and the same native predicate is re-checked at classification and write
+  unresolved-operation holds (`unknown_operations`, or `unreconciled_terminal`
+  past the decay windows — BR#26205) are the fences a receipt can settle, and
+  the same native predicate is re-checked at classification and write
   time. The assigned diagnostic records the original operation's conclusive
   evidence by receipt — the card stays parked until its ordinary continuation
   consumes the wait exactly once. A live train slot, an owner, an open bound
@@ -5262,13 +5263,15 @@ but one prepared operation still fenced both exits — the blocked→todo releas
 refuses the unresolved operation and the settle path refused the parked status —
 the lifecycle deadlocked (witness BR#17145). The receipt-only `reconcile_operation`
 settle now also admits an unowned card parked `blocked` on a typed wait the hub's
-own board state proves satisfied (`br_done`, `br_answered`, `ask`, `time`), with
-no fresh launch in flight. Every other gate is unchanged: the assigned-diagnostic
-or interactive-credential authorization, stable-command replay, the byte-exact
-input revision, conclusive receipts, and the ledger-only write. The settle never
-releases the wait and never touches the typed event — the ordinary proxy path
-consumes the satisfied wait exactly once afterward, returning the card to the
-pool for a fresh attempt.
+own board state proves satisfied (`br_done`, `br_answered`, `ask`, `time`), or
+parked on the churn guard's own `recovery_required` typed wait (BR#26205 — a
+board-local hold with no external atom to satisfy, witness BR#24428's
+repeated-failure park), with no fresh launch in flight. Every other gate is
+unchanged: the assigned-diagnostic or interactive-credential authorization,
+stable-command replay, the byte-exact input revision, conclusive receipts, and
+the ledger-only write. The settle never releases the wait and never touches the
+typed event — the ordinary proxy path consumes the satisfied wait exactly once
+afterward, returning the card to the pool for a fresh attempt.
 
 Review clients with a cached connector schema may send the explicit captured `subject_revision` at the top level of `transition` alongside `review_result`. If both locations are supplied, they must agree. Bridge still requires that revision to match the duty’s captured subject and the current task submission; it never fills in a missing revision or accepts stale work. On an impl task re-entering `in_review`, a full 40-hex `subject_revision` also refreshes the submitted review legs: the bound `review_target` legs (and, through the spawn/reuse derivation, the fresh verify duty's `review_offer`) are pinned to the submitted head, so a PR rebased after its first review round is reviewed — and can be accepted — at the head that was actually submitted (BR#20312). Precedence: a server-side train target wins untouched; a submission note that binds its own `head` stamp wins; the pin replaces only a binding that neither transport carried a head for. Re-entries without a `subject_revision` keep the existing binding unchanged.
 

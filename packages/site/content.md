@@ -325,7 +325,9 @@ task. An unowned card parked on a typed wait the board proves satisfied also
 goes to diagnosis when its stopped writer left unresolved external operations
 (GH #479): the assigned diagnostic settles the original operation by receipt,
 the card stays parked, and its ordinary continuation consumes the wait — live
-train slots, owners and bound asks keep their own exits. Task-completion waits
+train slots, owners and bound asks keep their own exits. A churn-guard park
+(recovery_required) settles the same way (BR#26205); the hold survives the
+settle and only its ordinary recovery continuation replaces the wait. Task-completion waits
 reject missing or impossible targets and known
 cycles; Bridge reassesses a prerequisite that later becomes impossible.
 Provider recovery requires a witnessed request on the route the next attempt will use.
@@ -1526,6 +1528,9 @@ wait (GH #478): the hub's own board state proves the wait satisfied
 (`br_done`/`br_answered`/`ask`/`time`), the writer's stopped proof
 (`process_group_empty`) stands, and the settle records the conclusive outcome
 without releasing the wait — the ordinary continuation consumes it exactly once.
+The churn guard's own `recovery_required` park settles the same way
+(BR#26205): the hold is board-local, the settle stays ledger-only, and only
+the wait-repair sweep ever replaces the wait itself.
 
 The ACP turn boundary is typed evidence, not prose (GH#481): a managed session
 closes the moment its turn ends, so a background shell job left running at
