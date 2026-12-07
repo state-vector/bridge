@@ -5091,7 +5091,13 @@ export class KnowledgeHub {
    *  is on record with no fresh launch in flight. Every other gate is
    *  unchanged (narrow authorization, stable-command replay, byte-exact
    *  input revision, conclusive receipts, ledger-only write); the ordinary
-   *  proxy path consumes the satisfied wait afterward. */
+   *  proxy path consumes the satisfied wait afterward.
+   *  BR#26205 — a churn-guard park is board-local too: recovery_required
+   *  (repeated_failure) is the hub's own typed hold with no external atom to
+   *  satisfy, so the same safely-parked shape settles there as well. The
+   *  settle stays ledger-only and never consumes the hold — the wait-repair
+   *  sweep (wait_replaced → a recovery duty) owns that exit exactly as
+   *  before, so the recovery_required park survives settlement untouched. */
   private reconcilableBlockedWait(id: string, row: { status: string; owner: string }, meta: any, current: ExecutionState, now: number): boolean {
     if (row.status !== "blocked" || row.owner) return false;
     const attempt = current.attempt, terminal = current.terminal;
@@ -5111,8 +5117,25 @@ export class KnowledgeHub {
         return !!target && ["done", "superseded"].includes(String(target.status));
       }
       case "time": return now >= aw.until_ts;
+      case "recovery_required": return true;
       default: return false; // external-atom waits: their own probe/verify paths own the release
     }
+  }
+
+  /** BR#26205 — the diagnosis sweep's parked arm: which parked holds does a
+   *  receipt actually settle? The unresolved-operation holds —
+   *  unknown_operations (fresh fence) and unreconciled_terminal (BR#24916's
+   *  past-decay gap, the hold BR#24428 actually carries) — are exactly the
+   *  fences a reconcile_operation receipt settles; the accepted diagnosis
+   *  stamp consumes the rest (attemptDiagnosisCoversAttempt). retry_budget is
+   *  deliberately NOT admitted: past the 6h quiet window it releases by
+   *  itself, and within it unknown_operations preempts whenever an operation
+   *  is pending, so a parked retry_budget card has nothing a receipt
+   *  settles. Both admissions stay in the exact safely-parked shape
+   *  (reconcilableBlockedWait) and never move the card. */
+  private receiptSettleableParked(hold: string, meta: any, id: string, row: { status: string; owner: string }, state: ExecutionState): boolean {
+    if (hold !== "unknown_operations" && hold !== "unreconciled_terminal") return false;
+    return this.reconcilableBlockedWait(id, row, meta, state, Date.now());
   }
 
   /** BR#23275 — the runtime stop-the-line for vocabulary drift: a held
@@ -10649,7 +10672,7 @@ export class KnowledgeHub {
             AND EXISTS (SELECT 1 FROM artefact_versions v
               WHERE v.artefact_id=? AND v.actor='system:recovery' AND v.action='execution_diagnosis_scheduled'
                 AND json_extract(v.data,'$.generation')=? AND json_extract(v.data,'$.attempt_id')=?
-                AND json_extract(v.data,'$.hold')='unknown_operations' AND json_extract(v.data,'$.duty')=a.id)
+                AND json_extract(v.data,'$.hold') IN ('unknown_operations','unreconciled_terminal') AND json_extract(v.data,'$.duty')=a.id)
             AND EXISTS (SELECT 1 FROM artefact_versions v
               WHERE v.artefact_id=? AND v.actor='system:recovery' AND v.action='recovery_scheduled'
                 AND json_extract(v.data,'$.reason')='execution_environment' AND json_extract(v.data,'$.duty')=a.id)`,
@@ -24411,8 +24434,7 @@ export class KnowledgeHub {
         // exact reconcilableBlockedWait shape and only for the receipt-
         // settleable hold; every other parked fault keeps its own owner.
         const parked = String(row.subject_status) === "blocked";
-        if (parked && (hold !== "unknown_operations"
-          || !this.reconcilableBlockedWait(id, { status: "blocked", owner: String(row.subject_owner ?? "") }, meta, state, Date.now()))) continue;
+        if (parked && !this.receiptSettleableParked(hold, meta, id, { status: "blocked", owner: String(row.subject_owner ?? "") }, state)) continue;
         // BR#23275 — writer_not_quiescent enters ONLY through the provably-
         // dead-writer gate: lease AND action deadline lapsed past the grace
         // bound with no session signal in that window. A live writer keeps
@@ -24512,8 +24534,7 @@ export class KnowledgeHub {
           || String(claimedMeta.work_revision ?? "legacy") !== revision
           || (priorDutyLive && priorStamp.generation === state.generation && priorStamp.hold === hold
             && priorStamp.duty !== duty)
-          || (parked && (hold !== "unknown_operations"
-            || !this.reconcilableBlockedWait(id, { status: String(claimed.status), owner: String(claimed.owner) }, claimedMeta, fresh, Date.now())))) continue;
+          || (parked && !this.receiptSettleableParked(hold, claimedMeta, id, { status: String(claimed.status), owner: String(claimed.owner) }, fresh))) continue;
         const diagnosis = { generation: state.generation, hold, duty };
         // Write-time classification (GH #479): the same native predicate
         // re-decides in this synchronous window — no awaits remain before

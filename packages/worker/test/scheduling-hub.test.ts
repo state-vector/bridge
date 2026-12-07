@@ -292,6 +292,10 @@ beforeEach(async () => {
             const state = row ? JSON.parse(row.state) : { policy_version: 1, revision: 0, generation: 0, attempt: null, requirements: {}, messages: [], operations: [] };
             state.budget_exhaustions = 3;
             state.budget_exhausted_at = now - age_ms;
+            // BR#26205 — aging the attempt clock too lets a stopped writer's
+            // park age past the unknown-operations decay window, so a test
+            // can reach the retry_budget hold shape without a fake clock.
+            if (state.attempt) state.attempt.began_at = now - age_ms;
             this.state.storage.sql.exec("INSERT INTO execution_state (task_id, state, worker_token_id) VALUES (?, ?, '') ON CONFLICT(task_id) DO UPDATE SET state=excluded.state", id, JSON.stringify(state));
             stamped++;
           }
@@ -310,7 +314,12 @@ beforeEach(async () => {
           const meta = JSON.parse(String(row.meta ?? "{}"));
           delete meta.session;
           meta.blocked = { reason: "fixture park", unblock_condition: "fixture park", await_event, ts: Date.now() };
+          // BR#26205 — a real lifecycle write releases the writer's durable
+          // claim and reservation on every verdict (the transition door's own
+          // cleanup); the fixture models the same board shape.
           this.state.storage.sql.exec("UPDATE artefacts SET status='blocked',owner=?,meta=? WHERE id=?", owner, JSON.stringify(meta), id);
+          this.state.storage.sql.exec("DELETE FROM executor_start_claims WHERE task_id=?", id);
+          this.state.storage.sql.exec("DELETE FROM dispatch_reservations WHERE task_id=?", id);
           return Response.json({ ok: true });
         }
         // BR#6992/BR#22567 — the in_review mirror of the park fixtures: the
@@ -1455,6 +1464,81 @@ describe("eligibility-first scheduling on real SQLite", () => {
     expect(reArmed.duty).toBeTruthy();
     expect(reArmed.duty).not.toBe(idleStamp.duty); // legitimate recovery continues
     expect((await post("get", { id: idle })).status).toBe("blocked");
+  });
+  it("settles a churn-guard park's prepared op by receipt only and leaves the recovery hold intact (BR#26205)", async () => {
+    const project = "churn-guard-reconcile", g = await gateway(project, 5);
+    const fence = { generation: 1, attempt_id: "parked-writer" };
+    const writerCycle = async (gw: typeof g, subject: string, operation_id: string) => {
+      const claim = await reserve(gw);
+      if (claim.kind !== "reserved" || claim.task_id !== subject) throw new Error("expected reservation: " + JSON.stringify(claim));
+      await gw.cmd({ kind: "begin", attempt_id: fence.attempt_id, worker: gw.auth.agent, action_budget_ms: 60_000 }, `begin-${subject}`, subject, claim.session);
+      await gw.cmd({ kind: "prepare", ...fence, operation_id, input_revision: "old-head", action: "Dispatch the gated dry-run", budget_ms: 60_000 }, `prepare-${subject}`, subject, claim.session);
+      const terminal = { ...fence, writers: "process_group_empty", outcome: { kind: "completed", exit_code: 0, stdout_tail: "parked on the deploy atom", stderr_tail: "" } };
+      await gw.cmd({ kind: "stopped", ...terminal }, `stopped-${subject}`, subject, claim.session);
+      await gw.cmd({ kind: "finalize", ...terminal }, `finalize-${subject}`, subject, claim.session);
+      expect(await post("fixture/watchdog-release", { id: subject })).toEqual({ ok: true });
+    };
+    // The churn guard's park is a hub-typed wait — seed it exactly as
+    // BR#24428 carries it (the API gate forbids agent-authored
+    // recovery_required parks, so the fixture models the watchdog's write).
+    const guardPark = (id: string) => post("fixture/park-blocked", { id,
+      await_event: { event: "recovery_required", cause: "repeated_failure" } });
+
+    // The BR#24428 witness shapes: an unowned card parked on the churn
+    // guard's recovery_required typed wait, held by a safely stopped writer
+    // with one prepared operation — the shape every pre-BR#26205 exit
+    // refused. The fresh-writer variant carries unknown_operations; the
+    // aged variant (past both the 48h operations window and the 6h budget
+    // quiet window) carries unreconciled_terminal — BR#24916's hold, the
+    // one BR#24428 actually carries.
+    const id = await task(project);
+    await writerCycle(g, id, "publish");
+    expect(await guardPark(id)).toEqual({ ok: true });
+    const aged = await task(project);
+    await writerCycle(g, aged, "publish-aged");
+    expect(await post("fixture/budget-pile", { ids: [aged], age_ms: 49 * 3600_000 })).toEqual({ ok: true, stamped: 1 });
+    expect(await guardPark(aged)).toEqual({ ok: true });
+
+    expect(await post("fixture/attempt-diagnosis", {})).toEqual({ ok: true });
+    const witness = await post("get", { id });
+    expect(witness.status).toBe("blocked"); // the status stays parked
+    const scheduled = witness.meta.execution_diagnosis;
+    expect(scheduled).toMatchObject({ generation: 1, hold: "unknown_operations" });
+    const scheduledAged = (await post("get", { id: aged })).meta.execution_diagnosis;
+    expect(scheduledAged).toMatchObject({ generation: 1, hold: "unreconciled_terminal" });
+    expect((await post("get", { id: scheduled.duty })).meta.machine_duty).toMatchObject({ subject: id, reason: "execution_environment" });
+    expect((await post("get", { id: scheduledAged.duty })).meta.machine_duty).toMatchObject({ subject: aged, reason: "execution_environment" });
+    // Dedup: a second pass reuses the same duties, keeps the parks.
+    await post("fixture/attempt-diagnosis", {});
+    expect((await post("get", { id })).meta.execution_diagnosis).toEqual(scheduled);
+    expect((await post("get", { id: aged })).meta.execution_diagnosis).toEqual(scheduledAged);
+
+    // The assigned diagnostic settles the exact prepared entry as failed; the
+    // churn-guard hold survives untouched — only the wait-repair sweep may
+    // replace it (wait_replaced → a recovery duty), never the settle.
+    const settleAssigned = async (command_id: string) => {
+      const diagnostic = await reserve(g);
+      if (diagnostic.kind !== "reserved") throw new Error("expected the diagnostic: " + JSON.stringify(diagnostic));
+      const duty = await post("get", { id: diagnostic.task_id });
+      const subject = String(duty.meta.machine_duty.subject);
+      await g.cmd({ kind: "begin", attempt_id: `diag-${command_id}`, worker: g.auth.agent, action_budget_ms: 60_000 },
+        `begin-${command_id}`, diagnostic.task_id, diagnostic.session);
+      const receipt = { kind: "reconcile_operation", ...fence, operation_id: subject === id ? "publish" : "publish-aged",
+        input_revision: "old-head", outcome: "failed",
+        receipts: ["Actions history: only unrelated BR-25926 runs; both SFN names ExecutionDoesNotExist"] };
+      const settled = await post("execution", { ...g.worker, id: subject, session: diagnostic.session, command_id, command: receipt,
+        execution_scope: { id: diagnostic.task_id, generation: 1, attempt_id: `diag-${command_id}` } });
+      expect(settled.error).toBeUndefined();
+      expect(settled.operations).toHaveLength(1);
+      expect(settled.operations[0]).toMatchObject({ id: receipt.operation_id, state: "failed", receipts: [receipt.receipts[0]] });
+      expect(await post("execution", { ...g.worker, id: subject, session: diagnostic.session, command_id, command: receipt,
+        execution_scope: { id: diagnostic.task_id, generation: 1, attempt_id: `diag-${command_id}` } })).toEqual(settled); // stable replay
+      const parked = await post("get", { id: subject });
+      expect(parked.status).toBe("blocked"); // the recovery hold survives the settle
+      expect(parked.meta.blocked.await_event).toEqual({ event: "recovery_required", cause: "repeated_failure" });
+    };
+    await settleAssigned("confirmed");
+    await settleAssigned("confirmed-aged");
   });
   it("recovers a stranded diagnosis after the old cooldown without retrying the unchanged work", async () => {
     const project = "aged-diagnosis", g = await gateway(project);
