@@ -9517,12 +9517,18 @@ export class KnowledgeHub {
         attempt_ok: Number(row.attempt_ok) === 1, writers_ok: Number(row.writers_ok) === 1,
         lease_lapsed: Number(row.lease_lapsed) === 1, card_live: Number(row.card_live) === 1,
       };
-      // Only the re-pass-inexplicable survivors speak: the reapable shape
-      // (all conjuncts true) that survived its own pass, and the ghost claim
-      // whose state row is gone while the fence still reads the binding.
-      const reapable = flags.phase_ok && flags.generation_ok && flags.attempt_ok
-        && flags.writers_ok && flags.lease_lapsed && !flags.card_live;
-      if (!noState && !reapable) continue;
+      // Only the re-pass-inexplicable survivors speak: any DEAD-WRITER shape
+      // the durable record proves (quiesced + process_group_empty + lease
+      // lapsed + card not mid-dispatch) that the re-pass cannot clear —
+      // either the reapable shape that survived its own pass (serving-code
+      // drift), or an identity drift on the terminal/generation conjuncts —
+      // and the ghost claim whose state row is gone while the fence still
+      // reads the binding. Gating on the full reapable conjunction instead
+      // (BR#26242 test-1 finding) would silence the drift survivor, the
+      // exact zero-ledger-trace fence this receipt exists to name.
+      const dead_writer = flags.phase_ok && flags.writers_ok
+        && flags.lease_lapsed && !flags.card_live;
+      if (!noState && !dead_writer) continue;
       const last = this.startClaimCensusAt.get(task_id) ?? 0;
       if (now - last < START_CLAIM_CENSUS_MS) continue;
       this.startClaimCensusAt.set(task_id, now);
