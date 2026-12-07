@@ -423,6 +423,12 @@ const LIFECYCLE_GATE_STRIKES = 3;
  *  and self-reverting — a card edit, registration or supersession re-derives
  *  eligibility instantly via status_ts. */
 const LIFECYCLE_GATE_PARK_MS = 6 * 60 * 60_000;
+/** BR#26242 — the orphaned start-claim reap grace. An executor_start_claim whose
+ *  durable attempt is quiesced with an identity-matched process_group_empty
+ *  terminal is dead (the environment itself proved the writer stopped); the
+ *  attempt lease must ALSO be lapsed this long before the sweep reaps the
+ *  binding, so a freshly parked card is never touched mid-write. */
+const START_CLAIM_REAP_GRACE_MS = 30 * 60_000;
 /** BR#5377 F1: the human-actor test for the verdict-apply note (mirrors
  *  machine.ts HUMAN_ACTOR — prose attribution, not legality: the gate itself
  *  stays in machine.ts). Distinguishes "accepted by human" (a panel ratify of
@@ -1079,6 +1085,7 @@ export class KnowledgeHub {
     await this.maintenanceCheckpoint(trace, "task.maintenance");
     const now0 = Date.now();
     this.reconcileDispatchReservations(now0);
+    this.reconcileOrphanedStartClaims(now0);
     await this.maintenanceCheckpoint(trace, "task.maintenance");
     this.reconcileSchedulingHealth(now0);
     // Readiness owns startup waits, not the task churn/timer machinery.
@@ -9415,6 +9422,48 @@ export class KnowledgeHub {
         this.state.storage.sql.exec(`DELETE FROM dispatch_reservations WHERE task_id=?`, id);
         this.version(id, "system:scheduler", "transition", "in_progress → todo — pre-launch reservation expired; retained host preserved, no execution retry consumed", {});
       });
+    }
+  }
+
+  /** BR#26242 — post-begin orphaned start claims. The claim→gateway binding is
+   *  inserted on a gateway todo→in_progress claim and released by the central
+   *  write or the runner's own stop paths (start failure, coordination park,
+   *  finalize-era writes); a writer that stops through the ENVIRONMENT
+   *  (terminal writers process_group_empty) without reaching any of those
+   *  deletes leaves the row behind forever. One orphaned row then fences every
+   *  board-local exit at once — reconcilableBlockedWait, the blocked
+   *  auto-resume predicate and the unblock liveExecutor classifier all read it
+   *  as "a live dispatch exists" — so a quiesced-terminal task can never be
+   *  diagnosed (scheduleAttemptDiagnosis's parked arm silently skips it BEFORE
+   *  any guard stamp, so not even a silence_hold names the fence) nor
+   *  machine-resumed: the BR#24428 class, held days past every decay window
+   *  with a receipt-settleable operation nothing may settle. Reap only when
+   *  the durable record proves the writer is gone: the CURRENT attempt is
+   *  quiesced, its terminal matches it exactly and records
+   *  process_group_empty, the lease lapsed past the grace bound, and the card
+   *  is NOT mid-dispatch — a fresh todo→in_progress claim writes its row
+   *  before begin flips the attempt to running, so an in_progress card keeps
+   *  its claim. The park itself is untouched: this deletes only the dead
+   *  binding, and every consumer re-derives from ledger state on its next
+   *  pass (the diagnosis sweep runs later in the same alarm tick). */
+  private reconcileOrphanedStartClaims(now = Date.now()): void {
+    const orphans = this.state.storage.sql.exec(`
+      SELECT c.task_id, c.token_id,
+        json_extract(e.state,'$.attempt.generation') AS generation,
+        json_extract(e.state,'$.attempt.attempt_id') AS attempt_id
+      FROM executor_start_claims c
+      JOIN execution_state e ON e.task_id = c.task_id
+      JOIN artefacts a ON a.id = c.task_id AND a.type = 'task' AND a.status != 'in_progress'
+      WHERE json_extract(e.state,'$.attempt.phase') = 'quiesced'
+        AND json_extract(e.state,'$.terminal.generation') = json_extract(e.state,'$.attempt.generation')
+        AND json_extract(e.state,'$.terminal.attempt_id') = json_extract(e.state,'$.attempt.attempt_id')
+        AND json_extract(e.state,'$.terminal.writers') = 'process_group_empty'
+        AND CAST(json_extract(e.state,'$.attempt.lease_until') AS INTEGER) < ?
+      LIMIT 200`, now - START_CLAIM_REAP_GRACE_MS).toArray();
+    for (const orphan of orphans) {
+      this.state.storage.sql.exec(`DELETE FROM executor_start_claims WHERE task_id = ?`, String(orphan.task_id));
+      this.audit("system:executor", "start_claim_reaped", String(orphan.task_id),
+        { generation: Number(orphan.generation), attempt_id: String(orphan.attempt_id), token_id: String(orphan.token_id) });
     }
   }
 
