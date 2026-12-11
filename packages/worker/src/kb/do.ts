@@ -18779,7 +18779,16 @@ export class KnowledgeHub {
           const meta = JSON.parse(existing.meta ?? "{}");
           meta.lane = {
             ...meta.lane,
-            ...(cfg.required_workflows !== undefined ? { required_workflows: next.required_workflows } : {}),
+            ...(cfg.required_workflows !== undefined ? {
+              required_workflows: next.required_workflows,
+              // BR#27348: a name that leaves the gate set leaves the phantom
+              // stamp with it — the stamp was append-only, so a retired job
+              // (e.g. `post-deploy / DNS chain (front doors)`) read as a live
+              // required check forever and misled every later diagnosis.
+              ...(Array.isArray(meta.lane?.phantom_required)
+                ? { phantom_required: (meta.lane.phantom_required as unknown[]).map(String).filter((name) => next.required_workflows.includes(name)) }
+                : {}),
+            } : {}),
             ...(cfg.ci_typical_minutes != null ? { ci_typical_minutes: next.ci_typical_minutes } : {}),
             ...(cfg.burst_max != null ? { burst_max: next.burst_max } : {}),
             // a real config lands — the override stamp (if any) has done its job
@@ -19192,8 +19201,9 @@ export class KnowledgeHub {
       throw new Error("train lease holder must match the authenticated actor");
     }
     const holder = actor;
-    // A new lane gets the acquire's configured workflows. Existing lane
-    // configuration changes only inside the authenticated lease mutation.
+    // A new lane gets the acquire's configured workflows. An existing lane's
+    // gate set changes only through `train_lane` (BR#27348) — an acquire's
+    // carried list seeds an unconfigured lane and is otherwise compared.
     const carriedWf = Array.isArray(body.required_workflows) ? body.required_workflows.map(String).filter(Boolean) : [];
     const config = action === "acquire" && !this.laneRow(laneKey(repo, base)) && carriedWf.length
       ? { required_workflows: carriedWf } : undefined;
@@ -19282,8 +19292,25 @@ export class KnowledgeHub {
     // config, never hardcoded); release clears the stop when the line is green again.
     // BR#4691: only a NON-EMPTY carried list writes — an executor carrying a
     // stale empty view must never wipe a live lane's configured gate set.
+    // BR#27348: an EXISTING lane's gate set has ONE writer — `train_lane`
+    // (guarded, audited, card body re-rendered). The carried list seeds a lane
+    // that has no gate set yet and is otherwise compared, never applied: on
+    // 2026-12-09 an acquire carrying `["deploy-dev.yml"]` (a workflow FILE —
+    // check runs are matched by job NAME) silently replaced a live lane's five
+    // configured checks, the base read "none matched required set" for 62h and
+    // 10 verified PRs starved on a green, deployed main.
     if (action === "acquire" && (carriedWf.length || body.ci_typical_minutes != null || body.burst_max != null)) {
-      meta.lane = { ...meta.lane, ...(carriedWf.length ? { required_workflows: carriedWf } : {}), ...(body.ci_typical_minutes != null ? { ci_typical_minutes: Number(body.ci_typical_minutes) } : {}), ...(body.burst_max != null ? { burst_max: parseBurstMax(body.burst_max) } : {}) };
+      const configured = Array.isArray(meta.lane?.required_workflows) ? meta.lane.required_workflows.map(String).filter(Boolean) : [];
+      const seedsGateSet = carriedWf.length > 0 && configured.length === 0;
+      if (carriedWf.length > 0 && !seedsGateSet && JSON.stringify(carriedWf) !== JSON.stringify(configured)) {
+        this.audit(actor, "train:lease_config_divergence", lane.id, {
+          lane: laneKey(repo, base),
+          carried: carriedWf,
+          configured,
+          note: "acquire carried a different required set — the lane's configured gate set was KEPT (config changes go through train_lane, BR#27348)",
+        });
+      }
+      meta.lane = { ...meta.lane, ...(seedsGateSet ? { required_workflows: carriedWf } : {}), ...(body.ci_typical_minutes != null ? { ci_typical_minutes: Number(body.ci_typical_minutes) } : {}), ...(body.burst_max != null ? { burst_max: parseBurstMax(body.burst_max) } : {}) };
       meta.lane.key = laneKey(repo, base);
     }
     // BR#4691: the empty-config override is stamped ON the lane card — typed,

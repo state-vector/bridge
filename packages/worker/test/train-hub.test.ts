@@ -3734,6 +3734,54 @@ describe("BR#5061 lane revival (real bundled worker)", () => {
     expect((await kbJson("/get", { id: card })).body.status).toBe("done");
   });
 
+  it("BR#27348: an acquire never rewrites an existing lane's gate set — the carried list seeds an unconfigured lane only", async () => {
+    const repo = "state-vector/lane-config-single-writer";
+    const made = await kbJson("/train.lane", { repo, spec: { required_workflows: ["deploy / Deploy to dev", "post-deploy / Post-Deploy Smoke"] } });
+    expect(made.body.error ?? "").toBe("");
+    // the 2026-12-09 shape: an executor acquires carrying a workflow FILE name
+    // (check runs are matched by job NAME — it can never match, and the base
+    // read starved the lane for 62h once it replaced the configured set)
+    const held = await acquire(repo, "executor-with-stale-view", { required_workflows: ["deploy-dev.yml"] });
+    expect(held.body.error ?? "").toBe("");
+    expect((await laneSnap(repo)).required_workflows).toEqual(["deploy / Deploy to dev", "post-deploy / Post-Deploy Smoke"]);
+    await kbJson("/train.lease", { repo, base: "main", action: "release", actor: "executor-with-stale-view" });
+    // an identical carry stays a no-op
+    const same = await acquire(repo, "executor-with-current-view", { required_workflows: ["deploy / Deploy to dev", "post-deploy / Post-Deploy Smoke"] });
+    expect(same.body.error ?? "").toBe("");
+    expect((await laneSnap(repo)).required_workflows).toEqual(["deploy / Deploy to dev", "post-deploy / Post-Deploy Smoke"]);
+    await kbJson("/train.lease", { repo, base: "main", action: "release", actor: "executor-with-current-view" });
+    // a lane with no gate set yet still takes it from the acquire
+    const seededRepo = "state-vector/lane-config-seed-27348";
+    const seeded = await acquire(seededRepo, "first-executor", { required_workflows: ["deploy-dev.yml"] });
+    expect(seeded.body.error ?? "").toBe("");
+    expect((await laneSnap(seededRepo)).required_workflows).toEqual(["deploy-dev.yml"]);
+  });
+
+  it("BR#27348: a name that leaves the gate set leaves the phantom stamp with it — train_lane prunes retired names", async () => {
+    const sink = await kbJson("/create", { type: "task", title: "ALARM SINK drill — phantom prune", session: "" });
+    await kbJson("/admin.settings_set", { settings: { train_alarm_sink_id: String(sink.body.id) } });
+    const repo = "state-vector/lane-phantom-prune";
+    await acquire(repo, "gw-pp", { required_workflows: ["Test", "main-green gate"], ci_typical_minutes: 10 });
+    const HEAD = "c".repeat(40);
+    const card = await queueViaAccept({ repo, pr: 273481, head: HEAD, title: "IMPL: phantom prune drill" });
+    const M = "d".repeat(40);
+    await kbJson("/train.event", {
+      repo, base: "main", kind: "merged", actor: "gw-pp",
+      pr: 273481, merge_sha: M, head_sha: HEAD, task_id: card,
+      merged_at: Date.now() - 5 * 60_000,
+    });
+    const ci = await kbJson("/train.ci", { repo, base: "main", actor: "gw-pp", sha: M, checks: [check(1, "Test", "success")] });
+    expect(ci.body.decided).toBe("landed_phantom_required");
+    const liveCard = (await laneSnap(repo)).card;
+    expect((await kbJson("/get", { id: liveCard })).body.meta.lane.phantom_required).toEqual(["main-green gate"]);
+    await kbJson("/train.lease", { repo, base: "main", action: "release", actor: "gw-pp" });
+    // the operator retires the name from the gate set
+    const retired = await kbJson("/train.lane", { repo, spec: { required_workflows: ["Test"] } });
+    expect(retired.body.error ?? "").toBe("");
+    expect((await laneSnap(repo)).required_workflows).toEqual(["Test"]);
+    expect((await kbJson("/get", { id: liveCard })).body.meta.lane.phantom_required).toEqual([]);
+  });
+
   it("BR#5829: the phantom carve-out fires at the settle DWELL, not the bound — and the stamp makes the next settle green outright", async () => {
     const sink = await kbJson("/create", { type: "task", title: "ALARM SINK drill — phantom dwell", session: "" });
     await kbJson("/admin.settings_set", { settings: { train_alarm_sink_id: String(sink.body.id) } });

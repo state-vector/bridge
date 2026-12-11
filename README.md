@@ -3290,6 +3290,26 @@ reconcile deploy coverage as a closed 6-state machine (`DeployCoverageState`:
   push-to-main pipeline is `dev-build`) at most **once per SHA**, persisted
   both in executor memory and hub-side (`lane.deploy_dispatched`) and audited
   as `train:deploy_dispatched`.
+- **A2. The covering deploy run is found outside the exact-tip window
+  (BR#27348)**: the exact-tip read is ONE newest-first page (100 runs). A tip
+  that stops receiving merges keeps collecting scheduled workflow runs, and
+  once more than 100 sit on top of the deploy run it leaves that page — the
+  executor then read a green, deployed `main` as `uncovered` (live:
+  `superpositional@main`, 2026-12-09..11 — 62h held, 10 cars, three successful
+  deploys at the tip invisible to the executor). Whenever the window holds no
+  deploy run for the exact tip, the executor now recovers it with three
+  bounded reads — the lane's deploy workflow by file
+  (`actions/workflows/<file>/runs?branch=<base>`), then `event=push` and
+  `event=workflow_dispatch` on the tip — so a fresh tip never pays for it.
+- **A3. A dispatch record expires (BR#27348)**: the once-per-SHA record binds
+  only while it is fresh — 3 hours (`DEPLOY_REDISPATCH_AFTER_MS`), judged on
+  the newest of the hub's `lane.deploy_dispatched` stamp and the executor's
+  own. In the same episode the auto-dispatched run succeeded 38 minutes later,
+  aged out of the window under A2's pile, and the guard then forbade the
+  re-dispatch that would have produced the covering proof: the lane waited
+  forever on a deployment that had already finished. An expired record frees
+  the tip for one fresh dispatch per window, and only while it still reads
+  uncovered.
 - **B. Deploy-coverage predicate & lane vocabulary**: `queue_facts.base_state`
   stamps `tip_sha`, `tip_age_secs`, `covered_by` (the SHA of the newest
   decisive green deploy), `coverage_age_secs`, and `deploy_coverage`. The lane
@@ -4531,7 +4551,7 @@ fail-closed at apply time) · `train.history` (the
 "train_alarm_sink_id": "BR#3124"   // stop-the-line asks land here (default BR#3124)
 ```
 
-`required_workflows` names the checks that must be green to land (the same checks the
+`required_workflows` names the checks that must be green to land (job names — never a workflow file such as `deploy-dev.yml`, which no check run can ever match; an **existing** lane's gate set changes only through `train_lane`, BR#27348: a lease acquire's carried list seeds a lane that has none and is otherwise compared with a loud `train:lease_config_divergence` audit, never applied — on 2026-12-09 an acquire carrying `["deploy-dev.yml"]` silently replaced a live lane's five configured checks and starved it for 62h — and a name that leaves the gate set leaves the `phantom_required` stamp with it, so a retired job never reads as a live required check) (the same checks the
 required-checks ruleset enforces); `ci_typical_minutes` paces the fail-closed CI bound
 (unknown past 3× typical classifies red — the train never waits forever). Lane identity
 is `repo@base`, so one repo can run several lanes (e.g. `main` and a release branch).

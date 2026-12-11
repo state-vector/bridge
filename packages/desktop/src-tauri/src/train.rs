@@ -39,7 +39,7 @@
 
 use crate::train_gate::{
     carry_chain_tip, classify_base_check_runs, decide_train_gate, drain_burst_decision, format_deploy_coverage_summary,
-    is_deploy_workflow_run, is_root_fix_card, latest_red_deploy_health_runs, normalize_gh_mergeable,
+    infer_deploy_workflow, is_deploy_workflow_run, is_root_fix_card, latest_red_deploy_health_runs, normalize_gh_mergeable,
     normalize_gh_merge_state, parse_burst_max, parse_iso8601_epoch_ms, reconcile_base_verdict_with_deploy_coverage,
     reconcile_deploy_coverage, sole_required_workflow_file, train_leg_landed, train_leg_state, train_legs, workflow_path_matches,
     verdict_covers_head_leg, CheckVerdict, DeployCoverageState, DeployReconcilePlan, DeployWorkflowRun, DrainDecision,
@@ -63,6 +63,21 @@ const CARD_READ_BUDGET: Duration = Duration::from_secs(10);
 const FINAL_CARD_READ_BUDGET: Duration = Duration::from_secs(30);
 const CARD_FIRST_ATTEMPT: Duration = Duration::from_secs(4);
 const SCAN_MAX_ENTRIES: usize = 32;
+/// BR#27348: how long a once-per-tip deploy dispatch stays binding. The
+/// 2026-12-09..11 `superpositional@main` starvation (62h, 10 cars held on a
+/// green, deployed main): the auto-dispatched run succeeded 38 minutes later,
+/// aged out of the exact-tip window, and the once-per-sha guard then forbade
+/// the re-dispatch that would have produced the covering proof. A dispatch
+/// record older than this no longer binds, so an uncovered tip gets at most
+/// one fresh dispatch per window instead of waiting forever.
+const DEPLOY_REDISPATCH_AFTER_MS: u64 = 3 * 60 * 60 * 1000;
+
+/// BR#27348: does a recorded deploy dispatch still forbid a fresh one?
+/// Zero/unknown records never bind; a record ages out after
+/// `DEPLOY_REDISPATCH_AFTER_MS`.
+fn dispatch_still_binding(dispatched_at_ms: u64, now_ms_value: u64) -> bool {
+    dispatched_at_ms > 0 && now_ms_value.saturating_sub(dispatched_at_ms) < DEPLOY_REDISPATCH_AFTER_MS
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "phase", rename_all = "snake_case")]
@@ -881,7 +896,11 @@ impl Ctx {
 
     /// BR#6179: Read recent workflow runs on `base` (and on `tip_sha`) for
     /// level-based deploy coverage and redundant-queued-run detection.
-    fn workflow_runs(&self, repo: &str, base: &str, tip_sha: &str) -> Vec<DeployWorkflowRun> {
+    /// BR#27348: when that window holds no deploy run for the exact tip, the
+    /// covering deployment is recovered from outside it — a frozen tip keeps
+    /// collecting scheduled runs, and past 100 of them the deploy run leaves
+    /// the newest-first page while the lane still needs its proof.
+    fn workflow_runs(&self, repo: &str, base: &str, tip_sha: &str, required: &[String]) -> Vec<DeployWorkflowRun> {
         let mut combined: Vec<DeployWorkflowRun> = Vec::new();
         if let Ok(Value::Array(branch_runs)) = self.gh_json(&[
             "api",
@@ -899,8 +918,58 @@ impl Ctx {
             if let Some(sha_runs) = self.workflow_runs_for_sha(repo, tip_sha) {
                 merge_exact_workflow_runs(&mut combined, sha_runs);
             }
+            if !tip_has_deploy_run(&combined, tip_sha, required) {
+                self.recover_tip_workflow_runs(repo, base, tip_sha, required, &mut combined);
+            }
         }
         combined
+    }
+
+    /// BR#27348: recover the exact tip's deploy runs from outside the
+    /// newest-100 window. Only reached when the window holds none, so a
+    /// healthy fresh tip never pays for it. Three bounded reads: the lane's
+    /// deploy workflow by file (whatever event started it), then the two
+    /// events a merge tip's deploy arrives on (a push, or a re-dispatch).
+    fn recover_tip_workflow_runs(
+        &self,
+        repo: &str,
+        base: &str,
+        tip_sha: &str,
+        required: &[String],
+        combined: &mut Vec<DeployWorkflowRun>,
+    ) {
+        const PROJECTION: &str =
+            "[.workflow_runs[] | {id, run_attempt, name, path, head_sha, event, status, conclusion, html_url}]";
+        let absorb = |runs: Value, combined: &mut Vec<DeployWorkflowRun>| {
+            if let Value::Array(runs) = runs {
+                merge_exact_workflow_runs(
+                    combined,
+                    parse_deploy_workflow_runs(&runs).into_iter().filter(|run| run.head_sha == tip_sha),
+                );
+            }
+        };
+        if let Some(file) = infer_deploy_workflow(required, combined) {
+            let runs = self.gh_json(&[
+                "api",
+                &format!("repos/{repo}/actions/workflows/{file}/runs?branch={base}&per_page=40"),
+                "--jq",
+                PROJECTION,
+            ]);
+            if let Ok(runs) = runs {
+                absorb(runs, combined);
+            }
+        }
+        for event in ["push", "workflow_dispatch"] {
+            let runs = self.gh_json(&[
+                "api",
+                &format!("repos/{repo}/actions/runs?head_sha={tip_sha}&event={event}&per_page=100"),
+                "--jq",
+                PROJECTION,
+            ]);
+            if let Ok(runs) = runs {
+                absorb(runs, combined);
+            }
+        }
     }
 
     fn pr_commit_rows(&self, repo: &str, n: i64) -> Vec<PrCommit> {
@@ -1403,6 +1472,12 @@ fn dispatch_check_retry(ctx: &mut Ctx, repo: &str, base: &str, task: &str, head:
         "receipt": match &result { Ok(_) => endpoint.clone(), Err(e) => e.clone() },
     } }))?;
     result.map(|_| ())
+}
+
+/// BR#27348: does the observed run set already carry a deploy run for the
+/// exact tip? Drives the outside-window recovery in `workflow_runs`.
+fn tip_has_deploy_run(runs: &[DeployWorkflowRun], tip_sha: &str, required: &[String]) -> bool {
+    runs.iter().any(|run| run.head_sha == tip_sha && is_deploy_workflow_run(run, required))
 }
 
 fn merge_exact_workflow_runs(combined: &mut Vec<DeployWorkflowRun>, exact: impl IntoIterator<Item = DeployWorkflowRun>) {
@@ -2768,7 +2843,7 @@ fn read_deploy_plan(
     required: &[String],
     already_dispatched: Option<u64>,
 ) -> (DeployReconcilePlan, Vec<DeployWorkflowRun>) {
-    let mut wf_runs = ctx.workflow_runs(repo, base, tip_sha);
+    let mut wf_runs = ctx.workflow_runs(repo, base, tip_sha, required);
     // A cancelled run may still have applied the exact commit.
     attach_apply_proof(ctx, repo, tip_sha, required, &mut wf_runs, false);
     let plan = reconcile_deploy_coverage(
@@ -2811,10 +2886,18 @@ fn reconcile_base_deploy(
             .filter(|d| d.get("sha").and_then(|v| v.as_str()) == Some(tip_sha))
             .and_then(|d| d.get("at").and_then(|v| v.as_u64()))
     };
+    // BR#27348: the NEWEST record binds — the hub's stamp or this process's
+    // own dispatch — and only while it is fresh. An expired record no longer
+    // forbids a dispatch, so a tip whose dispatched run left the window is
+    // re-covered instead of waiting on a deployment that already finished.
     let already_dispatched = if manual_redispatch {
         None
     } else {
-        hub_dispatched_at.or_else(|| ctx.auto_deploy_dispatched_shas.get(&auto_key).copied())
+        hub_dispatched_at
+            .into_iter()
+            .chain(ctx.auto_deploy_dispatched_shas.get(&auto_key).copied())
+            .max()
+            .filter(|at| dispatch_still_binding(*at, now_ms()))
     };
     let (mut plan, mut wf_runs) = read_deploy_plan(
         ctx, repo, base, tip_sha, tip_age_secs, base_class, required, already_dispatched,
@@ -7981,6 +8064,84 @@ mod tests {
             sh_mock: None,
             last_lane_card: None,
         }
+    }
+
+    /// BR#27348 field shape (superpositional@main, 2026-12-09..11): the
+    /// exact-tip page is newest-first and holds only scheduled runs — the
+    /// covering deploy run sits ~300 runs further back, so coverage read
+    /// "uncovered" on a green, deployed tip and the lane starved for 62h.
+    #[test]
+    fn workflow_runs_recovers_the_tips_deploy_run_from_outside_the_newest_100_window_br27348() {
+        let mut ctx = test_ctx("http://hub.test");
+        let tip = "9165788c2e851797c8ea774c7f24a6f7ffc7e05b";
+        let required: Vec<String> = ["deploy / Deploy to dev", "post-deploy / Post-Deploy Smoke"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        ctx.sh_mock = Some(std::sync::Arc::new(move |_, args| {
+            let endpoint = args.iter().find(|a| a.starts_with("repos/")).copied().unwrap_or("").to_string();
+            let run = |id: i64, name: &str, path: &str, sha: &str, event: &str, conclusion: &str| {
+                json!({
+                    "id": id, "run_attempt": 1, "name": name, "path": path, "head_sha": sha, "event": event,
+                    "status": "completed", "conclusion": conclusion,
+                    "html_url": format!("https://github.com/o/r/actions/runs/{id}"),
+                })
+            };
+            if endpoint.contains("actions/runs?branch=main") {
+                return Some(Ok(json!([run(900, "Staging census (dev)", ".github/workflows/census.yml", "older", "schedule", "success")]).to_string()));
+            }
+            if endpoint.contains("actions/runs?head_sha=")
+                && !endpoint.contains("event=push")
+                && !endpoint.contains("event=workflow_dispatch")
+            {
+                // the newest-100 exact-tip page: scheduled filler only
+                return Some(Ok(json!([run(901, "Product surface canary (dev)", ".github/workflows/canary.yml", tip, "schedule", "success")]).to_string()));
+            }
+            if endpoint.contains("actions/workflows/deploy-dev.yml/runs") {
+                return Some(Ok(json!([run(48366882225, "Deploy Dev", ".github/workflows/deploy-dev.yml", tip, "workflow_dispatch", "success")]).to_string()));
+            }
+            Some(Ok("[]".into()))
+        }));
+        let runs = ctx.workflow_runs("o/r", "main", tip, &required);
+        let covering = runs
+            .iter()
+            .find(|r| r.head_sha == tip && is_deploy_workflow_run(r, &required))
+            .expect("the tip's deploy run is recovered from outside the window");
+        assert_eq!(covering.id, 48_366_882_225_i64);
+        assert_eq!(covering.conclusion.as_deref(), Some("success"));
+        assert!(tip_has_deploy_run(&runs, tip, &required));
+    }
+
+    #[test]
+    fn workflow_runs_do_not_pay_for_recovery_when_the_window_already_covers_the_tip_br27348() {
+        let mut ctx = test_ctx("http://hub.test");
+        let tip = "a".repeat(40);
+        let required: Vec<String> = ["deploy / Deploy to dev"].iter().map(|s| s.to_string()).collect();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&calls);
+        let tip_owned = tip.clone();
+        ctx.sh_mock = Some(std::sync::Arc::new(move |_, args| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let endpoint = args.iter().find(|a| a.starts_with("repos/")).copied().unwrap_or("").to_string();
+            if endpoint.contains("actions/runs?head_sha=") {
+                return Some(Ok(json!([{ "id": 7, "run_attempt": 1, "name": "Deploy Dev", "path": ".github/workflows/deploy-dev.yml", "head_sha": tip_owned, "event": "push", "status": "completed", "conclusion": "success", "html_url": "https://github.com/o/r/actions/runs/7" }]).to_string()));
+            }
+            Some(Ok("[]".into()))
+        }));
+        let runs = ctx.workflow_runs("o/r", "main", &tip, &required);
+        assert!(tip_has_deploy_run(&runs, &tip, &required));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "branch page + exact-tip page only — no recovery reads");
+    }
+
+    #[test]
+    fn an_expired_dispatch_record_no_longer_binds_br27348() {
+        // the field shape: dispatched 17:52:11Z, the run went green 38 minutes
+        // later, then aged out of the window under ~30h of scheduled runs.
+        let dispatched = 1_796_838_731_656_u64;
+        assert!(dispatch_still_binding(dispatched, dispatched + 38 * 60_000), "a dispatch inside the window still binds (once per tip)");
+        assert!(!dispatch_still_binding(dispatched, dispatched + DEPLOY_REDISPATCH_AFTER_MS), "an expired dispatch frees the tip for one fresh dispatch");
+        assert!(!dispatch_still_binding(0, dispatched), "no record never binds");
+        assert!(!tip_has_deploy_run(&[], "tip", &[]));
     }
 
     #[test]
