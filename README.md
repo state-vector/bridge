@@ -3310,6 +3310,14 @@ reconcile deploy coverage as a closed 6-state machine (`DeployCoverageState`:
   forever on a deployment that had already finished. An expired record frees
   the tip for one fresh dispatch per window, and only while it still reads
   uncovered.
+- **A4. A piled tip reads complete (BR#27348 follow-up)**: the landing loop
+  only merges on a *complete* base recheck, and completeness included the
+  workflow-level startup-failure scan — ONE newest-first page of 100 runs.
+  With 383 runs on a frozen tip (green, covered base, 7 cars selected) that
+  page was always full, the read was `Incomplete` and the loop aborted before
+  every `gh pr merge`: `STALLED — selected to merge, 0 landed`, with no error
+  text. The scan now pages until a short one (cap 10 pages); a failed page
+  stays fail-closed.
 - **B. Deploy-coverage predicate & lane vocabulary**: `queue_facts.base_state`
   stamps `tip_sha`, `tip_age_secs`, `covered_by` (the SHA of the newest
   decisive green deploy), `coverage_age_secs`, and `deploy_coverage`. The lane

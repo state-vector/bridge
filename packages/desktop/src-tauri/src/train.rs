@@ -831,17 +831,36 @@ impl Ctx {
         // a PR whose CI workflow died at startup reads 0 red checks (Green), and
         // a main deploy that died at startup reads 0 required checks (Empty /
         // 60m pending settle).
-        let workflows_complete = if let Ok(Value::Array(wf_runs)) = self.gh_json(&[
-            "api",
-            &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
-            "--jq",
-            "[.workflow_runs[] | {id, name, status, conclusion, html_url, workflow_id, run_attempt}]",
-        ]) {
-            runs.extend(workflow_startup_failures(&wf_runs));
-            wf_runs.len() < 100
-        } else {
-            false
-        };
+        // BR#27348 (follow-up): PAGINATED. This scan is what makes the read
+        // "complete", and completeness gates every batch landing. One
+        // newest-first page (100 runs) is complete only while a tip is young:
+        // the 2026-12-11 `superpositional@main` stall (7 cars selected, 0
+        // landed in 13m, no error) had a green, covered base and 383 runs on
+        // the tip — the full first page read Incomplete forever and the
+        // landing loop aborted before every `gh pr merge`. Read pages until a
+        // short one (cap: 10 pages); any failed page stays fail-closed.
+        let mut workflows_complete = false;
+        let mut wf_runs: Vec<Value> = Vec::new();
+        for page in 1..=10 {
+            let out = self.gh_json(&[
+                "api",
+                &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}"),
+                "--jq",
+                "[.workflow_runs[] | {id, name, status, conclusion, html_url, workflow_id, run_attempt}]",
+            ]);
+            match out {
+                Ok(Value::Array(a)) => {
+                    let short = a.len() < 100;
+                    wf_runs.extend(a);
+                    if short {
+                        workflows_complete = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        runs.extend(workflow_startup_failures(&wf_runs));
         if checks_complete && workflows_complete {
             CheckRunRead::Complete(runs)
         } else {
@@ -8142,6 +8161,49 @@ mod tests {
         assert!(!dispatch_still_binding(dispatched, dispatched + DEPLOY_REDISPATCH_AFTER_MS), "an expired dispatch frees the tip for one fresh dispatch");
         assert!(!dispatch_still_binding(0, dispatched), "no record never binds");
         assert!(!tip_has_deploy_run(&[], "tip", &[]));
+    }
+
+    /// BR#27348 follow-up: completeness gates every batch landing. A tip with
+    /// more than 100 workflow runs (383 on the 2026-12-11 stall) must read
+    /// Complete once every page is read; a failed page stays Incomplete.
+    #[test]
+    fn workflow_run_scan_pages_until_short_so_a_piled_tip_reads_complete_br27348() {
+        fn filler(n: usize) -> Vec<Value> {
+            (0..n)
+                .map(|i| {
+                    json!({
+                        "id": 1_000_000 + i as i64, "name": "Staging census (dev)", "status": "completed",
+                        "conclusion": "success", "workflow_id": 9, "run_attempt": 1,
+                        "html_url": format!("https://github.com/o/r/actions/runs/{}", 1_000_000 + i),
+                    })
+                })
+                .collect()
+        }
+        let sha = "b".repeat(40);
+        let mut ctx = test_ctx("http://hub.test");
+        ctx.sh_mock = Some(std::sync::Arc::new(move |_, args| {
+            let endpoint = args.iter().find(|a| a.starts_with("repos/")).copied().unwrap_or("").to_string();
+            if endpoint.contains("/check-runs?") {
+                return Some(Ok(json!([{ "id": 5, "name": "Test", "status": "completed", "conclusion": "success" }]).to_string()));
+            }
+            // the LAST `page=` segment: `per_page=100` contains the same text
+            let page: usize = endpoint.rsplit("page=").next().and_then(|p| p.parse().ok()).unwrap_or(1);
+            Some(Ok(json!(if page < 3 { filler(100) } else { filler(83) }).to_string()))
+        }));
+        assert!(matches!(ctx.read_check_runs("o/r", &sha), CheckRunRead::Complete(_)));
+
+        let mut broken = test_ctx("http://hub.test");
+        broken.sh_mock = Some(std::sync::Arc::new(move |_, args| {
+            let endpoint = args.iter().find(|a| a.starts_with("repos/")).copied().unwrap_or("").to_string();
+            if endpoint.contains("/check-runs?") {
+                return Some(Ok(json!([{ "id": 5, "name": "Test", "status": "completed", "conclusion": "success" }]).to_string()));
+            }
+            if endpoint.contains("page=2") {
+                return Some(Err("gh: HTTP 502".into()));
+            }
+            Some(Ok(json!(filler(100)).to_string()))
+        }));
+        assert!(matches!(broken.read_check_runs("o/r", &sha), CheckRunRead::Incomplete(_)));
     }
 
     #[test]
