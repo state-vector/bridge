@@ -2575,12 +2575,75 @@ describe("breachClass: close:held-human-signoff (BR#15659)", () => {
     expect(BREACH_THRESHOLDS["close:held-human-signoff"]).toBe(Number.POSITIVE_INFINITY);
   });
 
-  it("the fence's sister close-protection wording (infrastructure/merge-train lane card) is not captured by this stem", () => {
+  it("the fence's sister close-protection wording (infrastructure/merge-train lane card) holds its own class, never this one", () => {
     // the infrastructure-close-protection guard shares the "a human … close"
-    // neighborhood but never says "human sign-off task" — it keeps folding
-    // "unclassified" (a different specimen's to-do), never joins this class
-    const INFRA = "task BR#7000 is an infrastructure/merge-train lane card — closing it retires a live subsystem (BR#4977: a done lane card is never ticked again; BR#5061; owner identity removed as an exemption by BR#5151). Only a human (web/human:) or the machinery (system:) may close it. If your duty reached this card, close YOURSELF done-with-findings instead — never the lane card.";
-    expect(breachClass(INFRA)).toBe("unclassified");
+    // neighborhood but never says "human sign-off task" — it folds into its
+    // OWN close:held-infrastructure class (BR#27353), never joins this one
+    const INFRA = "task BR#27348 is an infrastructure/merge-train lane card — closing it retires a live subsystem (BR#4977: a done lane card is never ticked again; BR#5061; owner identity removed as an exemption by BR#5151). Only a human (web/human:) or the machinery (system:) may close it. If your duty reached this card, close YOURSELF done-with-findings instead — never the lane card.";
+    expect(breachClass(INFRA)).not.toBe("close:held-human-signoff");
+    expect(breachClass(INFRA)).toBe("close:held-infrastructure");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// BR#27353 — the infrastructure close-protection fence (machine.ts
+// infrastructure-close-protection rule, BR#5061 tightened by BR#5151): an
+// agent-actor done/superseded on a standing card (meta.lane or tagged
+// infrastructure) is refused — "a done lane card is never ticked again"
+// (BR#4977), so closing one retires a live subsystem; only a human
+// (web:/human:) or the machinery (system:) may close it, and a duty reaching
+// this edge must close ITSELF done-with-findings instead. The refusal IS the
+// close-protection law working — priced never-a-breach (POSITIVE_INFINITY).
+// The message runs ~370 chars, so the trailing " [rule:
+// infrastructure-close-protection]" tag never survives the 300-char audit
+// slice (the BR#9534 done-close-legs case): the ladder stem owns every form.
+// Specimen: BR#27348 (the merge-lane root-fix card, tagged infrastructure) —
+// 3 refused done attempts 2026-12-11 02:24:55–02:30:21Z shortly after its
+// cure landed to main, folded "unclassified" (default threshold 3) and
+// raised breach card BR#27353; the BR#15659 fix had pinned this exact
+// wording as "a different specimen's to-do" — this block is that to-do.
+// ---------------------------------------------------------------------------
+describe("breachClass: close:held-infrastructure (BR#27353)", () => {
+  // the exact audited reason shape (guard message, machine.ts
+  // infrastructure-close-protection, + the do.ts-appended " [rule: …]" tag —
+  // shown whole here; the live audit slice always cuts the tag off)
+  const FENCE = "task BR#27348 is an infrastructure/merge-train lane card — closing it retires a live subsystem (BR#4977: a done lane card is never ticked again; BR#5061; owner identity removed as an exemption by BR#5151). Only a human (web/human:) or the machinery (system:) may close it. If your duty reached this card, close YOURSELF done-with-findings instead — never the lane card. [rule: infrastructure-close-protection]";
+
+  it("the refusal classifies close:held-infrastructure from the structural stem", () => {
+    expect(breachClass(FENCE)).toBe("close:held-infrastructure");
+  });
+
+  it("the live form (300-char audit slice) cuts the tag mid-way and still classifies", () => {
+    // the message runs ~370 chars before the tag — the slice always cuts it
+    // (the live fold's sample ended "…exemption by BR#5")
+    expect(FENCE.indexOf("[rule:")).toBeGreaterThanOrEqual(300);
+    const cut = FENCE.slice(0, 300);
+    expect(cut.includes("infrastructure/merge-train lane card")).toBe(true);
+    expect(cut.includes("[rule:")).toBe(false);
+    expect(breachClass(cut)).toBe("close:held-infrastructure");
+  });
+
+  it("the stem survives arbitrary emitter tails (BR#3611: structure, not sentence literals)", () => {
+    expect(breachClass(FENCE + "; wrapped by the reconcile sweep")).toBe("close:held-infrastructure");
+  });
+
+  it("an infrastructure close-protection storm never raises a breach, however many pile up", () => {
+    const events = Array.from({ length: 6 }, (_, i) => ({
+      op: "transition_rejected", task: "BR#27348", ts: 1000 + i * 300_000, reason: FENCE,
+    }));
+    expect(detectBreaches(events as any, new Set())).toEqual([]);
+  });
+
+  it("pricing is never-a-breach (POSITIVE_INFINITY), pinned in BREACH_THRESHOLDS", () => {
+    expect(BREACH_THRESHOLDS["close:held-infrastructure"]).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it("the sibling batch-auth protected-target refusal keeps its own drop:held-human-authority class", () => {
+    // do.ts applyBatchAuthorization's refusal says "standing lane/infrastructure
+    // card" — different wording, own anchored rule tag, not captured by the stem
+    const BATCH = "target BR#7000 is a standing lane/infrastructure card — closing it retires a live subsystem (BR#5061); outside batch disposition scope [rule: batch-auth-target-protected]";
+    expect(BATCH.length).toBeLessThanOrEqual(300);
+    expect(breachClass(BATCH)).toBe("drop:held-human-authority");
   });
 });
 

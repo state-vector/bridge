@@ -1529,6 +1529,33 @@ export const BREACH_THRESHOLDS: Record<string, number> = {
   // and raised breach card BR#17095; the sibling batch-auth-not-batch storm
   // (BR#8911, breach card BR#8996) folds into the same class.
   "drop:held-human-authority": Number.POSITIVE_INFINITY,
+  // BR#27353 — the infrastructure close-protection fence (machine.ts
+  // infrastructure-close-protection rule, BR#5061 tightened by BR#5151): an
+  // agent-actor done/superseded on a standing card (meta.lane or tagged
+  // infrastructure) is refused with "task <id> is an
+  // infrastructure/merge-train lane card — closing it retires a live
+  // subsystem (BR#4977 …). Only a human (web/human:) or the machinery
+  // (system:) may close it. If your duty reached this card, close YOURSELF
+  // done-with-findings instead — never the lane card." The refusal IS the
+  // close-protection law working: zero state is destroyed, the standing card
+  // stays open (a done lane card is never ticked again, BR#4977), and the
+  // refusal's own instruction names the cure — the reaching duty closes
+  // ITSELF done-with-findings, the standing card waits for a human or the
+  // machinery — so it joins the BR#4562/BR#6654/BR#7008/BR#7684/BR#15659
+  // never-a-breach pricing family (pricing it FINITE would re-arm breach
+  // cards on exactly the close-protection the infrastructure law
+  // prescribes). The message runs ~370 chars, so the trailing " [rule:
+  // infrastructure-close-protection]" tag never survives the 300-char audit
+  // slice — the rule-tag table can't own this class (the BR#9534
+  // done-close-legs case); the ladder stem below owns every form. Named so
+  // the Log says WHAT held: a close, held for infrastructure/machinery
+  // authority. Specimen: BR#27348 (the merge-lane root-fix card, tagged
+  // infrastructure), 3 refused agent-actor done attempts 2026-12-11
+  // 02:24:55–02:30:21Z shortly after its cure landed to main — folded
+  // "unclassified" (default threshold 3) and raised breach card BR#27353
+  // (the BR#15659 fix had pinned this exact wording as "a different
+  // specimen's to-do").
+  "close:held-infrastructure": Number.POSITIVE_INFINITY,
   default: BREACH_THRESHOLD,
 };
 
@@ -1970,6 +1997,23 @@ export function breachClass(reason: string): string {
   // Fragment uniqueness: the only generator of this text is the
   // human-signoff-done guard, so no sister gate can be captured.
   if (r.includes("human sign-off task")) return "close:held-human-signoff";
+  // BR#27353: the infrastructure close-protection fence (machine.ts
+  // infrastructure-close-protection rule, BR#5061 tightened by BR#5151),
+  // tag-cut/bare form — the message runs ~370 chars, so the trailing
+  // [rule: infrastructure-close-protection] tag never survives the 300-char
+  // audit slice and the rule-tag table can't own it (the BR#9534
+  // done-close-legs case); this stem owns every form. Match the structural
+  // fragment "infrastructure/merge-train lane card", not the whole sentence
+  // (BR#3611/BR#3612 wording-drift lesson); it sits ~15 chars in, far
+  // inside the 300-char audit slice, so the classification survives any
+  // tail. Fragment uniqueness: the only generator of this text is the
+  // infrastructure-close-protection guard — the sibling
+  // batch-auth-target-protected refusal says "standing lane/infrastructure
+  // card" and keeps its own drop:held-human-authority class. Specimen:
+  // BR#27348, 3 refused agent-actor done attempts 2026-12-11
+  // 02:24:55–02:30:21Z shortly after its cure landed to main (breach card
+  // BR#27353).
+  if (r.includes("infrastructure/merge-train lane card")) return "close:held-infrastructure";
   // BR#17493: the recovery-disposition close gate (do.ts:17738,
   // requireAttemptDiagnosisContinuation, reached from the doTransition write
   // boundary do.ts:8570 for an in_review/done submission by a task-recovery
