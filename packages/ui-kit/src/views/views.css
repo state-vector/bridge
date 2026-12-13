@@ -222,16 +222,27 @@ h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: v
 /* ---------- ask detail ---------- */
 
 .panel-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.45); }
+/* BR#28407 — card detail is a centered reading modal, not a right-docked
+   side panel: the card body reads on one comfortable measure (wide, centered,
+   bounded height) instead of a tall thin column. The backdrop keeps
+   click-to-close; ✕ in the header and linked-card navigation are unchanged. */
 .detail-panel {
-  position: fixed; top: 0; right: 0; bottom: 0; width: min(440px, 100vw);
-  background: var(--bg-raised); border-left: 1px solid var(--line);
-  padding: 18px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
-  animation: slide-in 0.18s ease-out;
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: min(920px, 94vw); max-height: 88vh;
+  max-height: 88dvh;
+  background: var(--bg-raised); border: 1px solid var(--line);
+  border-radius: 14px; box-shadow: 0 24px 80px rgb(0 0 0 / 0.5);
+  padding: 20px 28px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+  animation: pop 0.16s ease-out;
 }
-/* the panel is full height: description + history breathe instead of stacking
-   squished above tall forms; forms pin to the visual bottom via margin-top:auto */
+/* the modal hugs short cards; tall cards fill the height budget and scroll
+   inside, so description + history breathe instead of stacking squished above
+   forms (which pin to the visual bottom when the budget binds) */
 .detail-panel .detail-block.history-block { flex: 1 1 auto; min-height: 160px; }
 .detail-panel .detail-block.form-block { margin-top: auto; }
+/* prose keeps a reading measure even in the wide modal — code blocks, tables
+   and the dep graph still use the full width (BR#28407) */
+.detail-panel .md-body { max-width: 76ch; }
 .lane-detail { overflow-wrap: anywhere; }
 .lane-detail .detail-question { margin: 0; color: var(--text); }
 .lane-detail-status, .lane-detail-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
@@ -242,7 +253,8 @@ h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: v
 .lane-detail-queue li > span, .lane-detail-events li > span { display: block; font-size: 12px; margin-top: 4px; }
 .lane-detail-queue .k-chip { margin-left: 8px; }
 .lane-detail summary { cursor: pointer; color: var(--text-dim); }
-@keyframes slide-in { from { transform: translateX(30px); opacity: 0; } }
+/* the right-dock slide-in died with the side panel (BR#28407) — the centered
+   modal pops via the shared `pop` keyframes */
 
 .detail-head { display: flex; justify-content: space-between; align-items: center; }
 .icon-btn { background: none; border: none; color: var(--text-faint); font-size: 15px; cursor: pointer; }
@@ -301,9 +313,21 @@ h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: v
 
 /* ---------- ask detail inside the panel ---------- */
 
-.detail-panel { width: min(640px, 94vw); border-radius: 0; box-shadow: -18px 0 50px rgba(0,0,0,.45); }
+/* BR#28407: the width/radius/shadow half of this block moved into the single
+   centered-modal .detail-panel rule above — this spot keeps only typography. */
 .detail-question { font-size: 17px; }
 .task-panel-body { padding: 0 2px; }
+
+/* BR#28407 narrow widths: the modal keeps its centered margins but opens up
+   more of the small screen — reading space comes from the height budget and
+   tighter padding, not from going edge-to-edge */
+@media (max-width: 720px) {
+  .detail-panel {
+    width: 96vw; max-height: 92vh;
+    max-height: 92dvh;
+    padding: 16px 18px; border-radius: 12px;
+  }
+}
 
 /* ---------- small windows ---------- */
 
@@ -888,7 +912,7 @@ h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: v
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .task-card, .task-ephemeral, .progress-flash, .pulse, .lane-live { animation: none !important; transition: none !important; }
+  .task-card, .task-ephemeral, .progress-flash, .pulse, .lane-live, .detail-panel { animation: none !important; transition: none !important; }
 }
 .pct-inputs { display: flex; gap: 6px; }
 .pct-inputs input { width: 33%; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; color: var(--text); padding: 6px 8px; font-size: 12px; }
@@ -1006,6 +1030,7 @@ h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: v
 .task-window .detail-panel {
   position: static; inset: auto; transform: none;
   width: 100%; max-width: none; height: 100vh;
+  max-height: none;
   border: none; border-radius: 0; box-shadow: none;
 }
 .task-window .overlay-backdrop { position: static; background: none; padding: 0; }
