@@ -24,7 +24,7 @@ export function TaskWindow() {
   if (taskId) {
     return (
       <div className="task-window">
-        <TaskDetail taskId={taskId} onClose={() => window.close()} onOpen={(id) => openOther(id)} />
+        <TaskDetail standalone taskId={taskId} onClose={() => window.close()} onOpen={(id) => openOther(id)} />
       </div>
     );
   }

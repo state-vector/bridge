@@ -4,26 +4,7 @@ import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import { TaskDetail } from "../../ui-kit/src/views/TaskDetail";
 
-/**
- * BR#28407 — the card detail side panel is a centered reading modal.
- *
- * Ray's UX critique of the live hub: the card detail opened as a thin
- * right-docked side panel (440px, widened to 640px by a later override) —
- * a tall column pinned to the screen edge. It is now a centered, wider
- * modal (920px desktop) with a height budget, so long cards scroll inside
- * the frame instead of stretching edge to edge.
- *
- * One shared class (.detail-panel) carries task cards, lane cards, decision
- * detail and knowledge detail, so these pins hold the whole shared card
- * layout: the centered geometry at desktop width, the narrow-width overrides,
- * and the desktop OS task-window full-bleed guard that must keep neutralizing
- * the modal positioning inside its own window.
- *
- * Opening, closing and linked-card navigation are untouched (no TSX change):
- * the markup pin below is generated from the live component source and keeps
- * the backdrop + header-close structure those paths ride on.
- */
-
+/** Task cards use a native dialog. Lane, decision, and knowledge cards use the shared panel. */
 const css = readFileSync(
   fileURLToPath(new URL("../../ui-kit/src/views/views.css", import.meta.url)),
   "utf8",
@@ -100,12 +81,19 @@ it("desktop OS task windows stay full-bleed under the modal geometry", () => {
   expect(rule).toContain("height: 100vh");
 });
 
-it("panel markup keeps backdrop click-to-close, the header close button and nav hooks", () => {
-  // generated from the live component source — TaskDetail's render output
+it("task cards render a named native dialog with a close control", () => {
   const html = renderToStaticMarkup(<TaskDetail taskId="BR#28407" onClose={() => {}} onOpen={() => {}} />);
-  expect(html).toContain('class="panel-backdrop"');
-  expect(html).toContain('class="detail-panel"');
-  expect(html).toContain("detail-head");
-  expect(html).toContain("icon-btn");
-  expect(html).toContain("✕");
+  expect(html).toMatch(/<dialog class="card-detail" aria-labelledby="([^"]+)"[^>]*>[\s\S]*<h2[^>]+id="\1"/);
+  expect(html).toContain('aria-label="Close card"');
+  expect(html).toContain('aria-label="History"');
+  const rule = ruleFor("dialog.card-detail");
+  expect(rule).toContain("margin: auto");
+  expect(rule).toContain("width: min(1100px, calc(100vw - 48px))");
+});
+
+it("standalone task windows render the card inline", () => {
+  const html = renderToStaticMarkup(<TaskDetail standalone taskId="BR#28407" onClose={() => {}} />);
+  expect(html).toContain('<article class="card-detail"');
+  expect(html).toContain('aria-label="Close card"');
+  expect(ruleFor(".task-window .card-detail")).toContain("height: 100dvh");
 });

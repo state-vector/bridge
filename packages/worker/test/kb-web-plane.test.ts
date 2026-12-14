@@ -379,8 +379,8 @@ describe("TaskDetail loads artefact/related/history in parallel (BR#3462 leg 3)"
     expect(taskDetailSrc).toMatch(/RELATED_TIMEOUT|related.*timeout/i);
   });
 
-  it("surfaces the server error on a failed comment instead of a bare 'comment failed'", () => {
-    expect(taskDetailSrc).toMatch(/comment failed: \$\{\(e as Error\)\.message\}/);
+  it("includes the server error when a comment cannot be posted", () => {
+    expect(taskDetailSrc).toMatch(/setCommentStatus\(\{ message: "Could not post comment\. " \+ \(e as Error\)\.message, failed: true \}\)/);
   });
 });
 

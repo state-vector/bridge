@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Btn, Chip, type ChipTone, TextArea, TextInput } from "./index-kit";
 import { kbApi } from "../server/kb";
 import type { KbAsk } from "../server/kb";
@@ -14,6 +14,7 @@ import { CopyContextBtn } from "./copyContext";
 import { SupersedeBtn } from "./supersede";
 import { OwnerOverrides } from "./ownerOverrides";
 import { ExecutionModel, ExecutionStatus } from "./ExecutionModel";
+import { CompletionBar, ProgressPercentage } from "./TaskProgress";
 import { ExecutionHistoryEventSchema, executionHistorySummary } from "@bridge/contracts";
 import { StartupWaitNotice } from "./StartupWaitNotice";
 import { LaneDetail, isLaneCard } from "./LaneDetail";
@@ -204,11 +205,28 @@ export function TaskHistoryLine({ version: v, onOpen, repo }: { version: KbVersi
   const label = event?.success ? event.data.kind === "model_escalated" ? "escalation" : event.data.kind === "model_started" ? "model" : "handoff"
     : HISTORY_LABEL[v.action] ?? v.action;
   const summary = event?.success ? executionHistorySummary(event.data) : v.summary;
-  return <div className="progress-line">
-    <Chip tone={HISTORY_CHIP[v.action] ?? "muted"} title={label}>{label}</Chip>
-    <div className="progress-note md-body"><MdLong text={summary} limit={400} onOpen={onOpen} repo={repo} /></div>
-    <span className="step-ts">{v.actor} · {rel(v.ts)}</span>
-  </div>;
+  return (
+    <li className="card-history-entry">
+      <div className="card-history-note"><MdLong text={summary} limit={400} onOpen={onOpen} repo={repo} /></div>
+      <div className="card-history-meta">
+        {v.actor && <span>{v.actor}</span>}
+        <time dateTime={new Date(v.ts).toISOString()}>{rel(v.ts)}</time>
+        <Chip tone={HISTORY_CHIP[v.action] ?? "muted"}>{label}</Chip>
+      </div>
+    </li>
+  );
+}
+
+const HISTORY_PAGE_SIZE = 5;
+
+function TaskFacts({ facts }: { facts: Array<[string, ReactNode]> }) {
+  return (
+    <dl className="audit task-facts">
+      {facts.filter(([, value]) => value !== undefined).map(([label, value]) => (
+        <div key={label} className="fact-row"><dt>{label}</dt><dd>{value}</dd></div>
+      ))}
+    </dl>
+  );
 }
 
 interface TaskMeta {
@@ -234,7 +252,12 @@ interface TaskMeta {
 /** Full state of the item: identity, gauges, structured meta, facts. Read-only —
  *  the forms (progress / status) live further down; this is the display half.
  *  Shared with KnowledgeView (any artefact type gets the same treatment). */
-export function TaskStateCard({ task, onChanged, onOpen }: { task: KbArtefact & { meta?: TaskMeta; status_ts?: number; project?: string; created_by?: string }; onChanged?: () => void; onOpen?: (id: string) => void }) {
+export function TaskStateCard({ task, onChanged, onOpen, inCardDetail = false }: {
+  task: KbArtefact & { meta?: TaskMeta; status_ts?: number; project?: string; created_by?: string };
+  onChanged?: () => void;
+  onOpen?: (id: string) => void;
+  inCardDetail?: boolean;
+}) {
   const m = (task.meta ?? {}) as TaskMeta;
   const lp = m.last_progress;
   const [ask, setAsk] = useState<KbAsk | null>(null);
@@ -345,37 +368,47 @@ export function TaskStateCard({ task, onChanged, onOpen }: { task: KbArtefact & 
       setBusy(false);
     }
   };
-  const gauges: Array<[string, number | undefined]> = [
-    ["done", lp?.completion_pct],
-    ["conf", lp?.confidence_pct],
-    ["risk", lp?.risk_pct],
-    ["ctx", lp?.context_pct],
+  const gauges = [
+    { label: "Confidence", value: lp?.confidence_pct, gauge: "confidence" as const },
+    { label: "Risk", value: lp?.risk_pct, gauge: "risk" as const },
+    { label: "Context", value: lp?.context_pct, gauge: "context" as const },
+  ].filter(({ value }) => value != null);
+  const summaryFacts: Array<[string, ReactNode]> = [
+    ["Owner", task.owner || undefined],
+    ["Model size", task.type === "task" ? <ExecutionModel value={task.execution} /> : undefined],
+    ["Execution state", task.type === "task" ? <ExecutionStatus value={task.execution} /> : undefined],
   ];
-  const hasGauges = gauges.some(([, v]) => v !== undefined);
-  const facts: Array<[string, string | undefined]> = [
-    ["id", task.id],
-    ["type", task.type !== "task" ? task.type : undefined],
-    ["status", task.status],
-    ["owner", task.owner || undefined],
-    ["session", m.session],
-    ["model", task.execution?.current.kind === "managed" ? task.execution.current.model ?? undefined : undefined],
-    ["automation minimum tier", task.execution?.minimum_tier ?? undefined],
-    ["kind", m.kind],
-    ["project", (task as any).project || undefined],
-    ["created by", (task as any).created_by || undefined],
-    ["created", rel(task.created_ts)],
-    ["in lane", task.status_ts ? rel(task.status_ts) : undefined],
-    ["updated", rel(task.updated_ts)],
+  const detailFacts: Array<[string, ReactNode]> = [
+    ["ID", inCardDetail ? undefined : task.id],
+    ["Type", task.type !== "task" && !inCardDetail ? task.type : undefined],
+    ["Status", inCardDetail ? undefined : task.status?.replaceAll("_", " ")],
+    ["Session", m.session],
+    ["Model", task.execution?.current.kind === "managed" ? task.execution.current.model ?? undefined : undefined],
+    ["Minimum tier", task.execution?.minimum_tier ?? undefined],
+    ["Kind", m.kind],
+    ["Project", task.project || undefined],
+    ["Created by", task.created_by || undefined],
+    ["Created", rel(task.created_ts)],
+    ["In lane", task.status_ts ? rel(task.status_ts) : undefined],
+    ["Updated", rel(task.updated_ts)],
   ];
   return (
     <div className="task-state-card">
-      {task.type === "task" && <div className="task-model-facts"><b>Model size</b><ExecutionModel value={task.execution} /><b>Execution state</b><ExecutionStatus value={task.execution} /></div>}
-      {hasGauges && (
-        <div className="gauge-row">
-          {gauges.filter(([, v]) => v !== undefined).map(([k, v]) => (
-            <Chip key={k} tone="scope" title={`${k} gauge (last progress)`}>{k} {v}%</Chip>
+      {(lp?.completion_pct != null || gauges.length > 0) && (
+        <dl className="task-gauges">
+          {lp?.completion_pct != null && (
+            <div className="task-completion">
+              <dt>Completion</dt>
+              <dd className="topc-bar"><CompletionBar value={lp.completion_pct} /></dd>
+            </div>
+          )}
+          {gauges.map(({ label, value, gauge }) => (
+            <div className="task-gauge" key={label}>
+              <dt>{label}</dt>
+              <dd><ProgressPercentage value={value} gauge={gauge} /></dd>
+            </div>
           ))}
-        </div>
+        </dl>
       )}
       {m.blocked && !["done", "superseded"].includes(task.status) && (
         <div className="task-blocked-info">
@@ -441,18 +474,11 @@ export function TaskStateCard({ task, onChanged, onOpen }: { task: KbArtefact & 
           authority is still server-verified on click (owner/web anchor, BR#2673)
           and any refusal renders inline — never a silent no-op. */}
       {!m.blocked && task.type === "task" && task.status === "in_progress" && /^dispatch-/.test(String(m.session ?? "")) && (
-        <div className="task-blocked-info" style={{ marginBottom: 6 }}>
-          <div className="row" style={{ marginTop: 0 }}>
-            <Btn
-              size="sm" variant="accept" disabled={busy}
-              title="Take over the live claim: you become the holder and owner in one atomic write — the runner session is stood down (its next state change is refused). For interactive steering: the agent keeps its worktree and WIP; you drive the card from here."
-              onClick={() => void takeover()}
-            >Take over claim</Btn>
-            <span className="muted-note">
-              held by <span className="gw-mono">{m.session}</span> — taking over makes you the holder; the runner is stood down (BR#6135)
-            </span>
-            {cardErr && <span className="k-err">{cardErr.msg}{cardErr.ask && <> — an open decision (<RefText text={cardErr.ask} onOpen={onOpen} />) is asking exactly this; answer it there</>}</span>}
-          </div>
+        <div className="task-claim-control">
+          <span className="task-claim-holder">Held by <span className="gw-mono">{m.session}</span></span>
+          <p className="task-claim-note">Taking over stops the current runner and transfers the claim to you.</p>
+          <Btn size="sm" disabled={busy} onClick={() => void takeover()}>Take over claim</Btn>
+          {cardErr && <span className="k-err">{cardErr.msg}{cardErr.ask && <> — answer the open decision <RefText text={cardErr.ask} onOpen={onOpen} /></>}</span>}
         </div>
       )}
       {/* BR#16195: the Done control — the human sign-off row. A role:human card
@@ -494,7 +520,7 @@ export function TaskStateCard({ task, onChanged, onOpen }: { task: KbArtefact & 
           carries a claim or a hold marker; the component hides itself when
           neither applies. Authority is re-verified server-side (admin-mint
           web session); refusals render inline, never a silent no-op. */}
-      {task.type === "task" && (
+      {task.type === "task" && !inCardDetail && (
         <OwnerOverrides task={task as any} onChanged={onChanged} />
       )}
       {ask && ask.status === "open" && (
@@ -565,11 +591,17 @@ export function TaskStateCard({ task, onChanged, onOpen }: { task: KbArtefact & 
           </details>
         );
       })()}
-      <dl className="audit task-facts">
-        {facts.filter(([, v]) => v !== undefined).map(([k, v]) => (
-          <span key={k} className="fact-row"><dt>{k}</dt><dd>{v}</dd></span>
-        ))}
-      </dl>
+      {inCardDetail ? (
+        <>
+          {summaryFacts.some(([, value]) => value !== undefined) && <TaskFacts facts={summaryFacts} />}
+          <details className="card-execution-details">
+            <summary>Execution details</summary>
+            <TaskFacts facts={detailFacts} />
+          </details>
+        </>
+      ) : (
+        <TaskFacts facts={[...summaryFacts, ...detailFacts]} />
+      )}
       {m.provenance && (
         <div className="progress-note" title="PR provenance (BR#3287): merge → producing task → verify verdict → agent session. Board-side storage of record (BR#3291).">
           <b>provenance:</b>{" "}
@@ -716,9 +748,43 @@ function AskSelfCard({ task, onChanged }: { task: KbArtefact & { meta?: any }; o
   );
 }
 
-export function TaskDetail({ taskId, onClose, onOpen }: {
-  taskId: string; openBlocked?: boolean; onClose: () => void; onOpen?: (id: string) => void;
+function CardDetailDialog({ taskId, titleId, onClose, children }: {
+  taskId: string; titleId: string; onClose: () => void; children: ReactNode;
 }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  useLayoutEffect(() => {
+    dialogRef.current?.scrollTo(0, 0);
+  }, [taskId]);
+
+  return (
+    <dialog
+      className="card-detail"
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      {children}
+    </dialog>
+  );
+}
+
+export function TaskDetail({ taskId, onClose, onOpen, standalone = false }: {
+  taskId: string; openBlocked?: boolean; onClose: () => void; onOpen?: (id: string) => void; standalone?: boolean;
+}) {
+  const titleId = useId();
   // 1s tick — "time spent" on spawned work counts up live while the panel is open
   const [, setTick] = useState(0);
   useEffect(() => {
@@ -729,6 +795,9 @@ export function TaskDetail({ taskId, onClose, onOpen }: {
   const [relations, setRelations] = useState<Array<{ relation: string; artefact_id: string; dir: string }>>([]);
   const [related, setRelated] = useState<KbArtefact[]>([]);
   const [note, setNote] = useState("");
+  const [showComment, setShowComment] = useState(false);
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE_SIZE);
+  const [commentStatus, setCommentStatus] = useState<{ message: string; failed: boolean } | null>(null);
   const [body, setBody] = useState<string | null>(null);
   const [showBody, setShowBody] = useState(false);
   // BR#1108 full task edit — prefilled from the fetched artefact; meta is
@@ -737,13 +806,21 @@ export function TaskDetail({ taskId, onClose, onOpen }: {
   const [tags, setTags] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
-  const [versions, setVersions] = useState<KbVersion[]>([]);
+  const [history, setHistory] = useState<{ id: string; versions: KbVersion[] } | null>(null);
+  const versions = history?.id === taskId ? history.versions : [];
   const [reloadKey, setReloadKey] = useState(0);
   // per-section load errors (BR#3462 leg 3): a section's failure must not
   // blank the sections after it, and the label must name the section
   const [taskErr, setTaskErr] = useState("");
   const [relErr, setRelErr] = useState("");
   const [histErr, setHistErr] = useState("");
+
+  useEffect(() => {
+    setShowComment(false);
+    setNote("");
+    setCommentStatus(null);
+    setHistoryLimit(HISTORY_PAGE_SIZE);
+  }, [taskId]);
 
   const boardTasks = useKb((s) => s.tasks) as any[];
   // children resolve from the LIVE board store first (complete + realtime via
@@ -782,7 +859,7 @@ export function TaskDetail({ taskId, onClose, onOpen }: {
     }, failed("load related tasks", setRelErr));
     void withTimeout(kbApi.history(taskId), SECTION_TIMEOUT_MS, "load history").then(result => {
       if (!on) return;
-      setVersions(result.versions ?? []);
+      setHistory({ id: taskId, versions: result.versions ?? [] });
       setHistErr("");
     }, failed("load history", setHistErr));
     return () => { on = false; };
@@ -797,19 +874,18 @@ export function TaskDetail({ taskId, onClose, onOpen }: {
     onOpen(id);
   };
   const comment = async () => {
-    if (!note.trim()) return;
+    if (!note.trim() || task?.id !== taskId) return;
     setBusy(true);
+    setCommentStatus(null);
     try {
       await kbApi.progress(taskId, note.trim());
-      setNote(""); setMsg("comment posted");
-      setTimeout(() => setMsg(""), 2000);
-      const h = await kbApi.history(taskId);
-      setVersions(h.versions ?? []);
+      setNote("");
+      setShowComment(false);
+      setCommentStatus({ message: "Comment posted.", failed: false });
+      reload();
     } catch (e) {
-      // surface the server's message — the next route/DO defect must be
-      // diagnosable from the UI, not a bare "comment failed" (BR#3462 leg 1)
       useKb.getState().reportError("post comment", e);
-      setMsg(`comment failed: ${(e as Error).message}`);
+      setCommentStatus({ message: "Could not post comment. " + (e as Error).message, failed: true });
     } finally {
       setBusy(false);
     }
@@ -850,31 +926,34 @@ export function TaskDetail({ taskId, onClose, onOpen }: {
     return <LaneDetail key={taskId} task={task} onClose={onClose} onOpen={onOpen} />;
   }
 
-  return (
+  const historyEntries = versions.filter((version) =>
+    !/^(runner:|opencode finished in ~|grace declared|watchdog\.)/i.test(version.summary ?? ""));
+  const visibleHistory = historyEntries.slice(0, historyLimit);
+  const lastProgress = task?.meta?.last_progress;
+  const progressInHistory = visibleHistory.some((entry) =>
+    entry.action === "progress" && entry.summary?.trim() === lastProgress?.note?.trim());
+
+  const content = (
     <>
-      <div className="panel-backdrop" onClick={onClose} />
-      <aside className="detail-panel">
-        <header className="detail-head">
-          <div className="ask-chips">
-            <Chip tone="scope">{task?.type ?? "task"}</Chip>
-            <span className={`kind-pill kp-${kindOf((task ?? {}) as any)}`}>{kindOf((task ?? {}) as any)}</span>
-            <Chip>{task?.status ?? "…"}</Chip>
-          </div>
-          <button className="icon-btn" onClick={onClose}>✕</button>
-        </header>
-
-        <h2 className="detail-question">
-          {task && (task.meta as any)?.ask
-            ? <RefText text={task.title} onOpen={nav} />
-            : <RefText text={task?.title ?? taskId} onOpen={nav} />}
+      <header className="card-detail-header">
+        <div className="ask-chips">
+          <Chip tone="scope">{taskId}</Chip>
+          <Chip>{task?.type ?? "task"}</Chip>
+          <span className={`kind-pill kp-${kindOf((task ?? {}) as any)}`}>{kindOf((task ?? {}) as any)}</span>
+          <Chip>{task?.status?.replaceAll("_", " ") ?? "…"}</Chip>
+        </div>
+        <div className="card-detail-tools">
+          {task && <CopyContextBtn task={task} versions={versions} />}
+          {task?.id === taskId && task.type === "task" && (
+            <OwnerOverrides key={task.id} task={task} toolbar onChanged={reload} />
+          )}
+        </div>
+        <button type="button" className="icon-btn card-detail-close" aria-label="Close card" onClick={onClose}>✕</button>
+        <h2 className="detail-question" id={titleId}>
+          <RefText text={task?.title ?? taskId} onOpen={nav} />
         </h2>
-
-        {task && (
-          <div className="detail-actions">
-            <CopyContextBtn task={task as any} versions={versions} />
-          </div>
-        )}
-
+      </header>
+      <div className="card-detail-content">
         {taskErr && (
           <div className="detail-block">
             <span className="k-err">load task failed: {taskErr}</span>{" "}
@@ -889,7 +968,6 @@ export function TaskDetail({ taskId, onClose, onOpen }: {
           </div>
         )}
 
-        {task && <TaskStateCard task={task as any} onChanged={() => setReloadKey((x) => x + 1)} onOpen={nav} />}
         {task && <StartupWaitNotice wait={task.meta?.startup_wait} />}
 
         {task && !!(task.meta as TaskMeta)?.ask && !["done", "superseded"].includes(task.status) && (
@@ -900,85 +978,114 @@ export function TaskDetail({ taskId, onClose, onOpen }: {
           <QuestionHoldBand task={{ ...(task as any), meta: (task.meta ?? {}) as any }} onChanged={() => setReloadKey((x) => x + 1)} />
         )}
 
-        {task?.meta?.last_progress?.note && (
-          <p className="task-progress-line">
-            <Chip tone={SENTIMENT_CHIP[task.meta.last_progress.sentiment ?? ""] ?? "neutral"}>
-              {task.meta.last_progress.sentiment ?? "progress"}
-            </Chip>
-            <span>{task.meta.last_progress.note}</span>
-          </p>
-        )}
-
-        {body !== null && (
-          <div className="detail-block">
-            <label>
-              Description{" "}
-              <button className="icon-btn" onClick={() => setShowBody(!showBody)}>{showBody ? "▾ edit" : "▸"}</button>
-              {msg && <span className="ok"> {msg}</span>}
-            </label>
-            {showBody ? (
-              <>
-                <label>Title</label>
-                <TextInput value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" />
-                <TextArea rows={8} value={body} onChange={(e) => setBody(e.target.value)} />
-                <label>Tags</label>
-                <TextInput value={tags} onChange={(e) => setTags(e.target.value)} placeholder="comma-separated" />
-                <Btn disabled={busy || !title.trim()} onClick={() => void saveEdit()}>
-                  Save task
-                </Btn>
-                <span className="muted-note"> edits title, description and tags — metadata (lane, lease, blocked/ask state, review bindings) is preserved server-side.</span>
-              </>
-            ) : (
-              <div className="md-body know-body"><MdRef text={body || "—"} onOpen={nav} repo={(task?.meta as any)?.provenance?.repo} /></div>
+        <div className="card-detail-columns">
+          <div className="card-detail-description">
+            {body !== null && (
+              <div className="detail-block">
+                <div className="card-section-head">
+                  <h3>Description</h3>
+                  <Btn size="sm" quiet onClick={() => setShowBody(!showBody)}>{showBody ? "View description" : "Edit card"}</Btn>
+                  {msg && <span className="ok">{msg}</span>}
+                </div>
+                {showBody ? (
+                  <>
+                    <label>Title</label>
+                    <TextInput value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" />
+                    <TextArea rows={8} value={body} onChange={(e) => setBody(e.target.value)} />
+                    <label>Tags</label>
+                    <TextInput value={tags} onChange={(e) => setTags(e.target.value)} placeholder="comma-separated" />
+                    <Btn disabled={busy || !title.trim()} onClick={() => void saveEdit()}>
+                      Save task
+                    </Btn>
+                    <span className="muted-note"> edits title, description and tags — metadata (lane, lease, blocked/ask state, review bindings) is preserved server-side.</span>
+                  </>
+                ) : (
+                  <div className="md-body know-body"><MdRef text={body || "—"} onOpen={nav} repo={(task?.meta as any)?.provenance?.repo} /></div>
+                )}
+              </div>
             )}
           </div>
-        )}
+          {task && (
+            <section className="card-detail-state" aria-label="Card status and execution">
+              <TaskStateCard task={task} inCardDetail onChanged={reload} onOpen={nav} />
+              {lastProgress?.note && !progressInHistory && (
+                <p className="task-progress-line">
+                  <Chip tone={SENTIMENT_CHIP[lastProgress.sentiment ?? ""] ?? "neutral"}>
+                    {lastProgress.sentiment ?? "progress"}
+                  </Chip>
+                  <span>{lastProgress.note}</span>
+                </p>
+              )}
+            </section>
+          )}
+          <div className="card-detail-activity">
+            <section className="detail-block card-history" aria-label="History">
+              <div className="card-section-head">
+                <h3>History</h3>
+                {task?.id === taskId && !showComment && (
+                  <Btn size="sm" quiet onClick={() => { setCommentStatus(null); setShowComment(true); }}>Add comment</Btn>
+                )}
+              </div>
+              {showComment && task?.id === taskId && (
+                <form className="card-history-composer" onSubmit={(event) => { event.preventDefault(); void comment(); }}>
+                  <TextArea rows={3} value={note} autoFocus aria-label="Comment" placeholder="Write a comment" onChange={(e) => setNote(e.target.value)} />
+                  <div className="card-history-actions">
+                    <Btn type="button" size="sm" quiet disabled={busy} onClick={() => { setShowComment(false); setCommentStatus(null); }}>Cancel</Btn>
+                    <Btn type="submit" size="sm" variant="primary" disabled={!note.trim() || busy}>Post comment</Btn>
+                  </div>
+                </form>
+              )}
+              {commentStatus && <p role={commentStatus.failed ? "alert" : "status"} className={commentStatus.failed ? "k-err" : "ok"}>{commentStatus.message}</p>}
+              {histErr && <div className="card-history-actions">
+                <span className="k-err">Could not load history. {histErr}</span>
+                <Btn size="sm" quiet onClick={reload}>Retry</Btn>
+              </div>}
+              {!histErr && history?.id !== taskId && <span className="muted-note">Loading history…</span>}
+              {!histErr && history?.id === taskId && historyEntries.length === 0 && <span className="muted-note">No history yet.</span>}
+              {visibleHistory.length > 0 && (
+                <ol className="card-history-list">
+                  {visibleHistory.map((version) => <TaskHistoryLine key={version.seq} version={version} onOpen={nav} repo={task?.meta?.provenance?.repo} />)}
+                </ol>
+              )}
+              {historyEntries.length > historyLimit && (
+                <div className="card-history-actions">
+                  <Btn size="sm" quiet onClick={() => setHistoryLimit((limit) => limit + HISTORY_PAGE_SIZE)}>Show older events</Btn>
+                </div>
+              )}
+            </section>
 
-        <div className="detail-block history-block">
-          <label>History</label>
-          <div className="version-history">
-            {histErr ? (
-              <span className="k-err">load history failed: {histErr} </span>
-            ) : versions.length === 0 && <span className="muted-note">no history yet</span>}
-            {histErr && <Btn size="sm" quiet onClick={reload}>Retry</Btn>}
-            {versions
-              // drop machine announcements: dispatch/heartbeat/relay noise the
-              // board already shows — history is for humans reading what happened
-              .filter((v) => !/^(runner:|opencode finished in ~|grace declared|watchdog\.)/i.test(v.summary ?? ""))
-              .map((v) => <TaskHistoryLine key={v.seq} version={v} onOpen={nav} repo={task?.meta?.provenance && typeof task.meta.provenance === "object" && "repo" in task.meta.provenance ? String(task.meta.provenance.repo) : undefined} />)}
+            {relations.length > 0 && (
+              <div className="detail-block">
+                <label>Dependency graph</label>
+                {relErr && <span className="muted-note">related tasks unavailable ({relErr}) — </span>}
+                {relErr && <Btn size="sm" quiet onClick={reload}>Retry</Btn>}
+                <DepGraph selfId={taskId} selfTitle={task?.title ?? ""} relations={relations} related={related} onOpen={nav} />
+              </div>
+            )}
+
+            {relations.filter((r) => r.dir === "in").length > 0 && (
+              <div className="detail-block history-block">
+                <label>Work tree — spawned tasks, live</label>
+                <div className="worktree-list">
+                  {relations.filter((r) => r.dir === "in").map((r) => {
+                    const child = childIndex.get(r.artefact_id);
+                    if (!child) return null;
+                    return <WorkTreeRow key={r.artefact_id} child={child} relation={r.relation} nav={nav} now={Date.now()} />;
+                  })}
+                </div>
+              </div>
+            )}
+
           </div>
         </div>
-
-        {relations.length > 0 && (
-          <div className="detail-block">
-            <label>Dependency graph</label>
-            {relErr && <span className="muted-note">related tasks unavailable ({relErr}) — </span>}
-            {relErr && <Btn size="sm" quiet onClick={reload}>Retry</Btn>}
-            <DepGraph selfId={taskId} selfTitle={task?.title ?? ""} relations={relations} related={related} onOpen={nav} />
-          </div>
-        )}
-
-        {relations.filter((r) => r.dir === "in").length > 0 && (
-          <div className="detail-block history-block">
-            <label>Work tree — spawned tasks, live</label>
-            <div className="worktree-list">
-              {relations.filter((r) => r.dir === "in").map((r) => {
-                const child = childIndex.get(r.artefact_id);
-                if (!child) return null;
-                return <WorkTreeRow key={r.artefact_id} child={child} relation={r.relation} nav={nav} now={Date.now()} />;
-              })}
-            </div>
-          </div>
-        )}
-
-        <div className="detail-block form-block">
-          <label>Comment / steer</label>
-          <TextArea rows={2} value={note} placeholder="Add context for the agent — lands on the task's history" onChange={(e) => setNote(e.target.value)} />
-          <Btn disabled={!note.trim() || busy} onClick={() => void comment()}>Comment</Btn>
-          {msg && <span className="ok" style={{ marginLeft: 8 }}>{msg}</span>}
-        </div>
-      </aside>
+      </div>
     </>
+  );
+
+  return standalone ? (
+    <article className="card-detail" aria-labelledby={titleId}>{content}</article>
+  ) : (
+    <CardDetailDialog taskId={taskId} titleId={titleId} onClose={onClose}>{content}</CardDetailDialog>
   );
 }
 

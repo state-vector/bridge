@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Btn, TextInput } from "./index-kit";
 import { kbApi } from "../server/kb";
 import type { KbArtefact } from "../server/kb";
@@ -30,6 +30,7 @@ import { useKb } from "../server/kbStore";
 export interface OwnerOverridesInput {
   task: KbArtefact & { meta?: any };
   onChanged?: () => void;
+  toolbar?: boolean;
 }
 
 export type OverrideHoldKind = "merge_train" | "await_event" | "bound_ask";
@@ -56,7 +57,8 @@ export function detectHolds(task: KbArtefact & { meta?: any }): Array<{ kind: Ov
   return holds;
 }
 
-export function OwnerOverrides({ task, onChanged }: OwnerOverridesInput) {
+export function OwnerOverrides({ task, onChanged, toolbar = false }: OwnerOverridesInput) {
+  const panelId = useId();
   const m = (task.meta ?? {}) as any;
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<OverrideMode | null>(null);
@@ -101,23 +103,22 @@ export function OwnerOverrides({ task, onChanged }: OwnerOverridesInput) {
 
   const start = (next: OverrideMode) => { setErr(""); setMode(next); setOpen(true); };
 
-  if (!open) {
-    return (
-      <div className="row" style={{ marginTop: 6 }}>
-        <Btn size="sm" quiet
-          title="Owner overrides (BR#21657): manually release a claim or clear/park a wedged hold. Web/human authority — every action is audited with a typed reason; agents cannot do this."
-          onClick={() => { setErr(""); setOpen(true); }}>
-          Owner overrides…
-        </Btn>
-      </div>
-    );
-  }
-  return (
-    <span className="supersede-pop" role="dialog" aria-label={`Owner overrides ${task.id}`}>
+  const trigger = (
+    <Btn size="sm" quiet={!toolbar} variant={toolbar ? "reject" : undefined}
+      aria-expanded={open} aria-controls={open ? panelId : undefined}
+      title="Manually release a claim or clear or park a wedged hold. Every action requires an audited reason."
+      onClick={() => { setErr(""); setMode(null); setOpen(!open); }}>
+      Owner overrides…
+    </Btn>
+  );
+
+  const panel = open && (
+    <div className="owner-overrides-panel" id={panelId} role="group" aria-label={"Owner overrides for " + task.id}>
       {!mode && (
         <>
           <div className="progress-note" style={{ marginBottom: 4 }}>
-            <b>Owner overrides</b> — break a wedge the machine exits can't. Web/human authority; every action writes an audit event with your reason.
+            <b>Owner overrides</b>
+            <p>Release a claim, or clear or park a hold. Only authorized users can use these controls. You must enter a reason. Bridge records the action and your reason in the audit log.</p>
           </div>
           <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
             {claimed && (
@@ -170,6 +171,9 @@ export function OwnerOverrides({ task, onChanged }: OwnerOverridesInput) {
           {err && <p className="k-err">override refused — card unchanged: {err}</p>}
         </>
       )}
-    </span>
+    </div>
   );
+
+  if (toolbar) return <div className="owner-overrides-toolbar">{trigger}{panel}</div>;
+  return open ? panel : <div className="row" style={{ marginTop: 6 }}>{trigger}</div>;
 }

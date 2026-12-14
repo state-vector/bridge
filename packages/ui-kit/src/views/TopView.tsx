@@ -10,6 +10,7 @@ import { TagThemeBar, TagChips, useTagTheme, type TagTheme } from "./TagFilter";
 import { kindOf, isTimeoutBlock, unblockTwinIndex, activeUnblockTwinOf } from "../server/views";
 import { Chip, type ChipTone } from "./index-kit";
 import { ExecutionModel } from "./ExecutionModel";
+import { CompletionBar, ProgressPercentage } from "./TaskProgress";
 import type { ExecutionModelView, TrainLineProjection } from "@bridge/contracts";
 
 const SENT_DOT: Record<string, string> = {
@@ -20,14 +21,6 @@ const SENT_DOT: Record<string, string> = {
 const GRADE_TONE: Record<string, ChipTone> = {
   excellent: "ok", good: "ok", fair: "warn", poor: "err",
 };
-
-/** Consistent pct colouring: higher-is-better gauges green/amber/red at 70/40;
- *  lower-is-better (risk) red/amber/green at 50/20. */
-function pctTone(v: number | undefined, higherIsBetter: boolean): string {
-  if (v == null) return "";
-  if (higherIsBetter) return v >= 70 ? "pos" : v >= 40 ? "warn" : "bad";
-  return v < 20 ? "pos" : v < 50 ? "warn" : "bad";
-}
 
 /** Ticking clock — re-renders every second so ages stay live. */
 function useClock() {
@@ -401,9 +394,9 @@ export function TopView({ openTask }: { openTask?: (id: string) => void }) {
               </Chip>
             )}
           </span>
-          <span className={`topc-gauge top-num ${pctTone(r.confidence, true)}`}>{r.confidence != null ? `${r.confidence}%` : "—"}</span>
-          <span className={`topc-gauge top-num ${pctTone(r.risk, false)}`}>{r.risk != null ? `${r.risk}%` : "—"}</span>
-          <span className={`topc-gauge top-num ${pctTone(r.context, false)}`} title="context % — how full the agent's window is; high values mean it should hand off soon">{r.context != null ? `${r.context}%` : "—"}</span>
+          <ProgressPercentage className="topc-gauge" value={r.confidence} gauge="confidence" />
+          <ProgressPercentage className="topc-gauge" value={r.risk} gauge="risk" />
+          <ProgressPercentage className="topc-gauge" value={r.context} gauge="context" title="context % — how full the agent's window is; high values mean it should hand off soon" />
           <span className="topc-bar">
             {r.status === "blocked" && r.unblock ? (
               <span className="top-unblock" title={`blocked — unblocks when: ${r.unblock}`}>
@@ -412,10 +405,7 @@ export function TopView({ openTask }: { openTask?: (id: string) => void }) {
             ) : r.status === "blocked" && r.askPending ? (
               <span className="muted-note">blocked on a question — answered below</span>
             ) : (
-              <>
-                <span className="top-bar"><span className="top-bar-fill" style={{ width: `${Math.max(0, Math.min(100, r.completion ?? 0))}%` }} /></span>
-                <span className="top-bar-label top-num num-comp">{r.completion != null ? `${r.completion}%` : "—"}</span>
-              </>
+              <CompletionBar value={r.completion} />
             )}
           </span>
           <span className="topc-age top-num">{r.statusTs ? age(r.statusTs, now) : "—"}</span>
