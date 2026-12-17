@@ -13479,6 +13479,10 @@ export class KnowledgeHub {
     const terminalStartup = ["done", "superseded"].includes(verdict.status);
     let unblockResult = body.unblock_result;
     if (verdict.status === "in_review" && meta.machine_duty?.kind === "task-recovery") {
+      // BR#29110: the disposition is authored HERE (execution_result rides the
+      // submission) — a routing claim that observes nothing fails the
+      // submission, not a later acceptance round.
+      this.requireVerifyPoolRoutingCitation(id, meta, String(body.note ?? ""));
       delete meta.wait_repair_result;
       if (meta.machine_duty.wait_episode && unblockResult === undefined) {
         const parent = this.one(`SELECT status,meta FROM artefacts WHERE id=?`, String(meta.machine_duty.subject ?? ""));
@@ -13520,6 +13524,7 @@ export class KnowledgeHub {
       if (verdict.status === "in_review" || verdict.status === "done") {
         this.requireAttemptDiagnosisContinuation(id, meta.machine_duty, meta.execution_result);
       }
+      if (verdict.status === "done" && row.type === "task") this.requireVerifyPoolRoutingCitation(id, meta, String(body.note ?? ""));
       if (verdict.status === "blocked") this.assertCompletionWait(id, meta.blocked?.await_event);
       if (rebound) {
         this.assertCompletionWait(rebound.id, rebound.wait);
@@ -19641,7 +19646,7 @@ export class KnowledgeHub {
     const pr = Number(body.pr ?? 0) || null;
     const headSha = body.head_sha ? String(body.head_sha) : null;
     const mergeSha = body.merge_sha ? String(body.merge_sha) : null;
-    const row = (id: string) => this.one(`SELECT id, status, meta, body_md, owner FROM artefacts WHERE id = ?`, id);
+    const row = (id: string) => this.one(`SELECT id, status, meta, body_md, owner, title, project, tags FROM artefacts WHERE id = ?`, id);
     const ev = (detail: Record<string, unknown>, taskId: string | null, evTs: number = now) => {
       this.state.storage.sql.exec(
         `INSERT INTO train_events (ts, kind, repo, base, gateway, pr, task_id, merge_sha, head_sha, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -20172,14 +20177,30 @@ export class KnowledgeHub {
       // gate | plain-coverage-lapse (BR#5226 fall-through) — the
       // repair handoff (BR#6839): blocked → todo with the fix-up
       // brief; resolution invalidates the verdict — the card re-enters the
-      // queue only after a fresh verify. NO ask legs here either (BR#4960):
-      // the repair leg re-enters review through the normal in_review
-      // handoff, which auto-spawns the fresh verify duty.
+      // queue only after a fresh verify. NO ask legs here either (BR#4960).
+      // BR#29110 (the BR#28571 lesson, 55h unowned): the release note's
+      // promise — "the verify pool re-verifies at the new head" — is unownable
+      // prose on its own. The parent keeps roles:[impl] (no review-pool agent
+      // may claim it), its old Verify child is done for the OLD head, and the
+      // hub spawns a Verify only when a card ENTERS in_review — so the plain
+      // coverage lapse used to rest in todo until a human happened by. The
+      // hub now OWNS the aftermath within this same pass: it re-pins the
+      // parent's review target to the bounce head (the machine analogue of
+      // the BR#20312 resubmission pin) and mints the fresh role:review
+      // re-verify round child_of the card (below), so the verify pool can
+      // claim it and its ACCEPT re-queues the card via delivery admissions.
       // BR#5349: a gate bounce whose red is MAIN's (the circular deploy-health
       // class, or a defect naming main red) renders the PLAIN base-red brief —
       // the PR is mechanically clean, so impl is never told to rebase/re-sign/
       // re-approve it (the BR#5193 circular-park waste). The lane's active
       // fix-forward card rides the brief so impl knows where the cure lives.
+      const bounceHead = headSha ? String(headSha).toLowerCase() : "";
+      const reverifyPlan = bounceKind === "coverage" && !bounceBudgetBreached
+        && mergeCompletesTask(cm) && /^[0-9a-f]{40}$/.test(bounceHead)
+        && trainLegs(cm).some((l) => l.repo === repo && Number(l.number) === Number(pr))
+        && this.openReverifyChildren(String(taskId), cm).length === 0
+        ? { head: bounceHead, staleVerdict: this.trainChain(String(taskId)).verdict_id ?? null }
+        : null;
       const baseRedNames = bounceKind === "gate" ? trainBaseRedDefect(defect) : null;
       const fixCard = baseRedNames
         ? this.trainFixCard(String((this.one(`SELECT project FROM artefacts WHERE id = ?`, lane.id) as any)?.project ?? ""))
@@ -20222,6 +20243,14 @@ export class KnowledgeHub {
           pr,
           repo,
         },
+        // BR#29110: the minted re-verify round accepts the BOUNCE head — the
+        // parent's review target carries that pin (identical JSON to the
+        // duty's review_offer), exactly what an in_review resubmission at the
+        // new head stamps (BR#20312).
+        ...(reverifyPlan ? {
+          review_target: { kind: "pull_request", legs: [{ repo, number: pr, head_sha_at_acceptance: reverifyPlan.head }] },
+          review_pr: { repo, number: pr },
+        } : {}),
       };
       // BR#5633: a card that left the Awaiting park (the sweep re-assert's
       // impl-bounce exit) must not carry its stale awaiting anchor forward —
@@ -20366,6 +20395,23 @@ export class KnowledgeHub {
         this.version(lane.id, actor, `train:${kind}`, `PR #${pr} bounced (${bounceKind}) #${bounceNo} — BOUNCE BUDGET EXCEEDED: de-queued, escalation ask ${escAskId ?? "(deduped)"}; the train stops re-serving until an owner acts (BR#4688, disposition per BR#3312)`, { reason: escReason });
         return { ok: true, kind, lane: laneKey(repo, base), pr, task: taskId, bounce_kind: bounceKind, conflict_files: conflictFiles, reason: defect, escalated: true, bounce_no: bounceNo, ask: escAskId };
       }
+      // BR#29110 — mint the re-verify round the coverage release promised, in
+      // this same pass. The release note ("the verify pool re-verifies at the
+      // new head") names no owner and no card; the minted duty IS that owner.
+      let reverifyDutyId: string | null = null;
+      if (reverifyPlan) {
+        try {
+          reverifyDutyId = await this.mintCoverageReverify(card, cm, repo, pr, reverifyPlan.head, actor, now2);
+          if (reverifyDutyId) {
+            this.version(taskId, actor, "update", `coverage bounce — re-verify round ${reverifyDutyId} minted at head ${reverifyPlan.head.slice(0, 9)}${reverifyPlan.staleVerdict ? ` (prior verdict ${reverifyPlan.staleVerdict})` : ""}: the verify pool owns the re-verify at the new head; its ACCEPT re-queues this card (BR#29110)`, {});
+          }
+        } catch (e) {
+          // A failed mint must not fail the bounce (the release is already
+          // durable) — but it must never be silent: the audit row is what the
+          // sweeps and the strand ladder see.
+          this.audit(actor, "train:bounce_reverify_mint_failed", taskId, { lane: laneKey(repo, base), pr, error: String((e as Error)?.message ?? e).slice(0, 300) });
+        }
+      }
       this.audit(actor, "boost", taskId, { root: taskId, via: "train:bounce", pr });
       this.version(taskId, actor, "update", `boosted (priority 0 — train bounce: one mechanical leg from landed; starvation law BR#4068)`, {});
       // BR#4934: the lane forgets the in-flight merge ONLY when the bounced
@@ -20381,9 +20427,9 @@ export class KnowledgeHub {
           ? `PR #${pr} bounced (gate, base-red) — MAIN is red; the PR is fine and held until it clears (the fix rides the base-red card/ask), then re-queue at the back`
           : bounceKind === "gate"
           ? `PR #${pr} bounced (gate) — named defect; impl fixes it, then re-verify and re-queue at the back`
-          : `PR #${pr} bounced (coverage) — head moved past the verdict; the verify pool re-verifies at the new head, then re-queue at the back`;
+          : `PR #${pr} bounced (coverage) — head moved past the verdict;${reverifyDutyId ? ` re-verify round ${reverifyDutyId} minted at the new head (BR#29110),` : " the verify pool re-verifies at the new head,"} then re-queue at the back`;
       this.version(lane.id, actor, `train:${kind}`, laneNote, { reason });
-      return { ok: true, kind, lane: laneKey(repo, base), pr, task: taskId, bounce_kind: bounceKind, conflict_files: conflictFiles, reason, bounce_no: bounceNo };
+      return { ok: true, kind, lane: laneKey(repo, base), pr, task: taskId, bounce_kind: bounceKind, conflict_files: conflictFiles, reason, bounce_no: bounceNo, ...(reverifyDutyId ? { reverify_duty: reverifyDutyId } : {}) };
     }
 
     if (kind === "escalation_closed") {
@@ -24371,6 +24417,34 @@ export class KnowledgeHub {
       throw new Error(`gate: diagnosis of ${duty?.subject} still needs a continuation — reconcile the effect, record an admissible retry, or bind a real repair dependency or a decision to that task`);
   }
 
+  /** BR#29110 (the BR#28604 lesson) — a task-recovery duty may not close on
+   *  the bounce note's word alone. When its subject card rests in a
+   *  coverage-bounced park and the closing disposition claims the card was
+   *  "already routed to the verify pool", the hub demands the observation
+   *  behind the claim: an OPEN verify child on the subject, cited by id in
+   *  the note or receipts. No open child — the claim describes state that
+   *  does not exist — and the close is refused, so the unowned-park shape
+   *  can never be laundered into a reconciled disposition. */
+  private requireVerifyPoolRoutingCitation(dutyId: string, dutyMeta: Record<string, unknown>, note: string): void {
+    const duty = (dutyMeta.machine_duty ?? {}) as { kind?: string; subject?: string };
+    if (duty.kind !== "task-recovery" || !duty.subject) return;
+    const parent = this.one(`SELECT status, meta FROM artefacts WHERE id = ? AND type = 'task'`, String(duty.subject)) as any;
+    if (!parent) return;
+    const pm = JSON.parse(String(parent.meta ?? "{}"));
+    const bt = (pm.merge_train ?? {}) as Record<string, unknown>;
+    if (bt.state !== "bounced" || bt.bounce_kind !== "coverage") return;
+    const result = ExecutionResultSchema.safeParse(dutyMeta.execution_result);
+    const claim = `${note}\n${result.success ? String((result.data as { outcome?: unknown }).outcome ?? "") : ""}`;
+    if (!/\bverify[ -]?pool\b/i.test(claim)) return;
+    const children = this.openReverifyChildren(String(duty.subject), pm);
+    const cited = children.find((cid) => claim.includes(cid)
+      || (result.success && (result.data as { receipts?: unknown[] }).receipts?.some((r) => String(r).includes(cid))));
+    if (cited) return;
+    throw new Error(children.length
+      ? `gate: this disposition claims the coverage bounce routed ${duty.subject} to the verify pool (BR#29110) — cite the open verify child you observed in the note or receipts (${children.join(", ")})`
+      : `gate: this disposition claims the coverage bounce routed ${duty.subject} to the verify pool (BR#29110) — no open verify child exists on the card; observe the actual state and record the real resume condition instead`);
+  }
+
   /** BR#17881 — the board-side continuations this fence's message names: a
    * live depends_on edge from the subject to a task or decision, or a
    * decision bound to the subject (derived_from), always paired with the
@@ -27023,6 +27097,83 @@ Keep changes and disposition receipts on the affected task. Finish this recovery
     );
     this.audit(actor, "create", created.id, { type: "task", auto: "reconcile-tracking", pr: `${repo}#${pr}`, why });
     return created.id;
+  }
+
+  /** BR#29110 — every OPEN verify round bound to a card: role:review duties
+   *  child_of it, a detached BR#6518 verify round (meta.verify_round), and
+   *  machine-duty verify duties bound by meta.machine_duty.subject. One
+   *  reader for both consumers — the bounce-mint dedupe and the recovery
+   *  duty's routing-citation gate — so "is a round open" has ONE meaning. */
+  private openReverifyChildren(parentId: string, parentMeta: Record<string, unknown>): string[] {
+    const ids = new Set<string>(this.state.storage.sql.exec(
+      `SELECT a.id AS id FROM relations r JOIN artefacts a ON a.id = r.src_id
+       WHERE r.relation = 'child_of' AND r.dst_id = ? AND a.type = 'task'
+         AND a.status NOT IN ('done','superseded')
+         AND a.roles LIKE '%"review"%'`, parentId,
+    ).toArray().map((r: any) => String(r.id)));
+    const round = (parentMeta as any).verify_round?.duty;
+    if (typeof round === "string" && round) {
+      const r = this.one(`SELECT status, roles FROM artefacts WHERE id = ?`, round) as any;
+      if (r && !["done", "superseded"].includes(String(r.status ?? "")) && String(r.roles ?? "").includes("review")) ids.add(round);
+    }
+    for (const d of this.state.storage.sql.exec(
+      `SELECT a.id AS id FROM artefacts a WHERE a.type = 'task'
+         AND a.status NOT IN ('done','superseded')
+         AND json_extract(a.meta,'$.machine_duty.kind') = 'verify'
+         AND json_extract(a.meta,'$.machine_duty.subject') = ?`, parentId,
+    ).toArray()) ids.add(String((d as any).id));
+    return [...ids];
+  }
+
+  /** BR#29110 — mint the re-verify round a coverage bounce owes a delivered
+   *  card: the standard 5c duty template (roles review, child_of the card,
+   *  acceptance snapshot riding) with the bounce context prepended and the
+   *  parent's review_target pin (written by the bounce) mirrored in the
+   *  duty's review_offer, so the fresh verifier's ACCEPT passes the
+   *  exact-subject/leg gates and the delivery admission re-queues the card —
+   *  the BR#29107 recovery, minus the 55 hours. Anonymous create: a FRESH
+   *  session must verify (separation of duties). */
+  private async mintCoverageReverify(
+    card: { id: unknown; title: unknown; project: unknown; tags: unknown; meta: unknown },
+    cm: Record<string, unknown>,
+    repo: string,
+    pr: number,
+    headSha: string,
+    actor: string,
+    now: number,
+  ): Promise<string | null> {
+    const parentId = String(card.id);
+    const rootTitle = String(card.title ?? `PR #${pr}`).replace(/^(?:Verify:\s*)+/, "");
+    const acc = parentAcceptanceCriteria(cm);
+    const acceptance = acc?.criteria ?? [];
+    const stamp = (cm.pr ?? {}) as { repo?: unknown; number?: unknown };
+    // BR#5190: the fast-lane note rides only for a QUALIFIED root-fix parent.
+    const parentIsRootFix = isRootFixCard({ tags: parseTags(card.tags), meta: cm })
+      && typeof stamp.repo === "string" && stamp.repo && Number(stamp.number) > 0;
+    const target = { kind: "pull_request" as const, legs: [{ repo, number: pr, head_sha_at_acceptance: headSha }] };
+    const revision = String(cm.work_revision ?? "legacy");
+    const created = await this.create(
+      {
+        type: "task",
+        title: `Verify: ${rootTitle.slice(0, 200)}`,
+        session: "", // machine spawn: a FRESH session must verify (separation of duties)
+        body_md: `RE-VERIFY AFTER COVERAGE BOUNCE (BR#29110): PR #${pr}'s head moved past the accepted verdict — the train released ${parentId} to the repair pool, but its prior verify round is done for the OLD head and no role could act on the release note. THIS duty is the re-verify round that release promised, minted by the hub in the same pass.\n\nThe parent's review target is pinned at the bounce head ${headSha} — accept THAT head. If the live head has moved past it, do not accept: bounce ${parentId} to in_progress with findings naming the live head; the next coverage bounce re-pins and re-mints.\n\n`
+          + verifyDutyBody(parentId, rootTitle, `https://github.com/${repo}/pull/${pr}`, { repo, n: pr }, parentIsRootFix ? { repo, pr } : undefined, acceptance),
+        // UNMARKED (no machine_duty): this round IS the card's review
+        // acceptance — the same standing as the in_review flow's own spawn —
+        // so the done-open-children fence keeps protecting it while open.
+        roles: ["review"],
+        project: String(card.project ?? ""),
+      },
+      actor,
+      { revision, target },
+    );
+    this.state.storage.sql.exec(
+      `INSERT OR IGNORE INTO relations (src_id, relation, dst_id, created_ts) VALUES (?, 'child_of', ?, ?)`,
+      created.id, parentId, now,
+    );
+    this.audit(actor, "create", created.id, { type: "task", auto: "coverage-bounce-reverify", parent: parentId, pr: `${repo}#${pr}`, head: headSha });
+    return String(created.id);
   }
 
   /** Spawn the STANDARD verify duty (the shared 5c template) as a child of
