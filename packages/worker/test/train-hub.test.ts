@@ -1631,10 +1631,12 @@ describe("merge train DO drill (real bundled worker)", () => {
     expect(String(card1.body_md ?? "")).not.toContain("conflicts with its base");
     expect(String(card1.body_md ?? "")).not.toContain("Conflicting files");
     expect(String(card1.body_md ?? "")).not.toContain("no file list supplied");
-    // zero re-verify duty spam — the old self-heal spawned one per bounce;
-    // the fresh verify spawns only on the repair leg's in_review handoff
+    // BR#29110: the release note's promised re-verify round now EXISTS —
+    // exactly one, claimable by the verify pool. (The OLD law here was
+    // "zero duty spam": the pre-BR#29110 hub minted nothing, and the
+    // note-alone park owned nothing — the BR#28571 55h unowned park.)
     expect(((await kbJson("/list", { type: "task", limit: 200 })).body?.artefacts ?? [])
-      .filter((a: any) => a.title === "Verify: IMPL: coverage bounce drill" && ["todo", "in_progress", "blocked"].includes(a.status))).toHaveLength(0);
+      .filter((a: any) => a.title === "Verify: IMPL: coverage bounce drill" && ["todo", "in_progress", "blocked"].includes(a.status))).toHaveLength(1);
     // zero asks (BR#4960): the bounce files nothing
     expect(((await kbJson("/artefacts?type=question&limit=200")).body?.artefacts ?? []).filter((a: any) => String(a.title).includes(`(${c1})`))).toHaveLength(0);
     // the bounce note names the kind — not a generic "conflicts with base"
@@ -1645,6 +1647,10 @@ describe("merge train DO drill (real bundled worker)", () => {
       head_sha: H2, task_id: c1, bounce_kind: "coverage", reason: "fresh verify required" });
     expect(repeated.body.error).toBeUndefined();
     expect((await kbJson("/get", { id: c1 })).body.meta?.attempt).toBeUndefined();
+    // a repeated bounce while the round is open dedupes — one round per
+    // episode, never spam (BR#29110)
+    expect(((await kbJson("/list", { type: "task", limit: 200 })).body?.artefacts ?? [])
+      .filter((a: any) => a.title === "Verify: IMPL: coverage bounce drill" && ["todo", "in_progress", "blocked"].includes(a.status))).toHaveLength(1);
     const pickup = await kbJson("/transition", { id: c1, to: "in_progress", actor: "fresh-repair-worker", session: "fresh-repair-session" });
     expect(pickup.body.error).toBeUndefined();
     const claimed = (await kbJson("/get", { id: c1 })).body;
@@ -4016,8 +4022,19 @@ describe("BR#5114 NOW/NEXT/QUEUE — progress seam + queue PRs (real bundled wor
 
     // the card finishes and closes done — the bounce stamp survives the
     // close (stamps are records, not liveness), but the zombie must not
-    // keep counting
-    await kbJson("/transition", { id: card, to: "in_progress", actor: "drill", session: "zombie-close-drill" });
+    // keep counting. BR#29110: the bounce minted the card's re-verify
+    // round, and that open round fences the delivery close — the verifier
+    // returns it with findings first (the drill), which releases the fence.
+    const duties = ((await kbJson("/list", { type: "task", limit: 200 })).body?.artefacts ?? [])
+      .filter((a: any) => String(a.title).startsWith("Verify: IMPL: zombie-stamp drill") && ["todo", "in_progress", "blocked"].includes(a.status));
+    expect(duties).toHaveLength(1);
+    const dutyId = String(duties[0].id);
+    const vsession = `zombie-verifier-${crypto.randomUUID()}`;
+    expect((await kbJson("/transition", { id: dutyId, to: "in_progress", actor: "drill", session: vsession })).status).toBe(200);
+    const dutyClose = await kbJson("/transition", { id: dutyId, to: "done", actor: "drill", session: vsession,
+      review_result: { kind: "findings", summary: "drill: the zombie-stamp specimen retires; there is no live delivery to verify" } });
+    expect(dutyClose.status, `duty findings close failed: ${JSON.stringify(dutyClose.body)}`).toBeLessThan(400);
+    expect((await kbJson("/transition", { id: card, to: "in_progress", actor: "drill", session: "zombie-close-drill" })).status).toBe(200);
     const closed = await kbJson("/transition", { id: card, to: "done", actor: "web:drill", note: "drill: explicit human retirement creates historical zombie residue (BR#5677)" });
     expect(closed.status, `zombie close failed: ${JSON.stringify(closed.body)}`).toBeLessThan(400);
     const after = (await kbJson("/get", { id: card })).body;

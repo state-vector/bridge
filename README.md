@@ -2158,15 +2158,19 @@ PR is bounced with the exact defect — never merged silently).
 **Bounces name their kind, and the queue is durable** (BR#4066/4067/4068): a train bounce is
 one of three kinds with different next owners — **conflict** (trial-merge files listed; impl
 repair leg), **coverage** (the live head isn't covered by the accepted verdict — no conflict
-exists; the card immediately re-enters review and a fresh verify duty re-checks the head, so
-the stamp-race class self-heals), or **gate** (the named mechanical defect). The hub stamps
+exists; if the accepted stamp or carry chain actually covers the head the card re-queues in
+place on the machine path (BR#5226), and a genuine lapse releases to the repair pool WITH the
+re-verify round already minted by the hub in the same pass — the review target re-pinned to
+the bounce head, a `role:review` duty child_of the card, deduped one round per episode — so
+the card never rests unowned in `todo` on the release note alone, BR#29110), or **gate** (the
+named mechanical defect). The hub stamps
 the kind, defect and files on the card and **boosts it to priority 0** — a bounced
 merge-ready card is the board's highest-value work and must not re-enter at default priority
 and starve. A fresh verify accept on a non-conflict bounce re-queues the train automatically
-(no agent hands the card back). The coverage self-heal is gate-proof (BR#4494): its
-`in_review` re-entry note carries the PR link the review gate requires, so the demanded
-re-verify duty always spawns instead of the re-entry silently stranding the card
-`in_progress`. And machine silence-releases (watchdog sweeps) can no longer
+(no agent hands the card back). And a recovery duty may not close on the bounce note's word
+alone: a disposition claiming the card was "already routed to the verify pool" must cite the
+open verify child it observed, or the submission is gate-refused (BR#29110, the BR#28604
+lesson). Machine silence-releases (watchdog sweeps) can no longer
 destroy queue state: a card the train owns (`queued` / `awaiting-ci` / `bounced` on a live PR
 leg), or one parked on a typed `await_event` or a bound ask, is never released to todo — the
 sweeps **park it `blocked` with the typed proxy intact** (the proxy owns its exit), and the
